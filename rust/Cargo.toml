@@ -1,0 +1,45 @@
+[package]
+name = "detoxify-sh"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Client for the Detoxify API: toxicity scores for any text, from one call."
+license = "MIT"
+homepage = "https://detoxify.sh/docs/"
+repository = "https://github.com/detoxify-sh/detoxify-clients"
+documentation = "https://docs.rs/detoxify-sh"
+readme = "README.md"
+keywords = ["toxicity", "moderation", "detoxify", "content-moderation", "api-client"]
+categories = ["api-bindings", "text-processing"]
+# The package holds only the library, its README and its example; the conformance runner
+# needs ../conformance, which is not in the package.
+include = ["/src", "/examples", "/README.md", "/Cargo.toml"]
+
+[lib]
+name = "detoxify_sh"
+
+[features]
+default = []
+# `detoxify_sh::blocking::Detoxify`, for code that does not run in an async runtime.
+blocking = ["reqwest/blocking"]
+
+[dependencies]
+# No default features: rustls rather than the platform's OpenSSL, and no HTTP/2, charset
+# decoding or system proxy lookup, none of which one JSON call to one API needs.
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", default-features = false, features = ["time"] }
+
+[dev-dependencies]
+# The conformance runner checks the User-Agent against the pattern in cases.json.
+regex = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(docsrs)"] }
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]

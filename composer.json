@@ -1,0 +1,43 @@
+{
+  "name": "detoxify-sh/detoxify-sh",
+  "description": "Client for the Detoxify API: toxicity scores for any text, from one call.",
+  "type": "library",
+  "license": "MIT",
+  "keywords": [
+    "toxicity",
+    "moderation",
+    "detoxify",
+    "content-moderation",
+    "api-client"
+  ],
+  "homepage": "https://detoxify.sh",
+  "support": {
+    "docs": "https://detoxify.sh/docs/"
+  },
+  "require": {
+    "php": ">=8.2",
+    "ext-curl": "*",
+    "ext-json": "*"
+  },
+  "require-dev": {
+    "phpunit/phpunit": "^11.5 || ^12.0",
+    "phpstan/phpstan": "^2.1"
+  },
+  "autoload": {
+    "psr-4": {
+      "DetoxifySh\\": "php/src/"
+    }
+  },
+  "autoload-dev": {
+    "psr-4": {
+      "DetoxifySh\\Tests\\": "php/tests/"
+    }
+  },
+  "scripts": {
+    "test": "phpunit -c php/phpunit.xml",
+    "analyse": "phpstan analyse -c php/phpstan.neon"
+  },
+  "config": {
+    "sort-packages": true
+  }
+}

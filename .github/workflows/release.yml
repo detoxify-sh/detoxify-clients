@@ -1,0 +1,202 @@
+# Publishes ONE client when its release tag is pushed: node/v<VERSION> publishes to npm,
+# rust/v<VERSION> to crates.io, and so on. The maintainers' release script pushes the tags,
+# after checking that the version is later than any already out and running the tests. Go,
+# PHP and Swift have no job: their tags (go/v<VERSION>, and v<VERSION>, shared by Packagist
+# and the Swift Package Index) are the release.
+#
+# Set up once, by a maintainer:
+#   npm, PyPI, RubyGems, NuGet, crates.io: a trusted publisher for this repository and this
+#     workflow, with the job's environment (no long-lived token);
+#   NuGet: secret NUGET_USER (the nuget.org account that owns DetoxifySh);
+#   Maven Central: secrets MAVEN_CENTRAL_USERNAME, MAVEN_CENTRAL_PASSWORD (a Central Portal
+#     token), MAVEN_GPG_PRIVATE_KEY and MAVEN_GPG_PASSPHRASE;
+#   Hex: secret HEX_API_KEY, a key that may publish detoxify_sh;
+#   pub.dev: automated publishing from this repository, tag pattern dart/v{{version}}.
+name: Release
+
+on:
+  push:
+    tags:
+      - "node/v*"
+      - "python/v*"
+      - "ruby/v*"
+      - "java/v*"
+      - "dotnet/v*"
+      - "dart/v*"
+      - "elixir/v*"
+      - "rust/v*"
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      language: ${{ steps.tag.outputs.language }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: The tag names a client and the version every package carries
+        id: tag
+        run: |
+          language="${GITHUB_REF_NAME%%/*}"
+          test "$GITHUB_REF_NAME" = "$language/v$(cat VERSION)"
+          echo "language=$language" >> "$GITHUB_OUTPUT"
+
+  test:
+    needs: check
+    uses: ./.github/workflows/ci.yml
+    with:
+      language: ${{ needs.check.outputs.language }}
+
+  npm:
+    needs: [check, test]
+    if: needs.check.outputs.language == 'node'
+    runs-on: ubuntu-latest
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        working-directory: node
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          registry-url: https://registry.npmjs.org
+      - run: npm install -g npm@latest
+      - run: npm install --no-audit --no-fund && npm run build
+      - run: npm publish --provenance --access public
+
+  pypi:
+    needs: [check, test]
+    if: needs.check.outputs.language == 'python'
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv build --directory python
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: python/dist
+
+  rubygems:
+    needs: [check, test]
+    if: needs.check.outputs.language == 'ruby'
+    runs-on: ubuntu-latest
+    environment: rubygems
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        working-directory: ruby
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "4.0"
+      - uses: rubygems/configure-rubygems-credentials@v1.0.0
+      - run: gem build detoxify-sh.gemspec && gem push detoxify-sh-*.gem
+
+  nuget:
+    needs: [check, test]
+    if: needs.check.outputs.language == 'dotnet'
+    runs-on: ubuntu-latest
+    environment: nuget
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        working-directory: dotnet
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - run: dotnet pack src/DetoxifySh -c Release -o out
+      - uses: NuGet/login@v1
+        id: login
+        with:
+          user: ${{ secrets.NUGET_USER }}
+      - run: dotnet nuget push "out/*.nupkg" --api-key "${{ steps.login.outputs.NUGET_API_KEY }}" --source https://api.nuget.org/v3/index.json
+
+  maven:
+    needs: [check, test]
+    if: needs.check.outputs.language == 'java'
+    runs-on: ubuntu-latest
+    environment: maven-central
+    defaults:
+      run:
+        working-directory: java
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          server-id: central
+          server-username: MAVEN_CENTRAL_USERNAME
+          server-password: MAVEN_CENTRAL_PASSWORD
+          gpg-private-key: ${{ secrets.MAVEN_GPG_PRIVATE_KEY }}
+          gpg-passphrase: MAVEN_GPG_PASSPHRASE
+      - run: mvn -B -Prelease -DskipTests deploy
+        env:
+          MAVEN_CENTRAL_USERNAME: ${{ secrets.MAVEN_CENTRAL_USERNAME }}
+          MAVEN_CENTRAL_PASSWORD: ${{ secrets.MAVEN_CENTRAL_PASSWORD }}
+          MAVEN_GPG_PASSPHRASE: ${{ secrets.MAVEN_GPG_PASSPHRASE }}
+
+  crates:
+    needs: [check, test]
+    if: needs.check.outputs.language == 'rust'
+    runs-on: ubuntu-latest
+    environment: crates-io
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: rust-lang/crates-io-auth-action@v1
+        id: auth
+      - run: cargo publish --locked
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+
+  hex:
+    needs: [check, test]
+    if: needs.check.outputs.language == 'elixir'
+    runs-on: ubuntu-latest
+    environment: hex
+    defaults:
+      run:
+        working-directory: elixir
+    steps:
+      - uses: actions/checkout@v4
+      - uses: erlef/setup-beam@v1
+        with:
+          elixir-version: "1.20"
+          otp-version: "29"
+      - run: mix deps.get && mix hex.publish --yes
+        env:
+          HEX_API_KEY: ${{ secrets.HEX_API_KEY }}
+
+  pub:
+    needs: [check, test]
+    if: needs.check.outputs.language == 'dart'
+    permissions:
+      id-token: write
+    uses: dart-lang/setup-dart/.github/workflows/publish.yml@v1
+    with:
+      environment: pub.dev
+      working-directory: dart

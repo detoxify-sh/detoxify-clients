@@ -1,0 +1,91 @@
+/** One problem with one field of a request, on `invalid_request`. */
+export interface ErrorDetail {
+  path: string;
+  message: string;
+}
+
+interface ErrorFields {
+  code: string | null;
+  status: number | null;
+  details?: ErrorDetail[] | null;
+  helpUrl?: string | null;
+  retryAfter?: number | null;
+  cause?: unknown;
+}
+
+/**
+ * Anything the API refused, or that went wrong reaching it. Catch this to catch everything
+ * the client raises; catch a subclass for one kind of problem.
+ *
+ * `code` is the API's stable error code (a string, so a code newer than this client still
+ * arrives); `unexpected_response` when the answer was not the API's; null for a network
+ * problem. `message` is for people and may change: branch on `code` or the class, not on it.
+ */
+export class DetoxifyError extends Error {
+  readonly code: string | null;
+  /** The HTTP status, or null if no response arrived. */
+  readonly status: number | null;
+  /** Per-field problems, on `invalid_request`. */
+  readonly details: ErrorDetail[] | null;
+  /** Where a person can resolve it: subscribe, pay, or sign up. On quota and suspension. */
+  readonly helpUrl: string | null;
+  /** Seconds the API asked us to wait before trying again, if it said. */
+  readonly retryAfter: number | null;
+
+  constructor(message: string, fields: ErrorFields) {
+    super(message, fields.cause === undefined ? undefined : { cause: fields.cause });
+    this.name = new.target.name;
+    this.code = fields.code;
+    this.status = fields.status;
+    this.details = fields.details ?? null;
+    this.helpUrl = fields.helpUrl ?? null;
+    this.retryAfter = fields.retryAfter ?? null;
+  }
+}
+
+/** The request was not valid (`invalid_request`), or the text too long (`payload_too_large`). */
+export class InvalidRequestError extends DetoxifyError {}
+
+/** The API key was not accepted (`unauthorized`). */
+export class AuthenticationError extends DetoxifyError {}
+
+/**
+ * The allowance is used up: the free plan's month (`quota_exceeded`) or the day's calls
+ * without a key (`anonymous_quota_exceeded`). `helpUrl` says where to get more.
+ */
+export class QuotaExceededError extends DetoxifyError {}
+
+/** The account is suspended until its unpaid usage is paid (`account_suspended`). */
+export class AccountSuspendedError extends DetoxifyError {}
+
+/** Too many requests in a short time (`rate_limited`). Retried automatically first. */
+export class RateLimitError extends DetoxifyError {}
+
+/** The service could not answer right now. Retried automatically first, except `internal_error`. */
+export class ServiceUnavailableError extends DetoxifyError {}
+
+/** The API could not be reached, or did not answer in time. Retried automatically first. */
+export class NetworkError extends DetoxifyError {}
+
+const CLASSES: Record<string, new (message: string, fields: ErrorFields) => DetoxifyError> = {
+  invalid_request: InvalidRequestError,
+  payload_too_large: InvalidRequestError,
+  unauthorized: AuthenticationError,
+  quota_exceeded: QuotaExceededError,
+  anonymous_quota_exceeded: QuotaExceededError,
+  account_suspended: AccountSuspendedError,
+  rate_limited: RateLimitError,
+  internal_error: ServiceUnavailableError,
+  analysis_failed: ServiceUnavailableError,
+  overloaded: ServiceUnavailableError,
+  auth_unavailable: ServiceUnavailableError,
+  metering_unavailable: ServiceUnavailableError,
+  analysis_timeout: ServiceUnavailableError,
+};
+
+/** The error for an API error code, as the right class. */
+export function errorFor(message: string, fields: ErrorFields & { code: string }): DetoxifyError {
+  const Class = CLASSES[fields.code] ?? DetoxifyError;
+
+  return new Class(message, fields);
+}

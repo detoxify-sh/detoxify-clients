@@ -1,0 +1,274 @@
+package detoxify
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"regexp"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+const okBody = `{"model":"original","scores":{"toxicity":0.9,"severe_toxicity":0.1,"obscene":0.2,` +
+	`"threat":0.3,"insult":0.4,"identity_attack":0.5}}`
+
+// server answers each request with the next of answers (the last repeating) and counts them.
+func server(t *testing.T, answers ...func(http.ResponseWriter, *http.Request)) (*httptest.Server, *atomic.Int32) {
+	t.Helper()
+	var calls atomic.Int32
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := int(calls.Add(1))
+		answers[min(n, len(answers))-1](w, r)
+	}))
+	t.Cleanup(s.Close)
+	return s, &calls
+}
+
+func ok(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, okBody) }
+
+func failing(status int, code string) func(http.ResponseWriter, *http.Request) {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(status)
+		io.WriteString(w, `{"error":{"code":"`+code+`","message":"No."}}`)
+	}
+}
+
+func noSleep(context.Context, time.Duration) error { return nil }
+
+func TestAnalyzeReturnsTheScores(t *testing.T) {
+	s, _ := server(t, ok)
+	result, err := New(WithBaseURL(s.URL+"/"), WithAPIKey("")).Analyze(context.Background(), "hi")
+
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := AnalyzeResult{Model: "original", Scores: Scores{0.9, 0.1, 0.2, 0.3, 0.4, 0.5}}
+	if *result != want {
+		t.Errorf("%+v, want %+v", *result, want)
+	}
+}
+
+func TestTheUserAgentNamesTheClientAndGo(t *testing.T) {
+	var agent string
+	s, _ := server(t, func(w http.ResponseWriter, r *http.Request) {
+		agent = r.UserAgent()
+		ok(w, r)
+	})
+	New(WithBaseURL(s.URL), WithAPIKey("")).Analyze(context.Background(), "hi")
+
+	if !regexp.MustCompile(`^detoxify-sh-go/` + regexp.QuoteMeta(Version) + ` \(go/.+\)$`).MatchString(agent) {
+		t.Errorf("user agent %q", agent)
+	}
+}
+
+func TestAnEmptyKeyOverridesTheEnvironment(t *testing.T) {
+	t.Setenv("DETOXIFY_API_KEY", "dtx_from_env")
+	var authorization []string
+	s, _ := server(t, func(w http.ResponseWriter, r *http.Request) {
+		authorization = append(authorization, r.Header.Get("Authorization"))
+		ok(w, r)
+	})
+	New(WithBaseURL(s.URL), WithAPIKey(""), WithCache(nil)).Analyze(context.Background(), "hi")
+	New(WithBaseURL(s.URL), WithCache(nil)).Analyze(context.Background(), "hi")
+	New(WithBaseURL(s.URL), WithAPIKey("dtx_given"), WithCache(nil)).Analyze(context.Background(), "hi")
+
+	want := []string{"", "Bearer dtx_from_env", "Bearer dtx_given"}
+	if strings.Join(authorization, "|") != strings.Join(want, "|") {
+		t.Errorf("authorization %q, want %q", authorization, want)
+	}
+}
+
+func TestResultsAreCachedAndCopied(t *testing.T) {
+	s, calls := server(t, ok)
+	client := New(WithBaseURL(s.URL), WithAPIKey(""))
+
+	first, _ := client.Analyze(context.Background(), "hi")
+	first.Scores.Toxicity = 42
+	second, err := client.Analyze(context.Background(), "hi")
+
+	if err != nil || calls.Load() != 1 {
+		t.Fatalf("%d requests, error %v", calls.Load(), err)
+	}
+	if second.Scores.Toxicity != 0.9 {
+		t.Error("a caller's change to a result reached the cache")
+	}
+	second.Scores.Toxicity = 7
+	third, _ := client.Analyze(context.Background(), "hi")
+	if third.Scores.Toxicity != 0.9 {
+		t.Error("a cached result was handed out shared")
+	}
+	client.Analyze(context.Background(), "another text")
+	if calls.Load() != 2 {
+		t.Errorf("%d requests, want 2: a different text is a different result", calls.Load())
+	}
+}
+
+func TestCachedResultsExpire(t *testing.T) {
+	s, calls := server(t, ok)
+	clock := &fakeClock{at: time.Unix(0, 0)}
+	client := New(WithBaseURL(s.URL), WithAPIKey(""), withNow(clock.now),
+		WithCache(&CacheOptions{MaxSize: 10, MaxAge: time.Minute}))
+
+	client.Analyze(context.Background(), "hi")
+	clock.at = clock.at.Add(time.Minute)
+	client.Analyze(context.Background(), "hi")
+
+	if calls.Load() != 2 {
+		t.Errorf("%d requests, want 2", calls.Load())
+	}
+}
+
+func TestTheDefaultCacheKeepsResultsSixHours(t *testing.T) {
+	client := New(WithAPIKey(""))
+	if client.cache == nil || client.cache.maxSize != 1000 || client.cache.maxAge != 6*time.Hour {
+		t.Errorf("default cache %+v", client.cache)
+	}
+	// A MaxAge left at zero means the default, not "expire at once".
+	client = New(WithAPIKey(""), WithCache(&CacheOptions{MaxSize: 5}))
+	if client.cache.maxAge != DefaultCacheMaxAge {
+		t.Errorf("max age %s", client.cache.maxAge)
+	}
+}
+
+func TestTheCacheCanBeTurnedOff(t *testing.T) {
+	for name, option := range map[string]Option{
+		"nil":       WithCache(nil),
+		"size zero": WithCache(&CacheOptions{MaxSize: 0, MaxAge: time.Hour}),
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, calls := server(t, ok)
+			client := New(WithBaseURL(s.URL), WithAPIKey(""), option)
+
+			client.Analyze(context.Background(), "hi")
+			client.Analyze(context.Background(), "hi")
+			if calls.Load() != 2 {
+				t.Errorf("%d requests, want 2", calls.Load())
+			}
+		})
+	}
+}
+
+func TestErrorsAreNotCached(t *testing.T) {
+	s, calls := server(t, failing(400, "invalid_request"), ok)
+	client := New(WithBaseURL(s.URL), WithAPIKey(""))
+
+	if _, err := client.Analyze(context.Background(), "hi"); err == nil {
+		t.Fatal("no error")
+	}
+	if _, err := client.Analyze(context.Background(), "hi"); err != nil {
+		t.Fatal(err)
+	}
+	if calls.Load() != 2 {
+		t.Errorf("%d requests, want 2", calls.Load())
+	}
+}
+
+func TestEveryKindIsAnError(t *testing.T) {
+	s, _ := server(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(429)
+		io.WriteString(w, `{"error":{"code":"quota_exceeded","message":"Used up.","help_url":"https://x.test/plan/"}}`)
+	})
+	_, err := New(WithBaseURL(s.URL), WithAPIKey("dtx_secret")).Analyze(context.Background(), "hi")
+
+	var quota *QuotaExceededError
+	var base *Error
+	if !errors.As(err, &quota) || !errors.As(err, &base) {
+		t.Fatalf("%T is not matched as both its kind and *Error", err)
+	}
+	if quota.HelpURL != "https://x.test/plan/" || base.Code != "quota_exceeded" || base.Status != 429 {
+		t.Errorf("%+v", base)
+	}
+	if want := "detoxify: quota_exceeded (HTTP 429): Used up."; err.Error() != want {
+		t.Errorf("%q, want %q", err.Error(), want)
+	}
+}
+
+func TestANetworkErrorUnwrapsToItsCause(t *testing.T) {
+	s, _ := server(t, ok)
+	s.Close()
+	_, err := New(WithBaseURL(s.URL), WithAPIKey(""), WithMaxRetries(0)).
+		Analyze(context.Background(), "hi")
+
+	var network *NetworkError
+	if !errors.As(err, &network) || errors.Unwrap(errors.Unwrap(err)) == nil {
+		t.Errorf("%T %v", err, err)
+	}
+}
+
+func TestRetryAfterAsADate(t *testing.T) {
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	wait, given := parseRetryAfter(now.Add(90*time.Second).Format(http.TimeFormat), now)
+	if !given || wait != 90*time.Second {
+		t.Errorf("%s, %v", wait, given)
+	}
+	wait, given = parseRetryAfter(now.Add(-time.Hour).Format(http.TimeFormat), now)
+	if !given || wait != 0 {
+		t.Errorf("a past date: %s, %v", wait, given)
+	}
+	if _, given := parseRetryAfter("soon", now); given {
+		t.Error("nonsense was read as a wait")
+	}
+}
+
+func TestRetryAfterZeroRetriesAtOnce(t *testing.T) {
+	s, _ := server(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Retry-After", "0")
+		failing(503, "overloaded")(w, nil)
+	}, ok)
+	var waits []time.Duration
+	_, err := New(WithBaseURL(s.URL), WithAPIKey(""), withSleep(func(_ context.Context, d time.Duration) error {
+		waits = append(waits, d)
+		return nil
+	})).Analyze(context.Background(), "hi")
+
+	if err != nil || len(waits) != 1 || waits[0] != 0 {
+		t.Errorf("waits %v, error %v", waits, err)
+	}
+}
+
+func TestCancellingTheContextStopsTheWaitBeforeARetry(t *testing.T) {
+	s, calls := server(t, failing(503, "overloaded"))
+	ctx, cancel := context.WithCancel(context.Background())
+	client := New(WithBaseURL(s.URL), WithAPIKey(""), withSleep(func(ctx context.Context, d time.Duration) error {
+		cancel()
+		return sleepFor(ctx, time.Hour)
+	}))
+
+	_, err := client.Analyze(ctx, "hi")
+	if !errors.Is(err, context.Canceled) || calls.Load() != 1 {
+		t.Errorf("error %v after %d requests", err, calls.Load())
+	}
+}
+
+func TestACancelledContextIsNotANetworkError(t *testing.T) {
+	s, _ := server(t, ok)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, err := New(WithBaseURL(s.URL), WithAPIKey(""), withSleep(noSleep)).Analyze(ctx, "hi")
+	var network *NetworkError
+	if !errors.Is(err, context.Canceled) || errors.As(err, &network) {
+		t.Errorf("%T %v", err, err)
+	}
+}
+
+func TestSettingsThatCannotWorkPanic(t *testing.T) {
+	for name, option := range map[string]Option{
+		"negative retries":    WithMaxRetries(-1),
+		"zero timeout":        WithTimeout(0),
+		"negative cache size": WithCache(&CacheOptions{MaxSize: -1}),
+	} {
+		t.Run(name, func(t *testing.T) {
+			defer func() {
+				if recover() == nil {
+					t.Error("no panic")
+				}
+			}()
+			New(option)
+		})
+	}
+}

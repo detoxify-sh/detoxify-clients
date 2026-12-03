@@ -1,0 +1,180 @@
+// Plays every case in conformance/cases.json against this client. The rules for a runner are at
+// the top of that file. The server is started outside, by hand with
+// `node ../conformance/server.mjs`, and given as DETOXIFY_CONFORMANCE_URL; without it, the
+// cases are skipped.
+import 'dart:convert';
+import 'dart:io';
+import 'dart:math';
+
+import 'package:detoxify_sh/detoxify_sh.dart';
+import 'package:test/test.dart';
+
+/// Whether an exception is of the class a case names, by the class itself rather than its name,
+/// so a subclass of the wrong family cannot pass by being named alike.
+final Map<String, bool Function(Object)> _isA = {
+  'DetoxifyException': (e) => e is DetoxifyException,
+  'InvalidRequestException': (e) => e is InvalidRequestException,
+  'AuthenticationException': (e) => e is AuthenticationException,
+  'QuotaExceededException': (e) => e is QuotaExceededException,
+  'AccountSuspendedException': (e) => e is AccountSuspendedException,
+  'RateLimitException': (e) => e is RateLimitException,
+  'ServiceUnavailableException': (e) => e is ServiceUnavailableException,
+  'NetworkException': (e) => e is NetworkException,
+};
+
+Future<Object?> _getJson(HttpClient http, Uri uri,
+    {String method = 'GET'}) async {
+  final request = await http.openUrl(method, uri);
+  final response = await request.close();
+  return jsonDecode(await response.transform(utf8.decoder).join());
+}
+
+/// A port nothing listens on: bound, then released.
+Future<int> _closedPort() async {
+  final socket = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+  final port = socket.port;
+  await socket.close();
+  return port;
+}
+
+void main() {
+  final server = Platform.environment['DETOXIFY_CONFORMANCE_URL'];
+  // Without a server there is nothing to play, and the cases may not be beside this package
+  // either (as in the package on pub.dev), so they are not read.
+  if (server == null) {
+    test('conformance', skip: 'DETOXIFY_CONFORMANCE_URL is not set', () {});
+    return;
+  }
+  final file =
+      File.fromUri(Directory.current.uri.resolve('../conformance/cases.json'));
+  final suite = jsonDecode(file.readAsStringSync()) as Map<String, Object?>;
+  final apiKey = suite['apiKey'] as String;
+  final userAgent = RegExp(suite['userAgent'] as String);
+  final cases = (suite['cases'] as List<Object?>).cast<Map<String, Object?>>();
+  final http = HttpClient();
+
+  tearDownAll(() => http.close(force: true));
+
+  group('conformance', () {
+    for (final entry in cases) {
+      final name = entry['name'] as String;
+
+      test(name, () async {
+        final options = (entry['client'] as Map<String, Object?>?) ?? const {};
+        final expected = entry['expect'] as Map<String, Object?>;
+        final env = ((entry['env'] as Map<String, Object?>?) ?? const {})
+            .cast<String, String>();
+        final timeoutMs = options['timeoutMs'] as int?;
+        await _getJson(http, Uri.parse('$server/_requests/$name'),
+            method: 'DELETE');
+
+        final delays = <double>[];
+        final client = Detoxify(
+          apiKey: options['apiKey'] as String?,
+          baseUrl: entry['connect'] == 'refused'
+              ? 'http://127.0.0.1:${await _closedPort()}'
+              : '$server/case/$name',
+          maxRetries: options['maxRetries'] as int? ?? 2,
+          timeout: timeoutMs == null
+              ? const Duration(seconds: 30)
+              : Duration(milliseconds: timeoutMs),
+          // The process's environment cannot be changed from Dart, so the case's is handed in.
+          environment: env,
+          sleep: (delay) async => delays.add(delay.inMicroseconds / 1e6),
+        );
+        addTearDown(() => client.close(force: true));
+
+        Object? outcome;
+        try {
+          outcome = (await client.analyze(entry['text'] as String)).toJson();
+        } on DetoxifyException catch (error) {
+          outcome = error;
+        }
+
+        // The outcome is reduced to what the case states, then compared whole.
+        final expectedError = expected['error'] as Map<String, Object?>?;
+        if (expectedError == null) {
+          expect(outcome, isA<Map<String, Object>>(), reason: '$outcome');
+          expect(outcome, equals(expected['result']));
+        } else {
+          expect(outcome, isA<DetoxifyException>(),
+              reason: 'returned $outcome');
+          final error = outcome as DetoxifyException;
+          // 'Error' in a case's class is 'Exception' in Dart.
+          final className = (expectedError['class'] as String).replaceFirst(
+            RegExp(r'Error$'),
+            'Exception',
+          );
+          expect(
+              {
+                'class': error.runtimeType.toString(),
+                'isA': _isA[className]!(error),
+                'code': error.code,
+                'status': error.status,
+                if (expectedError.containsKey('message'))
+                  'message': error.message,
+                'helpUrl': error.helpUrl,
+                'details': error.details
+                    ?.map((detail) =>
+                        {'path': detail.path, 'message': detail.message})
+                    .toList(),
+                'retryAfter': error.retryAfter?.inSeconds,
+                'leaksKey': error.toString().contains(apiKey),
+              },
+              equals({
+                ...expectedError,
+                'class': className,
+                'isA': true,
+                'leaksKey': false
+              }));
+        }
+
+        final planned = (expected['delays'] as List<Object?>?) ?? const [];
+        expect([
+          for (final (retry, seconds) in delays.indexed)
+            retry < planned.length &&
+                    planned[retry] == 'backoff' &&
+                    seconds >= 0.25 * pow(2, retry) &&
+                    seconds <= 0.75 * pow(2, retry)
+                ? 'backoff'
+                : seconds,
+        ], equals(planned));
+
+        final requests =
+            (await _getJson(http, Uri.parse('$server/_requests/$name'))
+                    as List<Object?>)
+                .cast<Map<String, Object?>>();
+        final headersOf = [
+          for (final r in requests) (r['headers'] as Map<String, Object?>)
+        ];
+        if (expected['attempts'] != null) {
+          expect(requests, hasLength(expected['attempts']));
+        }
+        final request = expected['request'] as Map<String, Object?>?;
+        if (request != null && request.containsKey('authorization')) {
+          expect(headersOf.firstOrNull?['authorization'],
+              equals(request['authorization']));
+        }
+        for (final (index, recorded) in requests.indexed) {
+          final headers = headersOf[index];
+          expect(
+              {
+                'method': recorded['method'],
+                'path': recorded['path'],
+                'json': RegExp('^application/json')
+                    .hasMatch('${headers['content-type']}'),
+                'userAgent': userAgent.hasMatch('${headers['user-agent']}'),
+                'body': jsonDecode(recorded['body'] as String),
+              },
+              equals({
+                'method': 'POST',
+                'path': '/v1/analyze',
+                'json': true,
+                'userAgent': true,
+                'body': {'text': entry['text']},
+              }));
+        }
+      });
+    }
+  });
+}

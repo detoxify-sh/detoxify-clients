@@ -1,0 +1,21 @@
+# Starts the shared conformance server (Node) for the rest of the job and puts its address in
+# DETOXIFY_CONFORMANCE_URL. The Go, Rust, Elixir, Swift and Dart tests skip their conformance
+# cases without it, rather than each starting a Node process of its own.
+name: Conformance server
+description: Start conformance/server.mjs and export DETOXIFY_CONFORMANCE_URL
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@v4
+      with:
+        node-version: "24"
+    - shell: bash
+      run: |
+        node conformance/server.mjs > "$RUNNER_TEMP/conformance-url" &
+        for _ in $(seq 100); do
+          test -s "$RUNNER_TEMP/conformance-url" && break
+          sleep 0.1
+        done
+        url=$(head -n 1 "$RUNNER_TEMP/conformance-url")
+        test -n "$url" || { echo "the conformance server did not start"; exit 1; }
+        echo "DETOXIFY_CONFORMANCE_URL=$url" >> "$GITHUB_ENV"

@@ -1,0 +1,112 @@
+import Foundation
+
+/// Anything the API refused, or that went wrong reaching it. Every error `analyze(_:)` throws
+/// is a `DetoxifyError`, except a `CancellationError` when the caller's task was cancelled.
+///
+/// Branch on `kind` for one kind of problem, or on `code`. `code` is the API's stable error
+/// code, a string so that a code newer than this client still arrives (as `.other`);
+/// `unexpected_response` when the answer was not the API's; nil for a network problem.
+/// `message` is for people and may change.
+///
+/// One struct with a `kind`, rather than a type per kind, because that is how Swift code
+/// matches errors: `catch let error as DetoxifyError where error.kind == .quotaExceeded`.
+public struct DetoxifyError: Error, Sendable, CustomStringConvertible {
+    public enum Kind: Sendable, Hashable, CaseIterable {
+        /// The text is empty or too long (`invalid_request`, `payload_too_large`).
+        case invalidRequest
+        /// The API key was not accepted (`unauthorized`).
+        case authentication
+        /// The free plan's month (`quota_exceeded`) or the day's calls without a key
+        /// (`anonymous_quota_exceeded`) are used up. `helpURL` says where to get more.
+        case quotaExceeded
+        /// Unpaid usage must be paid first (`account_suspended`). See `helpURL`.
+        case accountSuspended
+        /// Too many requests in a short time (`rate_limited`). Retried automatically first.
+        case rateLimit
+        /// The service could not answer right now. Retried automatically first, except
+        /// `internal_error`.
+        case serviceUnavailable
+        /// The API could not be reached, or did not answer in time. Retried automatically first.
+        case network
+        /// Anything else: a code this client does not know, or `unexpected_response`.
+        case other
+    }
+
+    /// One problem with one field of a request, on `invalid_request`.
+    public struct Detail: Sendable, Hashable {
+        public var path: String
+        public var message: String
+
+        public init(path: String, message: String) {
+            self.path = path
+            self.message = message
+        }
+    }
+
+    public let kind: Kind
+    /// The API's error code; `unexpected_response` if the answer was not the API's; nil for a
+    /// network problem.
+    public let code: String?
+    /// The HTTP status, or nil if no response arrived.
+    public let status: Int?
+    /// For people; it may change. Branch on `kind` or `code` instead.
+    public let message: String
+    /// Per-field problems, on `invalid_request`.
+    public let details: [Detail]?
+    /// Where a person can resolve it: subscribe, pay or sign up. On quota and suspension.
+    public let helpURL: URL?
+    /// How long the API asked us to wait before trying again, if it said.
+    public let retryAfter: Duration?
+    /// What failed underneath a `.network` error (a `URLError`, or the timeout).
+    public let underlyingError: (any Error)?
+
+    public init(
+        kind: Kind,
+        code: String?,
+        status: Int?,
+        message: String,
+        details: [Detail]? = nil,
+        helpURL: URL? = nil,
+        retryAfter: Duration? = nil,
+        underlyingError: (any Error)? = nil
+    ) {
+        self.kind = kind
+        self.code = code
+        self.status = status
+        self.message = message
+        self.details = details
+        self.helpURL = helpURL
+        self.retryAfter = retryAfter
+        self.underlyingError = underlyingError
+    }
+
+    /// The kind for an API error code. A code not listed here is `.other`.
+    static func kind(for code: String) -> Kind {
+        switch code {
+        case "invalid_request", "payload_too_large": .invalidRequest
+        case "unauthorized": .authentication
+        case "quota_exceeded", "anonymous_quota_exceeded": .quotaExceeded
+        case "account_suspended": .accountSuspended
+        case "rate_limited": .rateLimit
+        case "internal_error", "analysis_failed", "overloaded", "auth_unavailable",
+            "metering_unavailable", "analysis_timeout":
+            .serviceUnavailable
+        default: .other
+        }
+    }
+
+    // Built only from what the API answered and our own words. The request (and so the key)
+    // is never part of it; a URLError's own description, which names the URL, is left to
+    // `underlyingError`.
+    public var description: String {
+        var parts: [String] = []
+        if let code { parts.append(code) }
+        if let status { parts.append("HTTP \(status)") }
+        let context = parts.isEmpty ? "" : " (\(parts.joined(separator: ", ")))"
+        return "DetoxifyError.\(kind)\(context): \(message)"
+    }
+}
+
+extension DetoxifyError: LocalizedError {
+    public var errorDescription: String? { description }
+}

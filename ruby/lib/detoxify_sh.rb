@@ -1,0 +1,7 @@
+# frozen_string_literal: true
+
+# Client for the Detoxify API: toxicity scores for any text, from one call.
+require_relative "detoxify_sh/version"
+require_relative "detoxify_sh/errors"
+require_relative "detoxify_sh/lru_cache"
+require_relative "detoxify_sh/client"

@@ -1,0 +1,9 @@
+vendor/
+composer.lock
+.phpunit.result.cache
+.phpunit.cache/
+
+# Swift: Package.swift is at the root, so SwiftPM writes here.
+/.build/
+/.swiftpm/
+/Package.resolved

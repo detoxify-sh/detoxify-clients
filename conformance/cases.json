@@ -1,0 +1,1095 @@
+{
+  "$comment": [
+    "The behaviour every client library shares. Each client's conformance runner plays every case against server.mjs.",
+    "A runner points the client at <server>/case/<name> (for connect=refused, at a closed port), sets DETOXIFY_API_KEY only when env lists it,",
+    "replaces the client's sleep so no real time passes and records each delay in seconds, calls analyze(text), then checks expect.",
+    "client: options for the client. Omitted maxRetries means the default (2); omitted timeoutMs means the default (30000).",
+    "expect.delays: a number is exact seconds; 'backoff' is the n-th retry's backoff (n = 0, 1, ...), within [0.25 * 2^n, 0.75 * 2^n] seconds.",
+    "expect.attempts: how many requests the server recorded (null: not checked). expect.request: checked on the first request; null means absent.",
+    "Every request: POST <base>/v1/analyze, content-type application/json, body parsing to exactly {text}, user-agent matching userAgent.",
+    "Every error: class ('Error' is 'Exception' in Java, .NET and Dart; Go, Rust and Swift map a class to their own form, see their runners), code, status, helpUrl, details and retryAfter as listed, message when listed,",
+    "and its string form never contains apiKey."
+  ],
+  "apiKey": "dtx_conformance_0123456789abcdef",
+  "userAgent": "^detoxify-sh-(node|python|ruby|php|java|dotnet|go|rust|elixir|swift|dart)/\\d+\\.\\d+\\.\\d+(-[0-9A-Za-z.]+)? \\(.+\\)$",
+  "cases": [
+    {
+      "name": "success",
+      "description": "A keyed call returns the scores, sent as JSON with the key and a User-Agent.",
+      "client": {
+        "apiKey": "dtx_conformance_0123456789abcdef"
+      },
+      "text": "You are a wonderful person",
+      "responses": [
+        {
+          "status": 200,
+          "body": {
+            "model": "original",
+            "scores": {
+              "toxicity": 0.0007,
+              "severe_toxicity": 0.0001,
+              "obscene": 0.0002,
+              "threat": 0.00014,
+              "insult": 0.00018,
+              "identity_attack": 0.00014
+            }
+          }
+        }
+      ],
+      "expect": {
+        "result": {
+          "model": "original",
+          "scores": {
+            "toxicity": 0.0007,
+            "severe_toxicity": 0.0001,
+            "obscene": 0.0002,
+            "threat": 0.00014,
+            "insult": 0.00018,
+            "identity_attack": 0.00014
+          }
+        },
+        "attempts": 1,
+        "request": {
+          "authorization": "Bearer dtx_conformance_0123456789abcdef"
+        }
+      }
+    },
+    {
+      "name": "anonymous",
+      "description": "With no key, given or in the environment, no Authorization header is sent.",
+      "client": {},
+      "text": "hello",
+      "responses": [
+        {
+          "status": 200,
+          "body": {
+            "model": "original",
+            "scores": {
+              "toxicity": 0.0007,
+              "severe_toxicity": 0.0001,
+              "obscene": 0.0002,
+              "threat": 0.00014,
+              "insult": 0.00018,
+              "identity_attack": 0.00014
+            }
+          }
+        }
+      ],
+      "expect": {
+        "result": {
+          "model": "original",
+          "scores": {
+            "toxicity": 0.0007,
+            "severe_toxicity": 0.0001,
+            "obscene": 0.0002,
+            "threat": 0.00014,
+            "insult": 0.00018,
+            "identity_attack": 0.00014
+          }
+        },
+        "attempts": 1,
+        "request": {
+          "authorization": null
+        }
+      }
+    },
+    {
+      "name": "key_from_environment",
+      "description": "With no key given, DETOXIFY_API_KEY is used.",
+      "client": {},
+      "env": {
+        "DETOXIFY_API_KEY": "dtx_conformance_0123456789abcdef"
+      },
+      "text": "hello",
+      "responses": [
+        {
+          "status": 200,
+          "body": {
+            "model": "original",
+            "scores": {
+              "toxicity": 0.0007,
+              "severe_toxicity": 0.0001,
+              "obscene": 0.0002,
+              "threat": 0.00014,
+              "insult": 0.00018,
+              "identity_attack": 0.00014
+            }
+          }
+        }
+      ],
+      "expect": {
+        "result": {
+          "model": "original",
+          "scores": {
+            "toxicity": 0.0007,
+            "severe_toxicity": 0.0001,
+            "obscene": 0.0002,
+            "threat": 0.00014,
+            "insult": 0.00018,
+            "identity_attack": 0.00014
+          }
+        },
+        "attempts": 1,
+        "request": {
+          "authorization": "Bearer dtx_conformance_0123456789abcdef"
+        }
+      }
+    },
+    {
+      "name": "unicode",
+      "description": "Text outside ASCII, U+2028, quotes, backslashes and control characters arrive exactly.",
+      "client": {
+        "apiKey": "dtx_conformance_0123456789abcdef"
+      },
+      "text": "Ça va? 你好 👋🏽 line sep \"quoted\" \\ back\nslash\ttab\u0001",
+      "responses": [
+        {
+          "status": 200,
+          "body": {
+            "model": "original",
+            "scores": {
+              "toxicity": 0.0007,
+              "severe_toxicity": 0.0001,
+              "obscene": 0.0002,
+              "threat": 0.00014,
+              "insult": 0.00018,
+              "identity_attack": 0.00014
+            }
+          }
+        }
+      ],
+      "expect": {
+        "result": {
+          "model": "original",
+          "scores": {
+            "toxicity": 0.0007,
+            "severe_toxicity": 0.0001,
+            "obscene": 0.0002,
+            "threat": 0.00014,
+            "insult": 0.00018,
+            "identity_attack": 0.00014
+          }
+        },
+        "attempts": 1
+      }
+    },
+    {
+      "name": "extra_fields",
+      "description": "Fields the client does not know, in the response or its scores, are ignored.",
+      "client": {
+        "apiKey": "dtx_conformance_0123456789abcdef"
+      },
+      "text": "hello",
+      "responses": [
+        {
+          "status": 200,
+          "body": {
+            "model": "original",
+            "scores": {
+              "toxicity": 0.0007,
+              "severe_toxicity": 0.0001,
+              "obscene": 0.0002,
+              "threat": 0.00014,
+              "insult": 0.00018,
+              "identity_attack": 0.00014,
+              "a_new_score": 0.5
+            },
+            "request_id": "abc"
+          }
+        }
+      ],
+      "expect": {
+        "result": {
+          "model": "original",
+          "scores": {
+            "toxicity": 0.0007,
+            "severe_toxicity": 0.0001,
+            "obscene": 0.0002,
+            "threat": 0.00014,
+            "insult": 0.00018,
+            "identity_attack": 0.00014
+          }
+        },
+        "attempts": 1
+      }
+    },
+    {
+      "name": "error_invalid_request",
+      "description": "invalid_request (400) raises InvalidRequestError, without retrying.",
+      "client": {
+        "apiKey": "dtx_conformance_0123456789abcdef",
+        "maxRetries": 2
+      },
+      "text": "hello",
+      "responses": [
+        {
+          "status": 400,
+          "body": {
+            "error": {
+              "code": "invalid_request",
+              "message": "Message for invalid_request.",
+              "details": [
+                {
+                  "path": "text",
+                  "message": "must contain non-whitespace text"
+                }
+              ]
+            }
+          }
+        }
+      ],
+      "expect": {
+        "error": {
+          "class": "InvalidRequestError",
+          "code": "invalid_request",
+          "status": 400,
+          "message": "Message for invalid_request.",
+          "helpUrl": null,
+          "details": [
+            {
+              "path": "text",
+              "message": "must contain non-whitespace text"
+            }
+          ],
+          "retryAfter": null
+        },
+        "attempts": 1,
+        "delays": []
+      }
+    },
+    {
+      "name": "error_unauthorized",
+      "description": "unauthorized (401) raises AuthenticationError, without retrying.",
+      "client": {
+        "apiKey": "dtx_conformance_0123456789abcdef",
+        "maxRetries": 2
+      },
+      "text": "hello",
+      "responses": [
+        {
+          "status": 401,
+          "body": {
+            "error": {
+              "code": "unauthorized",
+              "message": "Message for unauthorized."
+            }
+          }
+        }
+      ],
+      "expect": {
+        "error": {
+          "class": "AuthenticationError",
+          "code": "unauthorized",
+          "status": 401,
+          "message": "Message for unauthorized.",
+          "helpUrl": null,
+          "details": null,
+          "retryAfter": null
+        },
+        "attempts": 1,
+        "delays": []
+      }
+    },
+    {
+      "name": "error_signup_not_allowed",
+      "description": "signup_not_allowed (403) raises DetoxifyError, without retrying.",
+      "client": {
+        "apiKey": "dtx_conformance_0123456789abcdef",
+        "maxRetries": 2
+      },
+      "text": "hello",
+      "responses": [
+        {
+          "status": 403,
+          "body": {
+            "error": {
+              "code": "signup_not_allowed",
+              "message": "Message for signup_not_allowed."
+            }
+          }
+        }
+      ],
+      "expect": {
+        "error": {
+          "class": "DetoxifyError",
+          "code": "signup_not_allowed",
+          "status": 403,
+          "message": "Message for signup_not_allowed.",
+          "helpUrl": null,
+          "details": null,
+          "retryAfter": null
+        },
+        "attempts": 1,
+        "delays": []
+      }
+    },
+    {
+      "name": "error_not_found",
+      "description": "not_found (404) raises DetoxifyError, without retrying.",
+      "client": {
+        "apiKey": "dtx_conformance_0123456789abcdef",
+        "maxRetries": 2
+      },
+      "text": "hello",
+      "responses": [
+        {
+          "status": 404,
+          "body": {
+            "error": {
+              "code": "not_found",
+              "message": "Message for not_found."
+            }
+          }
+        }
+      ],
+      "expect": {
+        "error": {
+          "class": "DetoxifyError",
+          "code": "not_found",
+          "status": 404,
+          "message": "Message for not_found.",
+          "helpUrl": null,
+          "details": null,
+          "retryAfter": null
+        },
+        "attempts": 1,
+        "delays": []
+      }
+    },
+    {
+      "name": "error_payload_too_large",
+      "description": "payload_too_large (413) raises InvalidRequestError, without retrying.",
+      "client": {
+        "apiKey": "dtx_conformance_0123456789abcdef",
+        "maxRetries": 2
+      },
+      "text": "hello",
+      "responses": [
+        {
+          "status": 413,
+          "body": {
+            "error": {
+              "code": "payload_too_large",
+              "message": "Message for payload_too_large."
+            }
+          }
+        }
+      ],
+      "expect": {
+        "error": {
+          "class": "InvalidRequestError",
+          "code": "payload_too_large",
+          "status": 413,
+          "message": "Message for payload_too_large.",
+          "helpUrl": null,
+          "details": null,
+          "retryAfter": null
+        },
+        "attempts": 1,
+        "delays": []
+      }
+    },
+    {
+      "name": "error_quota_exceeded",
+      "description": "quota_exceeded (429) raises QuotaExceededError, without retrying.",
+      "client": {
+        "apiKey": "dtx_conformance_0123456789abcdef",
+        "maxRetries": 2
+      },
+      "text": "hello",
+      "responses": [
+        {
+          "status": 429,
+          "body": {
+            "error": {
+              "code": "quota_exceeded",
+              "message": "Message for quota_exceeded.",
+              "help_url": "https://console.example.test/plan/"
+            }
+          }
+        }
+      ],
+      "expect": {
+        "error": {
+          "class": "QuotaExceededError",
+          "code": "quota_exceeded",
+          "status": 429,
+          "message": "Message for quota_exceeded.",
+          "helpUrl": "https://console.example.test/plan/",
+          "details": null,
+          "retryAfter": null
+        },
+        "attempts": 1,
+        "delays": []
+      }
+    },
+    {
+      "name": "error_account_suspended",
+      "description": "account_suspended (402) raises AccountSuspendedError, without retrying.",
+      "client": {
+        "apiKey": "dtx_conformance_0123456789abcdef",
+        "maxRetries": 2
+      },
+      "text": "hello",
+      "responses": [
+        {
+          "status": 402,
+          "body": {
+            "error": {
+              "code": "account_suspended",
+              "message": "Message for account_suspended.",
+              "help_url": "https://console.example.test/plan/"
+            }
+          }
+        }
+      ],
+      "expect": {
+        "error": {
+          "class": "AccountSuspendedError",
+          "code": "account_suspended",
+          "status": 402,
+          "message": "Message for account_suspended.",
+          "helpUrl": "https://console.example.test/plan/",
+          "details": null,
+          "retryAfter": null
+        },
+        "attempts": 1,
+        "delays": []
+      }
+    },
+    {
+      "name": "error_anonymous_quota_exceeded",
+      "description": "anonymous_quota_exceeded (429) raises QuotaExceededError, without retrying.",
+      "client": {
+        "apiKey": "dtx_conformance_0123456789abcdef",
+        "maxRetries": 2
+      },
+      "text": "hello",
+      "responses": [
+        {
+          "status": 429,
+          "body": {
+            "error": {
+              "code": "anonymous_quota_exceeded",
+              "message": "Message for anonymous_quota_exceeded.",
+              "help_url": "https://console.example.test/login/"
+            }
+          }
+        }
+      ],
+      "expect": {
+        "error": {
+          "class": "QuotaExceededError",
+          "code": "anonymous_quota_exceeded",
+          "status": 429,
+          "message": "Message for anonymous_quota_exceeded.",
+          "helpUrl": "https://console.example.test/login/",
+          "details": null,
+          "retryAfter": null
+        },
+        "attempts": 1,
+        "delays": []
+      }
+    },
+    {
+      "name": "error_rate_limited",
+      "description": "rate_limited (429) raises RateLimitError, after retrying.",
+      "client": {
+        "apiKey": "dtx_conformance_0123456789abcdef",
+        "maxRetries": 2
+      },
+      "text": "hello",
+      "responses": [
+        {
+          "status": 429,
+          "body": {
+            "error": {
+              "code": "rate_limited",
+              "message": "Message for rate_limited."
+            }
+          }
+        }
+      ],
+      "expect": {
+        "error": {
+          "class": "RateLimitError",
+          "code": "rate_limited",
+          "status": 429,
+          "message": "Message for rate_limited.",
+          "helpUrl": null,
+          "details": null,
+          "retryAfter": null
+        },
+        "attempts": 3,
+        "delays": ["backoff", "backoff"]
+      }
+    },
+    {
+      "name": "error_internal_error",
+      "description": "internal_error (500) raises ServiceUnavailableError, without retrying.",
+      "client": {
+        "apiKey": "dtx_conformance_0123456789abcdef",
+        "maxRetries": 2
+      },
+      "text": "hello",
+      "responses": [
+        {
+          "status": 500,
+          "body": {
+            "error": {
+              "code": "internal_error",
+              "message": "Message for internal_error."
+            }
+          }
+        }
+      ],
+      "expect": {
+        "error": {
+          "class": "ServiceUnavailableError",
+          "code": "internal_error",
+          "status": 500,
+          "message": "Message for internal_error.",
+          "helpUrl": null,
+          "details": null,
+          "retryAfter": null
+        },
+        "attempts": 1,
+        "delays": []
+      }
+    },
+    {
+      "name": "error_analysis_failed",
+      "description": "analysis_failed (502) raises ServiceUnavailableError, after retrying.",
+      "client": {
+        "apiKey": "dtx_conformance_0123456789abcdef",
+        "maxRetries": 2
+      },
+      "text": "hello",
+      "responses": [
+        {
+          "status": 502,
+          "body": {
+            "error": {
+              "code": "analysis_failed",
+              "message": "Message for analysis_failed."
+            }
+          }
+        }
+      ],
+      "expect": {
+        "error": {
+          "class": "ServiceUnavailableError",
+          "code": "analysis_failed",
+          "status": 502,
+          "message": "Message for analysis_failed.",
+          "helpUrl": null,
+          "details": null,
+          "retryAfter": null
+        },
+        "attempts": 3,
+        "delays": ["backoff", "backoff"]
+      }
+    },
+    {
+      "name": "error_overloaded",
+      "description": "overloaded (503) raises ServiceUnavailableError, after retrying.",
+      "client": {
+        "apiKey": "dtx_conformance_0123456789abcdef",
+        "maxRetries": 2
+      },
+      "text": "hello",
+      "responses": [
+        {
+          "status": 503,
+          "body": {
+            "error": {
+              "code": "overloaded",
+              "message": "Message for overloaded."
+            }
+          }
+        }
+      ],
+      "expect": {
+        "error": {
+          "class": "ServiceUnavailableError",
+          "code": "overloaded",
+          "status": 503,
+          "message": "Message for overloaded.",
+          "helpUrl": null,
+          "details": null,
+          "retryAfter": null
+        },
+        "attempts": 3,
+        "delays": ["backoff", "backoff"]
+      }
+    },
+    {
+      "name": "error_auth_unavailable",
+      "description": "auth_unavailable (503) raises ServiceUnavailableError, after retrying.",
+      "client": {
+        "apiKey": "dtx_conformance_0123456789abcdef",
+        "maxRetries": 2
+      },
+      "text": "hello",
+      "responses": [
+        {
+          "status": 503,
+          "body": {
+            "error": {
+              "code": "auth_unavailable",
+              "message": "Message for auth_unavailable."
+            }
+          }
+        }
+      ],
+      "expect": {
+        "error": {
+          "class": "ServiceUnavailableError",
+          "code": "auth_unavailable",
+          "status": 503,
+          "message": "Message for auth_unavailable.",
+          "helpUrl": null,
+          "details": null,
+          "retryAfter": null
+        },
+        "attempts": 3,
+        "delays": ["backoff", "backoff"]
+      }
+    },
+    {
+      "name": "error_metering_unavailable",
+      "description": "metering_unavailable (503) raises ServiceUnavailableError, after retrying.",
+      "client": {
+        "apiKey": "dtx_conformance_0123456789abcdef",
+        "maxRetries": 2
+      },
+      "text": "hello",
+      "responses": [
+        {
+          "status": 503,
+          "body": {
+            "error": {
+              "code": "metering_unavailable",
+              "message": "Message for metering_unavailable."
+            }
+          }
+        }
+      ],
+      "expect": {
+        "error": {
+          "class": "ServiceUnavailableError",
+          "code": "metering_unavailable",
+          "status": 503,
+          "message": "Message for metering_unavailable.",
+          "helpUrl": null,
+          "details": null,
+          "retryAfter": null
+        },
+        "attempts": 3,
+        "delays": ["backoff", "backoff"]
+      }
+    },
+    {
+      "name": "error_analysis_timeout",
+      "description": "analysis_timeout (504) raises ServiceUnavailableError, after retrying.",
+      "client": {
+        "apiKey": "dtx_conformance_0123456789abcdef",
+        "maxRetries": 2
+      },
+      "text": "hello",
+      "responses": [
+        {
+          "status": 504,
+          "body": {
+            "error": {
+              "code": "analysis_timeout",
+              "message": "Message for analysis_timeout."
+            }
+          }
+        }
+      ],
+      "expect": {
+        "error": {
+          "class": "ServiceUnavailableError",
+          "code": "analysis_timeout",
+          "status": 504,
+          "message": "Message for analysis_timeout.",
+          "helpUrl": null,
+          "details": null,
+          "retryAfter": null
+        },
+        "attempts": 3,
+        "delays": ["backoff", "backoff"]
+      }
+    },
+    {
+      "name": "retry_after_then_success",
+      "description": "rate_limited with Retry-After waits that many seconds, then succeeds.",
+      "client": {
+        "apiKey": "dtx_conformance_0123456789abcdef"
+      },
+      "text": "hello",
+      "responses": [
+        {
+          "status": 429,
+          "headers": {
+            "retry-after": "2"
+          },
+          "body": {
+            "error": {
+              "code": "rate_limited",
+              "message": "Slow down."
+            }
+          }
+        },
+        {
+          "status": 200,
+          "body": {
+            "model": "original",
+            "scores": {
+              "toxicity": 0.0007,
+              "severe_toxicity": 0.0001,
+              "obscene": 0.0002,
+              "threat": 0.00014,
+              "insult": 0.00018,
+              "identity_attack": 0.00014
+            }
+          }
+        }
+      ],
+      "expect": {
+        "result": {
+          "model": "original",
+          "scores": {
+            "toxicity": 0.0007,
+            "severe_toxicity": 0.0001,
+            "obscene": 0.0002,
+            "threat": 0.00014,
+            "insult": 0.00018,
+            "identity_attack": 0.00014
+          }
+        },
+        "attempts": 2,
+        "delays": [2]
+      }
+    },
+    {
+      "name": "retry_after_capped",
+      "description": "A Retry-After beyond 60 seconds waits 60.",
+      "client": {
+        "apiKey": "dtx_conformance_0123456789abcdef"
+      },
+      "text": "hello",
+      "responses": [
+        {
+          "status": 503,
+          "headers": {
+            "retry-after": "120"
+          },
+          "body": {
+            "error": {
+              "code": "overloaded",
+              "message": "Busy."
+            }
+          }
+        },
+        {
+          "status": 200,
+          "body": {
+            "model": "original",
+            "scores": {
+              "toxicity": 0.0007,
+              "severe_toxicity": 0.0001,
+              "obscene": 0.0002,
+              "threat": 0.00014,
+              "insult": 0.00018,
+              "identity_attack": 0.00014
+            }
+          }
+        }
+      ],
+      "expect": {
+        "result": {
+          "model": "original",
+          "scores": {
+            "toxicity": 0.0007,
+            "severe_toxicity": 0.0001,
+            "obscene": 0.0002,
+            "threat": 0.00014,
+            "insult": 0.00018,
+            "identity_attack": 0.00014
+          }
+        },
+        "attempts": 2,
+        "delays": [60]
+      }
+    },
+    {
+      "name": "retry_after_on_error",
+      "description": "An error that is not retried still reports its Retry-After.",
+      "client": {
+        "apiKey": "dtx_conformance_0123456789abcdef"
+      },
+      "text": "hello",
+      "responses": [
+        {
+          "status": 429,
+          "headers": {
+            "retry-after": "3600"
+          },
+          "body": {
+            "error": {
+              "code": "anonymous_quota_exceeded",
+              "message": "Daily limit."
+            }
+          }
+        }
+      ],
+      "expect": {
+        "error": {
+          "class": "QuotaExceededError",
+          "code": "anonymous_quota_exceeded",
+          "status": 429,
+          "message": "Daily limit.",
+          "helpUrl": null,
+          "details": null,
+          "retryAfter": 3600
+        },
+        "attempts": 1,
+        "delays": []
+      }
+    },
+    {
+      "name": "overloaded_then_success",
+      "description": "A retried error followed by success returns the result.",
+      "client": {
+        "apiKey": "dtx_conformance_0123456789abcdef"
+      },
+      "text": "hello",
+      "responses": [
+        {
+          "status": 503,
+          "body": {
+            "error": {
+              "code": "overloaded",
+              "message": "Busy."
+            }
+          }
+        },
+        {
+          "status": 200,
+          "body": {
+            "model": "original",
+            "scores": {
+              "toxicity": 0.0007,
+              "severe_toxicity": 0.0001,
+              "obscene": 0.0002,
+              "threat": 0.00014,
+              "insult": 0.00018,
+              "identity_attack": 0.00014
+            }
+          }
+        }
+      ],
+      "expect": {
+        "result": {
+          "model": "original",
+          "scores": {
+            "toxicity": 0.0007,
+            "severe_toxicity": 0.0001,
+            "obscene": 0.0002,
+            "threat": 0.00014,
+            "insult": 0.00018,
+            "identity_attack": 0.00014
+          }
+        },
+        "attempts": 2,
+        "delays": ["backoff"]
+      }
+    },
+    {
+      "name": "no_retries",
+      "description": "maxRetries 0 makes one attempt only.",
+      "client": {
+        "apiKey": "dtx_conformance_0123456789abcdef",
+        "maxRetries": 0
+      },
+      "text": "hello",
+      "responses": [
+        {
+          "status": 503,
+          "body": {
+            "error": {
+              "code": "overloaded",
+              "message": "Busy."
+            }
+          }
+        }
+      ],
+      "expect": {
+        "error": {
+          "class": "ServiceUnavailableError",
+          "code": "overloaded",
+          "status": 503,
+          "message": "Busy.",
+          "helpUrl": null,
+          "details": null,
+          "retryAfter": null
+        },
+        "attempts": 1,
+        "delays": []
+      }
+    },
+    {
+      "name": "unknown_code",
+      "description": "A code this client does not know still arrives, as the base error.",
+      "client": {
+        "apiKey": "dtx_conformance_0123456789abcdef"
+      },
+      "text": "hello",
+      "responses": [
+        {
+          "status": 418,
+          "body": {
+            "error": {
+              "code": "brand_new_code",
+              "message": "Something new."
+            }
+          }
+        }
+      ],
+      "expect": {
+        "error": {
+          "class": "DetoxifyError",
+          "code": "brand_new_code",
+          "status": 418,
+          "message": "Something new.",
+          "helpUrl": null,
+          "details": null,
+          "retryAfter": null
+        },
+        "attempts": 1,
+        "delays": []
+      }
+    },
+    {
+      "name": "proxy_html_502",
+      "description": "A non-JSON 502 (a proxy's page) is unexpected_response, retried like any 502 to 504.",
+      "client": {
+        "apiKey": "dtx_conformance_0123456789abcdef"
+      },
+      "text": "hello",
+      "responses": [
+        {
+          "status": 502,
+          "headers": {
+            "content-type": "text/html"
+          },
+          "rawBody": "<html><body>Bad gateway</body></html>"
+        }
+      ],
+      "expect": {
+        "error": {
+          "class": "DetoxifyError",
+          "code": "unexpected_response",
+          "status": 502,
+          "helpUrl": null,
+          "details": null,
+          "retryAfter": null
+        },
+        "attempts": 3,
+        "delays": ["backoff", "backoff"]
+      }
+    },
+    {
+      "name": "malformed_success",
+      "description": "A 200 without the contract's shape is unexpected_response, not retried.",
+      "client": {
+        "apiKey": "dtx_conformance_0123456789abcdef"
+      },
+      "text": "hello",
+      "responses": [
+        {
+          "status": 200,
+          "body": {
+            "model": "original"
+          }
+        }
+      ],
+      "expect": {
+        "error": {
+          "class": "DetoxifyError",
+          "code": "unexpected_response",
+          "status": 200,
+          "helpUrl": null,
+          "details": null,
+          "retryAfter": null
+        },
+        "attempts": 1,
+        "delays": []
+      }
+    },
+    {
+      "name": "timeout",
+      "description": "An attempt that outlasts the timeout is a NetworkError, and is retried.",
+      "client": {
+        "apiKey": "dtx_conformance_0123456789abcdef",
+        "timeoutMs": 200,
+        "maxRetries": 1
+      },
+      "text": "hello",
+      "responses": [
+        {
+          "status": 200,
+          "body": {
+            "model": "original",
+            "scores": {
+              "toxicity": 0.0007,
+              "severe_toxicity": 0.0001,
+              "obscene": 0.0002,
+              "threat": 0.00014,
+              "insult": 0.00018,
+              "identity_attack": 0.00014
+            }
+          },
+          "delayMs": 2000
+        }
+      ],
+      "expect": {
+        "error": {
+          "class": "NetworkError",
+          "code": null,
+          "status": null,
+          "helpUrl": null,
+          "details": null,
+          "retryAfter": null
+        },
+        "attempts": 2,
+        "delays": ["backoff"]
+      }
+    },
+    {
+      "name": "connection_refused",
+      "description": "Nothing listening is a NetworkError, and is retried. The runner points this case at a closed port.",
+      "connect": "refused",
+      "client": {
+        "apiKey": "dtx_conformance_0123456789abcdef",
+        "maxRetries": 1
+      },
+      "text": "hello",
+      "responses": [],
+      "expect": {
+        "error": {
+          "class": "NetworkError",
+          "code": null,
+          "status": null,
+          "helpUrl": null,
+          "details": null,
+          "retryAfter": null
+        },
+        "attempts": null,
+        "delays": ["backoff"]
+      }
+    }
+  ]
+}

@@ -1,0 +1,728 @@
+//! What the async and blocking clients share: their options, the builder, and every decision
+//! about a response (what it means, whether to retry, how long to wait). Only the sending
+//! differs between the two.
+
+use std::fmt;
+use std::marker::PhantomData;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue, USER_AGENT};
+use serde_json::Value;
+
+use crate::error::{ApiError, Error, ErrorDetail, NetworkError};
+use crate::lru::LruMap;
+use crate::{AnalyzeResult, Detoxify};
+
+/// The production API.
+pub const DEFAULT_BASE_URL: &str = "https://api.detoxify.sh";
+/// How long one attempt may take, by default.
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+/// How many times a call is retried, by default.
+pub const DEFAULT_MAX_RETRIES: u32 = 2;
+
+/// The longest wait a `Retry-After` can ask for; a longer one is waited this long.
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
+
+/// Codes that may succeed if the same call is made again.
+const RETRIED_CODES: [&str; 6] = [
+    "rate_limited",
+    "overloaded",
+    "auth_unavailable",
+    "metering_unavailable",
+    "analysis_failed",
+    "analysis_timeout",
+];
+
+/// How the client keeps the results of recent calls.
+///
+/// Analyzing the same text again within `max_age` returns the stored result without calling
+/// the API, so it is not charged. Errors are never kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CacheOptions {
+    /// How many results to keep; the least recently used goes first. 0 keeps none.
+    pub max_size: usize,
+    /// How long a result is kept after it was fetched, however often it is read. `None` keeps
+    /// it until it is evicted.
+    pub max_age: Option<Duration>,
+}
+
+impl CacheOptions {
+    /// 1,000 results, each kept six hours.
+    pub const DEFAULT: Self = Self {
+        max_size: 1000,
+        max_age: Some(Duration::from_secs(6 * 60 * 60)),
+    };
+
+    /// No cache: every call reaches the API.
+    pub const fn disabled() -> Self {
+        Self {
+            max_size: 0,
+            max_age: None,
+        }
+    }
+}
+
+impl Default for CacheOptions {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+/// A builder setting was not usable.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum BuildError {
+    /// The base URL is not an absolute http or https URL.
+    #[error("the base URL is not an absolute http(s) URL: {0}")]
+    InvalidBaseUrl(String),
+    /// The API key holds characters an HTTP header cannot. The key itself is not repeated.
+    #[error("the API key holds characters that cannot be sent in a header")]
+    InvalidApiKey,
+    /// `max_age` was zero, which would keep nothing; use `CacheOptions::disabled()`.
+    #[error("cache max_age must be more than zero, or None")]
+    InvalidCacheAge,
+    /// The HTTP client could not be created (its TLS setup failed).
+    #[error("the HTTP client could not be created")]
+    Http(#[source] reqwest::Error),
+}
+
+pub(crate) type Clock = Arc<dyn Fn() -> Instant + Send + Sync>;
+
+enum Key {
+    FromEnvironment,
+    Given(String),
+    Without,
+}
+
+/// Configures a client. Start from [`Detoxify::builder`] (or
+/// `blocking::Detoxify::builder` with the `blocking` feature).
+///
+/// ```no_run
+/// use std::time::Duration;
+/// use detoxify_sh::{CacheOptions, Detoxify};
+///
+/// let detoxify = Detoxify::builder()
+///     .api_key("dtx_…") // default: the DETOXIFY_API_KEY environment variable
+///     .base_url("https://api.detoxify.sh") // the default
+///     .timeout(Duration::from_secs(30)) // per attempt
+///     .max_retries(2)
+///     .cache(CacheOptions::default()) // CacheOptions::disabled() turns it off
+///     .build()?;
+/// # Ok::<(), detoxify_sh::BuildError>(())
+/// ```
+#[must_use]
+pub struct Builder<C = Detoxify> {
+    key: Key,
+    base_url: String,
+    timeout: Duration,
+    max_retries: u32,
+    cache: CacheOptions,
+    clock: Option<Clock>,
+    pub(crate) sleep: Option<crate::client::Sleep>,
+    #[cfg(feature = "blocking")]
+    pub(crate) blocking_sleep: Option<crate::blocking::Sleep>,
+    client: PhantomData<fn() -> C>,
+}
+
+impl<C> Builder<C> {
+    pub(crate) fn new() -> Self {
+        Self {
+            key: Key::FromEnvironment,
+            base_url: DEFAULT_BASE_URL.to_string(),
+            timeout: DEFAULT_TIMEOUT,
+            max_retries: DEFAULT_MAX_RETRIES,
+            cache: CacheOptions::DEFAULT,
+            clock: None,
+            sleep: None,
+            #[cfg(feature = "blocking")]
+            blocking_sleep: None,
+            client: PhantomData,
+        }
+    }
+
+    /// Your API key (`dtx_…`). Without this, the `DETOXIFY_API_KEY` environment variable is
+    /// used, read when the client is built. An empty key is the same as none.
+    pub fn api_key(mut self, key: impl Into<String>) -> Self {
+        self.key = Key::Given(key.into());
+        self
+    }
+
+    /// Calls without a key, even if `DETOXIFY_API_KEY` is set. Anonymous calls get a small
+    /// daily allowance.
+    pub fn no_api_key(mut self) -> Self {
+        self.key = Key::Without;
+        self
+    }
+
+    /// The API's address. Defaults to [`DEFAULT_BASE_URL`].
+    pub fn base_url(mut self, url: impl Into<String>) -> Self {
+        self.base_url = url.into();
+        self
+    }
+
+    /// How long one attempt may take, from connecting to the end of the answer. Default 30 s.
+    pub fn timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    /// How many times to retry a call that may succeed if retried. Default 2.
+    pub fn max_retries(mut self, retries: u32) -> Self {
+        self.max_retries = retries;
+        self
+    }
+
+    /// How to keep recent results. Default: 1,000, each for six hours.
+    /// [`CacheOptions::disabled()`] turns it off.
+    pub fn cache(mut self, cache: CacheOptions) -> Self {
+        self.cache = cache;
+        self
+    }
+
+    /// The monotonic clock the cache ages entries by. For tests.
+    #[doc(hidden)]
+    pub fn clock(mut self, clock: impl Fn() -> Instant + Send + Sync + 'static) -> Self {
+        self.clock = Some(Arc::new(clock));
+        self
+    }
+
+    /// Everything but the HTTP client, checked, and the headers every request carries.
+    pub(crate) fn settings(&self) -> Result<(Settings, HeaderMap), BuildError> {
+        let base = self.base_url.trim_end_matches('/');
+        let url = reqwest::Url::parse(&format!("{base}/v1/analyze"))
+            .ok()
+            .filter(|url| matches!(url.scheme(), "http" | "https") && url.has_host())
+            .ok_or_else(|| BuildError::InvalidBaseUrl(self.base_url.clone()))?;
+        let key = match &self.key {
+            Key::FromEnvironment => std::env::var("DETOXIFY_API_KEY").ok(),
+            Key::Given(key) => Some(key.clone()),
+            Key::Without => None,
+        }
+        .filter(|key| !key.is_empty());
+        let mut headers = HeaderMap::new();
+
+        headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        headers.insert(USER_AGENT, HeaderValue::from_static(USER_AGENT_VALUE));
+        if let Some(key) = &key {
+            let mut value = HeaderValue::from_str(&format!("Bearer {key}"))
+                .map_err(|_| BuildError::InvalidApiKey)?;
+
+            // Kept out of reqwest's own Debug output of the headers.
+            value.set_sensitive(true);
+            headers.insert(AUTHORIZATION, value);
+        }
+        if self.cache.max_age == Some(Duration::ZERO) {
+            return Err(BuildError::InvalidCacheAge);
+        }
+        let cache = (self.cache.max_size > 0)
+            .then(|| Mutex::new(LruMap::new(self.cache.max_size, self.cache.max_age)));
+        let settings = Settings {
+            base_url: base.to_string(),
+            url,
+            has_key: key.is_some(),
+            timeout: self.timeout,
+            max_retries: self.max_retries,
+            cache,
+            clock: self.clock.clone().unwrap_or_else(|| Arc::new(Instant::now)),
+        };
+
+        Ok((settings, headers))
+    }
+}
+
+impl<C> fmt::Debug for Builder<C> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // By hand, so the key never appears.
+        let key = match self.key {
+            Key::FromEnvironment => "from DETOXIFY_API_KEY",
+            Key::Given(_) => "given",
+            Key::Without => "none",
+        };
+
+        f.debug_struct("Builder")
+            .field("api_key", &key)
+            .field("base_url", &self.base_url)
+            .field("timeout", &self.timeout)
+            .field("max_retries", &self.max_retries)
+            .field("cache", &self.cache)
+            .finish_non_exhaustive()
+    }
+}
+
+/// `detoxify-sh-rust/<version> (rust)`. The compiler's version is not available to a crate
+/// without a build script, and one is not worth it for a User-Agent.
+const USER_AGENT_VALUE: &str = concat!("detoxify-sh-rust/", env!("CARGO_PKG_VERSION"), " (rust)");
+
+/// A built client's settings, shared by its clones.
+pub(crate) struct Settings {
+    pub(crate) base_url: String,
+    pub(crate) url: reqwest::Url,
+    pub(crate) has_key: bool,
+    pub(crate) timeout: Duration,
+    pub(crate) max_retries: u32,
+    cache: Option<Mutex<LruMap<String, AnalyzeResult>>>,
+    clock: Clock,
+}
+
+/// What one attempt came to.
+pub(crate) enum Outcome {
+    Done(AnalyzeResult),
+    Failed { error: Error, retry: bool },
+}
+
+impl Settings {
+    pub(crate) fn cached(&self, text: &str) -> Option<AnalyzeResult> {
+        let now = (self.clock)();
+
+        self.cache
+            .as_ref()
+            .and_then(|cache| lock(cache).get(text, now).cloned())
+    }
+
+    pub(crate) fn store(&self, text: &str, result: &AnalyzeResult) {
+        if let Some(cache) = &self.cache {
+            let now = (self.clock)();
+
+            lock(cache).insert(text.to_string(), result.clone(), now);
+        }
+    }
+
+    pub(crate) fn body(text: &str) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({ "text": text }))
+            .expect("a JSON object of one string always serializes")
+    }
+
+    /// What a response means.
+    pub(crate) fn interpret(
+        status: u16,
+        retry_after: Option<&HeaderValue>,
+        body: &[u8],
+    ) -> Outcome {
+        let retry_after = retry_after
+            .and_then(|value| value.to_str().ok())
+            .and_then(parse_retry_after);
+        let json: Option<Value> = serde_json::from_slice(body).ok();
+
+        if status == 200 {
+            // Fields beyond the model and the six scores are ignored.
+            return match json.and_then(|json| serde_json::from_value(json).ok()) {
+                Some(result) => Outcome::Done(result),
+                None => Outcome::Failed {
+                    error: unexpected(status, retry_after),
+                    retry: false,
+                },
+            };
+        }
+
+        match json
+            .as_ref()
+            .and_then(|json| read_error(json, status, retry_after))
+        {
+            Some(error) => Outcome::Failed {
+                retry: RETRIED_CODES.contains(&error.code.as_str()),
+                error: Error::from_api(error),
+            },
+            // A proxy's page in front of the API: worth another try when it says the API is
+            // briefly away.
+            None => Outcome::Failed {
+                error: unexpected(status, retry_after),
+                retry: (502..=504).contains(&status),
+            },
+        }
+    }
+
+    pub(crate) fn network(&self, error: reqwest::Error) -> Outcome {
+        Outcome::Failed {
+            error: Error::Network(NetworkError::new(self.timeout, error.is_timeout(), error)),
+            retry: true,
+        }
+    }
+
+    /// How long to wait before retry number `retry` (0, 1, ...): as long as the API asked, up
+    /// to a minute, or else an exponential backoff from half a second with jitter.
+    pub(crate) fn delay(error: &Error, retry: u32) -> Duration {
+        match error.retry_after() {
+            Some(asked) => asked.min(MAX_RETRY_AFTER),
+            None => Duration::from_secs_f64(0.5 * 2f64.powi(retry as i32) * (0.5 + jitter())),
+        }
+    }
+}
+
+impl fmt::Debug for Settings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Detoxify")
+            .field("base_url", &self.base_url)
+            .field("has_api_key", &self.has_key)
+            .field("timeout", &self.timeout)
+            .field("max_retries", &self.max_retries)
+            .field("cache", &self.cache.is_some())
+            .finish()
+    }
+}
+
+/// The cache's lock. A panic while it was held may have left the map half changed, so a
+/// poisoned cache is emptied and used again rather than trusted or given up.
+fn lock<T>(cache: &Mutex<LruMap<String, T>>) -> MutexGuard<'_, LruMap<String, T>> {
+    cache.lock().unwrap_or_else(|poisoned| {
+        let mut map = poisoned.into_inner();
+
+        map.clear();
+        cache.clear_poison();
+        map
+    })
+}
+
+fn unexpected(status: u16, retry_after: Option<Duration>) -> Error {
+    Error::Api(ApiError {
+        code: "unexpected_response".to_string(),
+        status,
+        message: format!("The API answered with an unexpected response (HTTP {status})."),
+        details: None,
+        help_url: None,
+        retry_after,
+    })
+}
+
+/// The contract's error shape, `{ error: { code, message, details?, help_url? } }`.
+fn read_error(json: &Value, status: u16, retry_after: Option<Duration>) -> Option<ApiError> {
+    let error = json.get("error")?.as_object()?;
+    let text = |value: &Value| match value {
+        Value::String(text) => text.clone(),
+        other => other.to_string(),
+    };
+    let details = error
+        .get("details")
+        .and_then(Value::as_array)
+        .map(|details| {
+            details
+                .iter()
+                .filter_map(Value::as_object)
+                .map(|detail| ErrorDetail {
+                    path: detail.get("path").map(text).unwrap_or_default(),
+                    message: detail.get("message").map(text).unwrap_or_default(),
+                })
+                .collect()
+        });
+
+    Some(ApiError {
+        code: error.get("code")?.as_str()?.to_string(),
+        status,
+        message: error.get("message")?.as_str()?.to_string(),
+        details,
+        help_url: error
+            .get("help_url")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        retry_after,
+    })
+}
+
+/// `Retry-After` from either form it may take: seconds, or an HTTP date.
+fn parse_retry_after(value: &str) -> Option<Duration> {
+    let value = value.trim();
+
+    if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return value.parse().ok().map(Duration::from_secs);
+    }
+    let at = parse_http_date(value)?;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
+    let wait = Duration::from_secs(at).saturating_sub(now);
+
+    // Whole seconds, rounded up, as the header's other form is.
+    Some(Duration::from_secs(
+        wait.as_secs() + u64::from(wait.subsec_nanos() > 0),
+    ))
+}
+
+/// Seconds since the epoch for an IMF-fixdate (`Sun, 06 Nov 1994 08:49:37 GMT`), the only form
+/// a server may send. Parsed here to avoid a dependency for one header.
+fn parse_http_date(value: &str) -> Option<u64> {
+    let parts: Vec<&str> = value.split_ascii_whitespace().collect();
+    let [_, day, month, year, time, "GMT"] = parts.as_slice() else {
+        return None;
+    };
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let month = MONTHS.iter().position(|name| name == month)? as i64 + 1;
+    let day: i64 = day.parse().ok()?;
+    let year: i64 = year.parse().ok()?;
+    let mut clock = time.split(':').map(|part| part.parse::<i64>().ok());
+    let (hours, minutes, seconds) = (clock.next()??, clock.next()??, clock.next()??);
+
+    if clock.next().is_some() || !(1..=31).contains(&day) || hours > 23 || minutes > 59 {
+        return None;
+    }
+    // Days from the civil date (Howard Hinnant's algorithm).
+    let shifted = if month <= 2 { year - 1 } else { year };
+    let era = shifted.div_euclid(400);
+    let year_of_era = shifted - era * 400;
+    let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let days = era * 146_097 + day_of_era - 719_468;
+
+    u64::try_from(days * 86_400 + hours * 3600 + minutes * 60 + seconds).ok()
+}
+
+/// A number in [0, 1) for backoff jitter. Each `RandomState` is seeded differently, which is
+/// randomness enough to spread retries and saves a dependency on `rand`.
+fn jitter() -> f64 {
+    use std::hash::{BuildHasher, Hasher};
+
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+
+    hasher.write_u128(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |since| since.as_nanos()),
+    );
+    (hasher.finish() >> 11) as f64 / (1u64 << 53) as f64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn user_agent_names_the_client_and_version() {
+        assert_eq!(
+            USER_AGENT_VALUE,
+            format!("detoxify-sh-rust/{} (rust)", env!("CARGO_PKG_VERSION"))
+        );
+    }
+
+    #[test]
+    fn defaults() {
+        let builder = Detoxify::builder().no_api_key();
+        let (settings, headers) = builder.settings().unwrap();
+
+        assert_eq!(settings.url.as_str(), "https://api.detoxify.sh/v1/analyze");
+        assert_eq!(settings.timeout, Duration::from_secs(30));
+        assert_eq!(settings.max_retries, 2);
+        assert!(settings.cache.is_some());
+        assert!(!headers.contains_key(AUTHORIZATION));
+        assert_eq!(
+            CacheOptions::default(),
+            CacheOptions {
+                max_size: 1000,
+                max_age: Some(Duration::from_secs(21_600))
+            }
+        );
+    }
+
+    #[test]
+    fn base_url_loses_trailing_slashes_and_must_be_http() {
+        let (settings, _) = Detoxify::builder()
+            .base_url("http://localhost:8787/case/x//")
+            .settings()
+            .unwrap();
+
+        assert_eq!(
+            settings.url.as_str(),
+            "http://localhost:8787/case/x/v1/analyze"
+        );
+        for bad in ["api.detoxify.sh", "ftp://example.test", "not a url"] {
+            assert!(matches!(
+                Detoxify::builder().base_url(bad).settings(),
+                Err(BuildError::InvalidBaseUrl(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn a_given_key_is_sent_and_an_empty_one_is_none() {
+        let (_, headers) = Detoxify::builder().api_key("dtx_abc").settings().unwrap();
+
+        assert_eq!(headers[AUTHORIZATION], "Bearer dtx_abc");
+        assert!(headers[AUTHORIZATION].is_sensitive());
+        let (settings, headers) = Detoxify::builder().api_key("").settings().unwrap();
+
+        assert!(!settings.has_key);
+        assert!(!headers.contains_key(AUTHORIZATION));
+    }
+
+    #[test]
+    fn a_key_that_cannot_be_a_header_is_refused_without_repeating_it() {
+        let error = Detoxify::builder()
+            .api_key("dtx_secret\nvalue")
+            .settings()
+            .unwrap_err();
+
+        assert!(matches!(error, BuildError::InvalidApiKey));
+        assert!(!format!("{error} {error:?}").contains("dtx_secret"));
+    }
+
+    #[test]
+    fn debug_forms_never_show_the_key() {
+        let builder = Detoxify::builder().api_key("dtx_secret_key");
+
+        assert!(!format!("{builder:?}").contains("dtx_secret_key"));
+        let client = builder.build().unwrap();
+
+        assert!(!format!("{client:?}").contains("dtx_secret_key"));
+        assert!(format!("{client:?}").contains("has_api_key: true"));
+    }
+
+    #[test]
+    fn cache_settings() {
+        let (settings, _) = Detoxify::builder()
+            .cache(CacheOptions::disabled())
+            .settings()
+            .unwrap();
+
+        assert!(settings.cache.is_none());
+        assert!(matches!(
+            Detoxify::builder()
+                .cache(CacheOptions {
+                    max_size: 5,
+                    max_age: Some(Duration::ZERO)
+                })
+                .settings(),
+            Err(BuildError::InvalidCacheAge)
+        ));
+    }
+
+    #[test]
+    fn retry_after_takes_seconds_or_a_date() {
+        assert_eq!(parse_retry_after("120"), Some(Duration::from_secs(120)));
+        assert_eq!(parse_retry_after(" 3 "), Some(Duration::from_secs(3)));
+        assert_eq!(parse_retry_after(""), None);
+        assert_eq!(parse_retry_after("soon"), None);
+        assert_eq!(parse_retry_after("-1"), None);
+        assert_eq!(
+            parse_retry_after("Sun, 06 Nov 1994 08:49:37 GMT"),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(
+            parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT"),
+            Some(784_111_777)
+        );
+        assert_eq!(
+            parse_http_date("Thu, 29 Feb 2024 23:59:59 GMT"),
+            Some(1_709_251_199)
+        );
+        let later = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 90;
+        let wait = parse_retry_after(&http_date(later)).unwrap().as_secs();
+
+        assert!((89..=90).contains(&wait), "{wait}");
+    }
+
+    fn http_date(seconds: u64) -> String {
+        // Inverse of the parser, for the test only: civil from days.
+        let days = (seconds / 86_400) as i64;
+        let rest = seconds % 86_400;
+        let z = days + 719_468;
+        let era = z.div_euclid(146_097);
+        let doe = z - era * 146_097;
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let day = doy - (153 * mp + 2) / 5 + 1;
+        let month = if mp < 10 { mp + 3 } else { mp - 9 };
+        let year = yoe + era * 400 + i64::from(month <= 2);
+        let names = [
+            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+        ];
+
+        format!(
+            "Mon, {day:02} {} {year} {:02}:{:02}:{:02} GMT",
+            names[(month - 1) as usize],
+            rest / 3600,
+            rest % 3600 / 60,
+            rest % 60
+        )
+    }
+
+    #[test]
+    fn backoff_doubles_within_its_jitter_and_retry_after_is_capped() {
+        let busy = Settings::interpret(
+            503,
+            None,
+            br#"{"error":{"code":"overloaded","message":"Busy."}}"#,
+        );
+        let Outcome::Failed { error, retry: true } = busy else {
+            panic!("overloaded is retried");
+        };
+
+        for retry in 0..5 {
+            for _ in 0..50 {
+                let seconds = Settings::delay(&error, retry).as_secs_f64();
+                let base = 2f64.powi(retry as i32);
+
+                assert!(
+                    seconds >= 0.25 * base && seconds <= 0.75 * base,
+                    "{seconds}"
+                );
+            }
+        }
+        let asked = Settings::interpret(
+            429,
+            Some(&HeaderValue::from_static("3600")),
+            br#"{"error":{"code":"rate_limited","message":"Slow."}}"#,
+        );
+        let Outcome::Failed { error, .. } = asked else {
+            panic!("an error");
+        };
+
+        assert_eq!(Settings::delay(&error, 0), Duration::from_secs(60));
+    }
+
+    #[test]
+    fn interprets_responses() {
+        let fine = br#"{"model":"original","request_id":"x","scores":{"toxicity":0.1,"severe_toxicity":0,"obscene":0,"threat":0,"insult":0,"identity_attack":0,"new":1}}"#;
+
+        assert!(matches!(
+            Settings::interpret(200, None, fine),
+            Outcome::Done(_)
+        ));
+        for (status, body, code, retried) in [
+            (
+                200,
+                &b"{\"model\":\"original\"}"[..],
+                "unexpected_response",
+                false,
+            ),
+            (502, b"<html></html>", "unexpected_response", true),
+            (500, b"<html></html>", "unexpected_response", false),
+            (
+                500,
+                br#"{"error":{"code":"internal_error","message":"x"}}"#,
+                "internal_error",
+                false,
+            ),
+            (
+                418,
+                br#"{"error":{"code":"new_code","message":"x"}}"#,
+                "new_code",
+                false,
+            ),
+            (
+                429,
+                br#"{"error":{"code":"quota_exceeded","message":"x"}}"#,
+                "quota_exceeded",
+                false,
+            ),
+            (
+                504,
+                br#"{"error":{"code":"analysis_timeout","message":"x"}}"#,
+                "analysis_timeout",
+                true,
+            ),
+        ] {
+            let Outcome::Failed { error, retry } = Settings::interpret(status, None, body) else {
+                panic!("{status} is an error");
+            };
+
+            assert_eq!(
+                (error.code(), error.status(), retry),
+                (Some(code), Some(status), retried)
+            );
+        }
+    }
+}

@@ -1,0 +1,19 @@
+defmodule DetoxifySh.Application do
+  @moduledoc false
+  use Application
+
+  # Starts the default cache, so a client caches with no setup: a library that asked every
+  # caller to add a child to their supervisor would leave the cache off for anyone who did not
+  # read that far, and the API charges for repeated texts. `config :detoxify_sh, cache: false`
+  # leaves it out.
+  @impl true
+  def start(_type, _args) do
+    children =
+      case Application.get_env(:detoxify_sh, :cache, []) do
+        false -> []
+        options -> [{DetoxifySh.Cache, Keyword.put(options, :name, DetoxifySh.Cache)}]
+      end
+
+    Supervisor.start_link(children, strategy: :one_for_one, name: DetoxifySh.Supervisor)
+  end
+end

@@ -1,0 +1,81 @@
+module DetoxifySh
+  VERSION: String
+  DEFAULT_BASE_URL: String
+  SCORE_FIELDS: Array[Symbol]
+
+  class ErrorDetail
+    attr_reader path: String
+    attr_reader message: String
+    def initialize: (path: String, message: String) -> void
+  end
+
+  class Scores
+    attr_reader toxicity: Float
+    attr_reader severe_toxicity: Float
+    attr_reader obscene: Float
+    attr_reader threat: Float
+    attr_reader insult: Float
+    attr_reader identity_attack: Float
+  end
+
+  class AnalyzeResult
+    attr_reader model: String
+    attr_reader scores: Scores
+  end
+
+  class DetoxifyError < StandardError
+    attr_reader code: String?
+    attr_reader status: Integer?
+    attr_reader details: Array[ErrorDetail]?
+    attr_reader help_url: String?
+    attr_reader retry_after: Integer?
+    def initialize: (String message, code: String?, status: Integer?, ?details: Array[ErrorDetail]?, ?help_url: String?, ?retry_after: Integer?) -> void
+  end
+
+  Error: singleton(DetoxifyError)
+
+  class InvalidRequestError < DetoxifyError
+  end
+
+  class AuthenticationError < DetoxifyError
+  end
+
+  class QuotaExceededError < DetoxifyError
+  end
+
+  class AccountSuspendedError < DetoxifyError
+  end
+
+  class RateLimitError < DetoxifyError
+  end
+
+  class ServiceUnavailableError < DetoxifyError
+  end
+
+  class NetworkError < DetoxifyError
+  end
+
+  def self.error_class_for: (String code) -> singleton(DetoxifyError)
+
+  class LRUCache[K, V]
+    DEFAULT_MAX_SIZE: Integer
+    DEFAULT_MAX_AGE: Integer
+    attr_reader max_size: Integer
+    attr_reader max_age: Numeric?
+    def initialize: (?max_size: Integer, ?max_age: Numeric?, ?clock: ^() -> Numeric) -> void
+    def size: () -> Integer
+    def get: (K key) -> V?
+    def set: (K key, V value) -> void
+    def clear: () -> void
+  end
+
+  type cache_options = { ?max_size: Integer, ?max_age: Numeric?, ?clock: ^() -> Numeric }
+
+  class Client
+    attr_reader base_url: String
+    attr_reader timeout: Numeric
+    attr_reader max_retries: Integer
+    def initialize: (?api_key: String | Symbol | nil, ?base_url: String, ?timeout: Numeric, ?max_retries: Integer, ?cache: bool | cache_options | nil, ?sleep: ^(Float) -> untyped) -> void
+    def analyze: (String text) -> AnalyzeResult
+  end
+end

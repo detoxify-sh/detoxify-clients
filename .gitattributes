@@ -1,0 +1,18 @@
+# Composer installs this repository's archive, so leave out everything but the PHP library.
+/.github export-ignore
+/conformance export-ignore
+/dart export-ignore
+/dotnet export-ignore
+/elixir export-ignore
+/go export-ignore
+/java export-ignore
+/node export-ignore
+/Package.swift export-ignore
+/python export-ignore
+/ruby export-ignore
+/rust export-ignore
+/swift export-ignore
+/php/tests export-ignore
+/php/phpunit.xml export-ignore
+/php/phpstan.neon export-ignore
+/php/examples export-ignore

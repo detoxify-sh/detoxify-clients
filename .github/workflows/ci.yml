@@ -1,0 +1,249 @@
+# Every client's tests, including the shared conformance cases, on its lowest supported runtime
+# and a current one (Swift on Linux and macOS, whose Foundations differ). Also called by
+# release.yml before a client is published, with `language` naming the one to test.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+    inputs:
+      language:
+        description: Test only this client (node, python, …); every client when empty.
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  node:
+    if: ${{ !inputs.language || inputs.language == 'node' }}
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node: ["20", "24"]
+    defaults:
+      run:
+        working-directory: node
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - run: npm install --no-audit --no-fund
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run pack:check
+
+  # The package promises Node 18; the test tools need 20. Load the built package on 18.
+  node-18:
+    if: ${{ !inputs.language || inputs.language == 'node' }}
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: node
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - run: npm install --no-audit --no-fund && npm run build
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "18"
+      - run: |
+          node --input-type=module -e 'import { Detoxify } from "./dist/esm/index.js"; new Detoxify({ apiKey: null });'
+          node -e 'const { Detoxify } = require("./dist/cjs/index.js"); new Detoxify({ apiKey: null });'
+
+  python:
+    if: ${{ !inputs.language || inputs.language == 'python' }}
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ["3.10", "3.14"]
+    defaults:
+      run:
+        working-directory: python
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv sync --python ${{ matrix.python }}
+      - run: uv run pytest -q
+      - run: uv run mypy
+
+  ruby:
+    if: ${{ !inputs.language || inputs.language == 'ruby' }}
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        ruby: ["3.2", "4.0"]
+    defaults:
+      run:
+        working-directory: ruby
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: ${{ matrix.ruby }}
+          bundler-cache: true
+          working-directory: ruby
+      - run: bundle exec rake
+
+  php:
+    if: ${{ !inputs.language || inputs.language == 'php' }}
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        php: ["8.2", "8.5"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ matrix.php }}
+          extensions: curl, json
+      # PHPUnit 12 needs PHP 8.3, so 8.2 resolves PHPUnit 11.
+      - run: composer update --no-interaction --no-progress
+      - run: composer test
+      - run: composer analyse
+
+  java:
+    if: ${{ !inputs.language || inputs.language == 'java' }}
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        java: ["11", "21"]
+    defaults:
+      run:
+        working-directory: java
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.java }}
+          cache: maven
+      - run: mvn -B test
+
+  dotnet:
+    if: ${{ !inputs.language || inputs.language == 'dotnet' }}
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        # net8.0 runs the netstandard2.0 build; net10.0 the net10.0 one.
+        framework: ["net8.0", "net10.0"]
+    defaults:
+      run:
+        working-directory: dotnet
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+      - run: dotnet test tests/DetoxifySh.Tests -p:TestFrameworks=${{ matrix.framework }}
+      - run: dotnet build samples/AspNetCoreSample
+
+  go:
+    if: ${{ !inputs.language || inputs.language == 'go' }}
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        go: ["1.25", "stable"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/conformance
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ matrix.go }}
+          cache-dependency-path: go/go.mod
+      - working-directory: go
+        run: |
+          test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
+          go vet ./...
+          go test -race -count=1 ./...
+
+  dart:
+    if: ${{ !inputs.language || inputs.language == 'dart' }}
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        sdk: ["3.5", "stable"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/conformance
+      - uses: dart-lang/setup-dart@v1
+        with:
+          sdk: ${{ matrix.sdk }}
+      - working-directory: dart
+        run: |
+          dart pub get
+          dart analyze --fatal-infos
+          dart format --output=none --set-exit-if-changed .
+          dart test
+          dart pub publish --dry-run
+
+  swift:
+    if: ${{ !inputs.language || inputs.language == 'swift' }}
+    strategy:
+      matrix:
+        include:
+          # Linux has its own Foundation (FoundationNetworking), so it is tested apart.
+          - { os: ubuntu-latest, swift: "6.0" }
+          - { os: ubuntu-latest, swift: "6.2" }
+          - { os: macos-latest, swift: "" }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/conformance
+      - if: matrix.swift != ''
+        uses: swift-actions/setup-swift@v2
+        with:
+          swift-version: ${{ matrix.swift }}
+      # Package.swift is at the repository's root.
+      - run: swift test
+
+  elixir:
+    if: ${{ !inputs.language || inputs.language == 'elixir' }}
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - { elixir: "1.17", otp: "26" }
+          - { elixir: "1.20", otp: "29" }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/conformance
+      - uses: erlef/setup-beam@v1
+        with:
+          elixir-version: ${{ matrix.elixir }}
+          otp-version: ${{ matrix.otp }}
+      - working-directory: elixir
+        run: |
+          mix deps.get
+          mix format --check-formatted
+          mix compile --warnings-as-errors
+          mix test
+          mix hex.build
+
+  rust:
+    if: ${{ !inputs.language || inputs.language == 'rust' }}
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        rust: ["1.85", "stable"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/conformance
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.rust }}
+          components: clippy, rustfmt
+      - working-directory: rust
+        run: |
+          cargo test --locked --all-features
+          cargo clippy --locked --all-targets --all-features -- -D warnings
+          cargo fmt --check
+          cargo package --locked

@@ -72,4 +72,4 @@ own: `node/v<VERSION>` publishes the Node.js package, `rust/v<VERSION>` the crat
 
 ## License
 
-MIT.
+MIT: see [LICENSE](LICENSE).

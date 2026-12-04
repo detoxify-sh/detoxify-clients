@@ -25,6 +25,10 @@ defmodule DetoxifySh.ConformanceTest do
     %{server: server}
   end
 
+  test "carries the API's longest text" do
+    assert DetoxifySh.max_text_length() == @suite["maxTextLength"]
+  end
+
   for entry <- @suite["cases"] do
     @tag case: entry
     test entry["name"], %{server: server, case: entry} do
@@ -60,19 +64,32 @@ defmodule DetoxifySh.ConformanceTest do
         ] ++
           if(Map.has_key?(options, "apiKey"), do: [api_key: options["apiKey"]], else: []) ++
           if(options["maxRetries"], do: [max_retries: options["maxRetries"]], else: []) ++
-          if(options["timeoutMs"], do: [timeout: options["timeoutMs"]], else: [])
+          if(options["timeoutMs"], do: [timeout: options["timeoutMs"]], else: []) ++
+          if(Map.has_key?(options, "splitLongTexts"),
+            do: [split_long_texts: options["splitLongTexts"]],
+            else: []
+          )
       )
 
     refute inspect(client) =~ @api_key
 
     expect = entry["expect"]
-    outcome = DetoxifySh.analyze(client, entry["text"])
+    text = text_of(entry)
+
+    outcome =
+      case entry["method"] do
+        "analyzeSegments" -> DetoxifySh.analyze_segments(client, text)
+        _ -> DetoxifySh.analyze(client, text)
+      end
 
     # Each part of the outcome is reduced to what the case states, then compared whole.
     case expect["error"] do
       nil ->
         assert {:ok, result} = outcome
-        assert as_json(result) == expect["result"]
+
+        if entry["method"] == "analyzeSegments",
+          do: assert(Enum.map(result, &as_json/1) == expect["results"]),
+          else: assert(as_json(result) == expect["result"])
 
       expected ->
         assert {:error, error} = outcome
@@ -124,7 +141,9 @@ defmodule DetoxifySh.ConformanceTest do
       _ -> :ok
     end
 
-    for request <- requests do
+    sent = for request <- requests, do: Jason.decode!(request["body"])["text"]
+
+    for {request, segment} <- Enum.zip(requests, sent) do
       assert %{
                method: request["method"],
                path: request["path"],
@@ -137,10 +156,25 @@ defmodule DetoxifySh.ConformanceTest do
                path: "/v1/analyze",
                json: true,
                user_agent: true,
-               body: %{"text" => entry["text"]}
+               body: %{"text" => if(expect["segments"], do: segment, else: text)}
              }
     end
+
+    if expect["segments"] do
+      assert Enum.map(sent, &utf16_length/1) == expect["segments"]
+      assert String.starts_with?(text, Enum.join(sent))
+    end
   end
+
+  # A case's text: its `text`, then each of its `repeat` runs.
+  defp text_of(entry) do
+    runs = for run <- entry["repeat"] || [], do: String.duplicate(run["unit"], run["times"])
+    IO.iodata_to_binary([entry["text"] | runs])
+  end
+
+  # Counted apart from the client's own counting, by encoding: two bytes a code unit.
+  defp utf16_length(text),
+    do: div(byte_size(:unicode.characters_to_binary(text, :utf8, :utf16)), 2)
 
   # "DetoxifyError", the base class in cases.json, is DetoxifySh.Error here; the rest keep
   # their names under DetoxifySh.

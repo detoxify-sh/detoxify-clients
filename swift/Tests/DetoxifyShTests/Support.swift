@@ -107,6 +107,7 @@ final class StubProtocol: URLProtocol, @unchecked Sendable {
     struct Seen: Sendable {
         var url: URL
         var headers: [String: String]
+        var body: Data
     }
 
     typealias Handler =
@@ -130,7 +131,8 @@ final class StubProtocol: URLProtocol, @unchecked Sendable {
 
     override func startLoading() {
         let url = request.url!
-        let request = Seen(url: url, headers: request.allHTTPHeaderFields ?? [:])
+        let request = Seen(
+            url: url, headers: request.allHTTPHeaderFields ?? [:], body: Self.body(of: request))
         let host = url.host ?? ""
         Self.seen.withValue { $0[host, default: []].append(request) }
         do {
@@ -147,6 +149,21 @@ final class StubProtocol: URLProtocol, @unchecked Sendable {
     }
 
     override func stopLoading() {}
+
+    /// What was sent: URLSession hands a protocol the body as a stream, not as `httpBody`.
+    private static func body(of request: URLRequest) -> Data {
+        if let body = request.httpBody { return body }
+        guard let stream = request.httpBodyStream else { return Data() }
+        stream.open()
+        defer { stream.close() }
+        var body = Data()
+        var buffer = [UInt8](repeating: 0, count: 16_384)
+        while true {
+            let read = stream.read(&buffer, maxLength: buffer.count)
+            guard read > 0 else { return body }
+            body.append(buffer, count: read)
+        }
+    }
 }
 
 /// A successful answer's body.

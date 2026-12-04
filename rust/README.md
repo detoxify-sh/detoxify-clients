@@ -6,7 +6,7 @@ feature, and needs Rust 1.85 or later.
 
 ```toml
 [dependencies]
-detoxify-sh = "0.1.0"
+detoxify-sh = "1.0.1"
 ```
 
 ```rust
@@ -38,6 +38,7 @@ let detoxify = Detoxify::builder()
     .timeout(Duration::from_secs(30)) // per attempt
     .max_retries(2)
     .cache(CacheOptions::default()) // 1,000 results for six hours; CacheOptions::disabled() turns it off
+    .split_long_texts(true) // the default; see Long texts
     .build()?;
 ```
 
@@ -51,9 +52,35 @@ in a header. `Detoxify::from_env()` (or `Detoxify::new()`) panics on those inste
 
 The key never appears in the client's `Debug` output or in any error.
 
+## Long texts
+
+One request takes a text of up to 20,000 characters (`detoxify_sh::MAX_TEXT_LENGTH`). They are
+counted as the API counts them, in UTF-16 code units: a `char` above U+FFFF (most emoji) counts
+2 and any other 1, so it is not the text's `len()`, which is in bytes. A longer text is sent in
+segments, each cut after a sentence where one ends in reach, otherwise after a word, and never
+inside a `char`.
+
+- `analyze(text)` returns one result: for each score, the highest among the segments. A text is as
+  toxic as its worst part.
+- `analyze_segments(text)` returns a `Vec` with one result for each segment, in order. It is
+  always a `Vec`, of one result for a text that fits in one request.
+
+```rust
+let results = detoxify.analyze_segments(long_text).await?;
+
+for (index, result) in results.iter().enumerate() {
+    println!("{index} {}", result.scores.toxicity);
+}
+```
+
+Each segment is a request of its own: it is charged, retried and cached as one. If a segment
+fails, its error is returned and the rest are not sent. With `.split_long_texts(false)` a long
+text is sent whole and the API refuses it with an `Error::InvalidRequest`.
+
 ## Errors
 
-`analyze` returns `Result<AnalyzeResult, detoxify_sh::Error>`. Match a variant to handle one kind
+`analyze` returns `Result<AnalyzeResult, detoxify_sh::Error>` (and `analyze_segments` a
+`Result<Vec<AnalyzeResult>, detoxify_sh::Error>`). Match a variant to handle one kind
 of problem:
 
 | Variant                     | When                                                                     |
@@ -114,9 +141,9 @@ used go first), each for `max_age` after it was fetched, however often it is rea
 keeps results until they are pushed out. Errors are never kept, and two calls for the same text
 at the same moment both reach the API.
 
-The cache belongs to the client and its clones, so keep one client and reuse it. Texts can be up
-to 10,000 characters, so at the default size the cache holds a few tens of megabytes at most. Turn
-it off with `.cache(CacheOptions::disabled())`.
+The cache belongs to the client and its clones, so keep one client and reuse it. A request's text can
+be up to 20,000 characters, so at the default size the cache holds a few tens of megabytes at
+most. Turn it off with `.cache(CacheOptions::disabled())`.
 
 ## Blocking
 
@@ -124,7 +151,7 @@ For code without an async runtime, turn on the `blocking` feature:
 
 ```toml
 [dependencies]
-detoxify-sh = { version = "0.1.0", features = ["blocking"] }
+detoxify-sh = { version = "1.0.1", features = ["blocking"] }
 ```
 
 ```rust
@@ -132,5 +159,5 @@ let detoxify = detoxify_sh::blocking::Detoxify::from_env();
 let result = detoxify.analyze("You are a wonderful person")?;
 ```
 
-It takes the same builder settings and behaves the same way. Like `reqwest::blocking`, which it
-uses, it must not be created or used inside an async runtime.
+It takes the same builder settings, has the same two methods and behaves the same way. Like
+`reqwest::blocking`, which it uses, it must not be created or used inside an async runtime.

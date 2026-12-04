@@ -10,7 +10,7 @@
     <RootNamespace>DetoxifySh</RootNamespace>
 
     <PackageId>DetoxifySh</PackageId>
-    <Version>0.1.0</Version>
+    <Version>1.0.1</Version>
     <Authors>Detoxify</Authors>
     <Description>Client for the Detoxify API: toxicity scores for any text, from one call. Works with ASP.NET Core's IHttpClientFactory through services.AddDetoxify().</Description>
     <PackageTags>toxicity;moderation;detoxify;content-moderation;api-client;aspnetcore</PackageTags>

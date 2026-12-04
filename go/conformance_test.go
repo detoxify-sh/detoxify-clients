@@ -14,6 +14,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf16"
 )
 
 /*
@@ -24,9 +25,10 @@ import (
  */
 
 type conformanceFile struct {
-	APIKey    string            `json:"apiKey"`
-	UserAgent string            `json:"userAgent"`
-	Cases     []conformanceCase `json:"cases"`
+	APIKey        string            `json:"apiKey"`
+	UserAgent     string            `json:"userAgent"`
+	MaxTextLength int               `json:"maxTextLength"`
+	Cases         []conformanceCase `json:"cases"`
 }
 
 type conformanceCase struct {
@@ -34,18 +36,42 @@ type conformanceCase struct {
 	Connect string            `json:"connect"`
 	Env     map[string]string `json:"env"`
 	Client  struct {
-		APIKey     *string `json:"apiKey"`
-		MaxRetries *int    `json:"maxRetries"`
-		TimeoutMs  *int    `json:"timeoutMs"`
+		APIKey         *string `json:"apiKey"`
+		MaxRetries     *int    `json:"maxRetries"`
+		TimeoutMs      *int    `json:"timeoutMs"`
+		SplitLongTexts *bool   `json:"splitLongTexts"`
 	} `json:"client"`
+	Method string `json:"method"`
 	Text   string `json:"text"`
+	Repeat []struct {
+		Unit  string `json:"unit"`
+		Times int    `json:"times"`
+	} `json:"repeat"`
 	Expect struct {
 		Result   *AnalyzeResult             `json:"result"`
+		Results  []AnalyzeResult            `json:"results"`
+		Segments []int                      `json:"segments"`
 		Error    *expectedError             `json:"error"`
 		Attempts *int                       `json:"attempts"`
 		Delays   []any                      `json:"delays"`
 		Request  map[string]json.RawMessage `json:"request"`
 	} `json:"expect"`
+}
+
+// text is the case's text: its text, then each of its repeat runs.
+func (entry conformanceCase) text() string {
+	var text strings.Builder
+	text.WriteString(entry.Text)
+	for _, run := range entry.Repeat {
+		text.WriteString(strings.Repeat(run.Unit, run.Times))
+	}
+	return text.String()
+}
+
+// utf16Length counts as the cases do, with the standard library's encoder rather than the
+// client's own counting.
+func utf16Length(text string) int {
+	return len(utf16.Encode([]rune(text)))
 }
 
 type expectedError struct {
@@ -148,6 +174,10 @@ func TestConformance(t *testing.T) {
 	}
 	userAgent := regexp.MustCompile(file.UserAgent)
 
+	if MaxTextLength != file.MaxTextLength {
+		t.Errorf("MaxTextLength is %d, and the API's longest text %d", MaxTextLength, file.MaxTextLength)
+	}
+
 	for _, entry := range file.Cases {
 		t.Run(entry.Name, func(t *testing.T) {
 			controlCall(t, http.MethodDelete, server+"/_requests/"+entry.Name, nil)
@@ -180,15 +210,30 @@ func TestConformance(t *testing.T) {
 				options = append(options,
 					WithTimeout(time.Duration(*entry.Client.TimeoutMs)*time.Millisecond))
 			}
+			if entry.Client.SplitLongTexts != nil {
+				options = append(options, WithSplitLongTexts(*entry.Client.SplitLongTexts))
+			}
+			text := entry.text()
 
-			result, err := New(options...).Analyze(context.Background(), entry.Text)
+			var got, wanted any
+			var err error
+			switch entry.Method {
+			case "", "analyze":
+				got, err = New(options...).Analyze(context.Background(), text)
+				wanted = entry.Expect.Result
+			case "analyzeSegments":
+				got, err = New(options...).AnalyzeSegments(context.Background(), text)
+				wanted = entry.Expect.Results
+			default:
+				t.Fatalf("this runner has no method %q", entry.Method)
+			}
 
 			if want := entry.Expect.Error; want != nil {
 				checkError(t, err, want, file.APIKey)
 			} else if err != nil {
 				t.Fatalf("error %v, want a result", err)
-			} else if !reflect.DeepEqual(result, entry.Expect.Result) {
-				t.Errorf("result %+v, want %+v", result, entry.Expect.Result)
+			} else if !reflect.DeepEqual(got, wanted) {
+				t.Errorf("result %+v, want %+v", got, wanted)
 			}
 
 			checkDelays(t, delays, entry.Expect.Delays)
@@ -211,10 +256,19 @@ func TestConformance(t *testing.T) {
 					t.Errorf("authorization %v, want %v", deref(got), deref(want))
 				}
 			}
+			var sent []string
 			for i, request := range requests {
 				var body any
 				if err := json.Unmarshal([]byte(request.Body), &body); err != nil {
 					t.Errorf("request %d: body is not JSON: %q", i, request.Body)
+				}
+				// With segments listed, what each request's text must be is checked below.
+				wantText := text
+				if fields, ok := body.(map[string]any); ok && entry.Expect.Segments != nil {
+					if segment, ok := fields["text"].(string); ok {
+						wantText = segment
+						sent = append(sent, segment)
+					}
 				}
 				contentType, _ := request.Headers["content-type"].(string)
 				agent, _ := request.Headers["user-agent"].(string)
@@ -225,8 +279,20 @@ func TestConformance(t *testing.T) {
 					t.Errorf("request %d: content-type %q", i, contentType)
 				case !userAgent.MatchString(agent):
 					t.Errorf("request %d: user-agent %q does not match %s", i, agent, file.UserAgent)
-				case !reflect.DeepEqual(body, map[string]any{"text": entry.Text}):
-					t.Errorf("request %d: body %v, want {text: %q}", i, body, entry.Text)
+				case !reflect.DeepEqual(body, map[string]any{"text": wantText}):
+					t.Errorf("request %d: body is not exactly {text} with the text expected", i)
+				}
+			}
+			if entry.Expect.Segments != nil {
+				lengths := []int{}
+				for _, segment := range sent {
+					lengths = append(lengths, utf16Length(segment))
+				}
+				if !reflect.DeepEqual(lengths, entry.Expect.Segments) {
+					t.Errorf("segments of %v UTF-16 code units, want %v", lengths, entry.Expect.Segments)
+				}
+				if !strings.HasPrefix(text, strings.Join(sent, "")) {
+					t.Error("the segments sent, joined, are not the start of the text")
 				}
 			}
 		})

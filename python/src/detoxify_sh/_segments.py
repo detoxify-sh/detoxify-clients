@@ -1,0 +1,75 @@
+from __future__ import annotations
+
+#: The longest text the API takes in one request, in UTF-16 code units: a character beyond
+#: U+FFFF counts as two, so this is not always ``len(text)``.
+MAX_TEXT_LENGTH = 20_000
+
+_SPACES = " \t\n\r"
+_SENTENCE_ENDS = ".!?"
+
+
+def _units(text: str) -> int:
+    """A text's length as the API counts it, in UTF-16 code units."""
+    # Only worth a pass over the text when it has a character that counts as two.
+    return len(text) + sum(character > "￿" for character in text) if _is_wide(text) else len(text)
+
+
+def _is_wide(text: str) -> bool:
+    return not text.isascii() and max(text) > "￿"
+
+
+def _cut_of(text: str, start: int, limit: int, wide: bool) -> int:
+    """Where the segment starting at ``start`` ends: the best place to cut within ``limit``."""
+    # The characters that fit whole. One that would straddle the limit is left for the next
+    # segment, so no character is ever parted.
+    end = start + limit
+    if wide:
+        end, room = start, limit
+        while room > 0:
+            room -= 2 if text[end] > "￿" else 1
+            if room >= 0:
+                end += 1
+
+    after_space = -1
+    for at in range(end - 1, start - 1, -1):
+        character = text[at]
+        # After the last sentence that fits. More than the limit remains, so text[at + 1] exists.
+        if character in _SENTENCE_ENDS and text[at + 1] in _SPACES:
+            return at + 1
+        if after_space == -1 and character in _SPACES:
+            after_space = at + 1
+
+    # Failing that, after the last word that fits; failing that, at the limit.
+    return after_space if after_space != -1 else end
+
+
+def segments_of(text: str, limit: int = MAX_TEXT_LENGTH) -> list[str]:
+    """A text as the segments it is sent in.
+
+    Itself when it is no longer than ``limit``, otherwise pieces of at most ``limit``, each
+    cut after a sentence where one ends in reach, else after a word, else at the limit.
+    Pieces that are only whitespace are left out. Lengths are in UTF-16 code units, as the
+    API counts them, whatever the text is made of.
+    """
+    # A text of n characters is between n and 2n units, which settles most without counting.
+    if len(text) * 2 <= limit:
+        return [text]
+    wide = _is_wide(text)
+    remaining = _units(text) if wide else len(text)
+    if remaining <= limit:
+        return [text]
+    segments: list[str] = []
+    start = 0
+
+    while remaining > limit:
+        cut = _cut_of(text, start, limit, wide)
+        segment = text[start:cut]
+        segments.append(segment)
+        remaining -= _units(segment) if wide else len(segment)
+        start = cut
+    segments.append(text[start:])
+
+    kept = [segment for segment in segments if segment.strip(_SPACES)]
+
+    # A text that is all whitespace is sent as it is, for the API to refuse.
+    return kept if kept else [text]

@@ -9,11 +9,11 @@ Maven:
 <dependency>
   <groupId>sh.detoxify</groupId>
   <artifactId>detoxify-client</artifactId>
-  <version>0.1.0</version>
+  <version>1.0.1</version>
 </dependency>
 ```
 
-Gradle: `implementation("sh.detoxify:detoxify-client:0.1.0")`.
+Gradle: `implementation("sh.detoxify:detoxify-client:1.0.1")`.
 
 ```java
 import sh.detoxify.client.AnalyzeResult;
@@ -43,11 +43,37 @@ Detoxify detoxify = Detoxify.builder()
     .maxRetries(2)
     .httpClient(myHttpClient) // optional: a java.net.http.HttpClient of your own
     .cache(CacheOptions.of(1000, Duration.ofHours(6))) // the default; CacheOptions.disabled() turns it off
+    .splitLongTexts(true) // the default; see Long texts
     .build();
 ```
 
 Get an API key from the [console](https://console.detoxify.sh/keys/). Without one, calls are
 anonymous and limited to a few a day. A client is thread-safe: make one and share it.
+
+## Long texts
+
+The API takes up to 20,000 characters in one request (`Detoxify.MAX_TEXT_LENGTH`, counted as
+`String.length()` counts them). A longer text is sent as several requests, one after another, each
+cut after a sentence where one ends in reach, otherwise after a word.
+
+- `analyze(text)` returns one result: for each score, the highest among the segments. A text is as
+  toxic as its worst part.
+- `analyzeSegments(text)` returns a list with one result for each segment, in order. It is always a
+  list, of one result for a text that fits in one request.
+
+```java
+List<AnalyzeResult> results = detoxify.analyzeSegments(longText);
+
+for (AnalyzeResult result : results) {
+  System.out.println(result.getScores().getToxicity());
+}
+```
+
+Without blocking: `analyzeSegmentsAsync(text)` returns a `CompletableFuture<List<AnalyzeResult>>`.
+
+Each segment is a request of its own: it is charged, retried and cached as one. If a segment
+fails, its error is thrown and the rest are not sent. With `.splitLongTexts(false)` a long text is
+sent whole and the API refuses it with an `InvalidRequestException`.
 
 ## Errors
 
@@ -104,5 +130,5 @@ used go first), each for `maxAge` after it was fetched, however often it is read
 keeps results until they are pushed out. Errors are never kept.
 
 The cache belongs to the client and is safe to share between threads, so keep one client and
-reuse it. Texts can be up to 10,000 characters, so at the default size the cache holds a few tens
-of megabytes at most. Turn it off with `CacheOptions.disabled()` (or `null`, or a `maxSize` of 0).
+reuse it. A request's text can be up to 20,000 characters, so at the default size the cache holds
+a few tens of megabytes at most. Turn it off with `CacheOptions.disabled()` (or `null`, or a `maxSize` of 0).

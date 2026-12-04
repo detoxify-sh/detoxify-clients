@@ -30,9 +30,15 @@ use DetoxifySh\Exception\ServiceUnavailableException;
 final class Client
 {
     /** This library's version, sent in its User-Agent: the one in the repository's VERSION. */
-    public const VERSION = '0.1.0';
+    public const VERSION = '1.0.1';
 
     public const DEFAULT_BASE_URL = 'https://api.detoxify.sh';
+
+    /**
+     * The longest text the API takes in one request, in UTF-16 code units: a character beyond
+     * U+FFFF (most emoji) counts 2. `Segments::length()` counts a string this way.
+     */
+    public const MAX_TEXT_LENGTH = 20_000;
 
     /** The default for `$apiKey`: read DETOXIFY_API_KEY. */
     public const FROM_ENVIRONMENT = "\0detoxify:from-environment";
@@ -78,6 +84,10 @@ final class Client
      * @param float $timeout Seconds one attempt may take.
      * @param CacheOptions|false|null $cache How many results to keep, and for how long; false
      *     or null keeps none.
+     * @param bool $splitLongTexts Sends a text longer than the API takes in one request
+     *     (`MAX_TEXT_LENGTH`) as several, cut between sentences where it can be. Each segment
+     *     is a request of its own, and is charged as one. With false a long text is sent whole
+     *     and the API refuses it (`InvalidRequestException`).
      * @param (callable(float): void)|null $sleep How to wait before a retry, given seconds.
      *     For tests; the default waits.
      */
@@ -88,6 +98,7 @@ final class Client
         public readonly int $maxRetries = 2,
         CacheOptions|false|null $cache = new CacheOptions(),
         ?callable $sleep = null,
+        public readonly bool $splitLongTexts = true,
     ) {
         if ($apiKey === self::FROM_ENVIRONMENT) {
             $fromEnvironment = getenv('DETOXIFY_API_KEY');
@@ -112,10 +123,62 @@ final class Client
     /**
      * Scores one piece of text.
      *
+     * A text too long for one request is sent in segments (see `$splitLongTexts`), and each
+     * score is the highest among them: a text is as toxic as its worst part. Use
+     * `analyzeSegments()` for each segment's own scores.
+     *
      * @throws DetoxifyException or one of its subclasses
      * @throws \InvalidArgumentException if the text is not valid UTF-8
      */
     public function analyze(string $text): AnalyzeResult
+    {
+        $results = $this->analyzeSegments($text);
+        $first = $results[0];
+        if (count($results) === 1) {
+            return $first;
+        }
+
+        // Results cannot be changed, so the highest scores go into a new one.
+        $highest = [];
+        foreach (self::SCORE_FIELDS as $field) {
+            $highest[] = max(array_map(
+                static fn (AnalyzeResult $result): float => $result->scores->toArray()[$field],
+                $results,
+            ));
+        }
+
+        return new AnalyzeResult($first->model, new Scores(...$highest));
+    }
+
+    /**
+     * Scores a text segment by segment: one result for each segment it was sent in, in order.
+     * Always a list, of one result when the text fits in one request (or `$splitLongTexts` is
+     * off). Segments are sent one after another; the first error is thrown and nothing more
+     * is sent.
+     *
+     * @return non-empty-list<AnalyzeResult>
+     * @throws DetoxifyException or one of its subclasses
+     * @throws \InvalidArgumentException if the text is not valid UTF-8
+     */
+    public function analyzeSegments(string $text): array
+    {
+        // Checked for the whole text first: cutting assumes UTF-8, and no segment should be
+        // sent, and charged, for a text that is then refused.
+        if (preg_match('//u', $text) !== 1) {
+            throw new \InvalidArgumentException('analyze() takes text encoded as UTF-8.');
+        }
+        $results = [];
+        foreach ($this->splitLongTexts ? Segments::of($text) : [$text] as $segment) {
+            $results[] = $this->analyzeOne($segment);
+        }
+        // Segments::of() never returns an empty list; this says so to static analysis.
+        assert($results !== []);
+
+        return $results;
+    }
+
+    /** One request's worth of text: from the cache, or from the API with retries. */
+    private function analyzeOne(string $text): AnalyzeResult
     {
         try {
             $body = json_encode(['text' => $text], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);

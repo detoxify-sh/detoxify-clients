@@ -29,6 +29,14 @@ namespace DetoxifySh
         /// </summary>
         public DetoxifyCacheOptions? Cache { get; set; } = new DetoxifyCacheOptions();
 
+        /// <summary>
+        /// Sends a text longer than the API takes in one request (<see cref="DetoxifyClient.MaxTextLength"/>)
+        /// as several, cut between sentences where it can be. Default true. Each segment is a request of
+        /// its own, and is charged as one. With false a long text is sent whole and the API refuses it
+        /// (<see cref="InvalidRequestException"/>).
+        /// </summary>
+        public bool SplitLongTexts { get; set; } = true;
+
         /// <inheritdoc />
         public override string ToString() => $"DetoxifyOptions {{ BaseUrl = {BaseUrl} }}";
     }

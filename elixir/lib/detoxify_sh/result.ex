@@ -17,7 +17,7 @@ defmodule DetoxifySh.Scores do
 end
 
 defmodule DetoxifySh.Result do
-  @moduledoc "What `DetoxifySh.analyze/2` returns: the model that produced the scores, and the scores."
+  @moduledoc "What `DetoxifySh.analyze/2` returns, and `DetoxifySh.analyze_segments/2` for each segment: the model that produced the scores, and the scores."
   @enforce_keys [:model, :scores]
   defstruct @enforce_keys
 

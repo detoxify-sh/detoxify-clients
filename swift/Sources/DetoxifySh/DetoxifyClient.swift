@@ -32,6 +32,8 @@ public final class DetoxifyClient: Sendable {
     public let timeout: Duration
     /// How many times a call that may succeed if repeated is retried.
     public let maxRetries: Int
+    /// Whether a text longer than `maxTextLength` is sent as several requests.
+    public let splitLongTexts: Bool
 
     private let apiKey: String?
     private let endpoint: URL
@@ -48,6 +50,10 @@ public final class DetoxifyClient: Sendable {
     ///   - maxRetries: How many times to retry a call that may succeed if retried. Default 2.
     ///   - cache: Keeps recent results in memory. Default 1,000 results for six hours; `nil`
     ///     turns it off.
+    ///   - splitLongTexts: Sends a text longer than the API takes in one request
+    ///     (`maxTextLength`) as several, cut between sentences where it can be. Default true.
+    ///     Each segment is a request of its own, and is charged as one. With `false` a long
+    ///     text is sent whole and the API refuses it (`.invalidRequest`).
     ///   - session: The `URLSession` to send requests with. Default `URLSession.shared`.
     //
     // The key's default is an expression rather than nil-means-environment, because Swift
@@ -59,6 +65,7 @@ public final class DetoxifyClient: Sendable {
         timeout: Duration = .seconds(30),
         maxRetries: Int = 2,
         cache: CacheOptions? = .default,
+        splitLongTexts: Bool = true,
         session: URLSession = .shared
     ) {
         self.init(
@@ -67,6 +74,7 @@ public final class DetoxifyClient: Sendable {
             timeout: timeout,
             maxRetries: maxRetries,
             cache: cache,
+            splitLongTexts: splitLongTexts,
             session: session,
             sleep: { try await Task.sleep(for: $0) },
             now: monotonicNow
@@ -80,6 +88,7 @@ public final class DetoxifyClient: Sendable {
         timeout: Duration,
         maxRetries: Int,
         cache: CacheOptions?,
+        splitLongTexts: Bool = true,
         session: URLSession,
         sleep: @escaping @Sendable (Duration) async throws -> Void,
         now: @escaping @Sendable () -> Duration
@@ -92,6 +101,7 @@ public final class DetoxifyClient: Sendable {
         self.baseURL = baseURL
         self.timeout = timeout
         self.maxRetries = maxRetries
+        self.splitLongTexts = splitLongTexts
         self.session = session
         self.sleep = sleep
         self.cache = cache.flatMap { $0.maxSize == 0 ? nil : ResultCache($0, now: now) }
@@ -103,9 +113,35 @@ public final class DetoxifyClient: Sendable {
 
     /// Scores one piece of text.
     ///
+    /// A text too long for one request is sent in segments (see `splitLongTexts`), and each
+    /// score is the highest among them: a text is as toxic as its worst part. Use
+    /// `analyzeSegments(_:)` for each segment's own scores.
+    ///
     /// - Throws: `DetoxifyError`, or `CancellationError` if the calling task is cancelled
     ///   (which also cancels any wait before a retry).
     public func analyze(_ text: String) async throws -> AnalyzeResult {
+        let results = try await analyzeSegments(text)
+        var result = results[0]
+        for other in results.dropFirst() { result.scores.raise(to: other.scores) }
+        return result
+    }
+
+    /// Scores a text segment by segment: one result for each segment it was sent in, in
+    /// order. Always an array, of one result when the text fits in one request (or
+    /// `splitLongTexts` is off). Segments are sent one after another; the first error is
+    /// thrown and nothing more is sent.
+    ///
+    /// - Throws: As `analyze(_:)` does.
+    public func analyzeSegments(_ text: String) async throws -> [AnalyzeResult] {
+        var results: [AnalyzeResult] = []
+        for segment in splitLongTexts ? segments(of: text) : [text] {
+            results.append(try await analyzeOne(segment))
+        }
+        return results
+    }
+
+    /// One request's worth of text: from the cache, or from the API with retries.
+    private func analyzeOne(_ text: String) async throws -> AnalyzeResult {
         if let cached = await cache?.result(for: text) { return cached }
         let body = try JSONEncoder().encode(["text": text])
 

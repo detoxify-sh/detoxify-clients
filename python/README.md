@@ -38,6 +38,7 @@ Detoxify(
     timeout=30.0,  # seconds, per attempt
     max_retries=2,
     cache=CacheOptions(max_size=1000, max_age=6 * 60 * 60),  # the default; False turns it off
+    split_long_texts=True,  # the default; see Long texts
     http_client=None,  # an httpx.Client of your own (httpx.AsyncClient for AsyncDetoxify)
 )
 ```
@@ -45,6 +46,31 @@ Detoxify(
 Get an API key from the [console](https://console.detoxify.sh/keys/). Without one, calls are
 anonymous and limited to a few a day. A client holds a connection pool: make one and reuse it, and
 close it (or use `with`) when done.
+
+## Long texts
+
+The API takes up to 20,000 characters in one request (`MAX_TEXT_LENGTH`). They are counted in
+UTF-16 code units, so a character beyond U+FFFF, such as an emoji, counts as two, and a text
+with any can be over the limit while `len(text)` is under it. A longer text is sent as several
+requests, one after another, each cut after a sentence where one ends in reach, otherwise after
+a word.
+
+- `analyze(text)` returns one result: for each score, the highest among the segments. A text is
+  as toxic as its worst part.
+- `analyze_segments(text)` returns a list with one result for each segment, in order. It is
+  always a list, of one result for a text that fits in one request.
+
+```python
+for index, result in enumerate(detoxify.analyze_segments(long_text)):
+    print(index, result.scores.toxicity)
+```
+
+`AsyncDetoxify` has both too (`await detoxify.analyze_segments(long_text)`), and also sends the
+segments one after another.
+
+Each segment is a request of its own: it is charged, retried and cached as one. If a segment
+fails, its error is raised and the rest are not sent. With `split_long_texts=False` a long text
+is sent whole and the API refuses it with an `InvalidRequestError`.
 
 ## Errors
 
@@ -107,4 +133,4 @@ detoxify = Detoxify(cache=CacheOptions(max_size=10_000, max_age=24 * 60 * 60))
 ```
 
 The cache belongs to the client and is safe to share between threads, so keep one client and
-reuse it. Texts can be up to 10,000 characters, so at the default size the cache holds a few tens of megabytes at most. Turn it off with `cache=False` (or `None`, or `max_size=0`).
+reuse it. A request's text can be up to 20,000 characters, so at the default size the cache holds a few tens of megabytes at most. Turn it off with `cache=False` (or `None`, or `max_size=0`).

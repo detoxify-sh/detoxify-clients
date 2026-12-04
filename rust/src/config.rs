@@ -12,6 +12,7 @@ use serde_json::Value;
 
 use crate::error::{ApiError, Error, ErrorDetail, NetworkError};
 use crate::lru::LruMap;
+use crate::segments::{MAX_TEXT_LENGTH, segments_of};
 use crate::{AnalyzeResult, Detoxify};
 
 /// The production API.
@@ -108,6 +109,7 @@ enum Key {
 ///     .timeout(Duration::from_secs(30)) // per attempt
 ///     .max_retries(2)
 ///     .cache(CacheOptions::default()) // CacheOptions::disabled() turns it off
+///     .split_long_texts(true) // the default
 ///     .build()?;
 /// # Ok::<(), detoxify_sh::BuildError>(())
 /// ```
@@ -118,6 +120,7 @@ pub struct Builder<C = Detoxify> {
     timeout: Duration,
     max_retries: u32,
     cache: CacheOptions,
+    split_long_texts: bool,
     clock: Option<Clock>,
     pub(crate) sleep: Option<crate::client::Sleep>,
     #[cfg(feature = "blocking")]
@@ -133,6 +136,7 @@ impl<C> Builder<C> {
             timeout: DEFAULT_TIMEOUT,
             max_retries: DEFAULT_MAX_RETRIES,
             cache: CacheOptions::DEFAULT,
+            split_long_texts: true,
             clock: None,
             sleep: None,
             #[cfg(feature = "blocking")]
@@ -180,6 +184,16 @@ impl<C> Builder<C> {
         self
     }
 
+    /// Whether a text longer than the API takes in one request
+    /// ([`MAX_TEXT_LENGTH`](crate::MAX_TEXT_LENGTH)) is sent as several, cut between sentences
+    /// where it can be. Default true. Each segment is a request of its own, and is charged as
+    /// one. With `false` a long text is sent whole and the API refuses it
+    /// ([`Error::InvalidRequest`](crate::Error::InvalidRequest)).
+    pub fn split_long_texts(mut self, split: bool) -> Self {
+        self.split_long_texts = split;
+        self
+    }
+
     /// The monotonic clock the cache ages entries by. For tests.
     #[doc(hidden)]
     pub fn clock(mut self, clock: impl Fn() -> Instant + Send + Sync + 'static) -> Self {
@@ -224,6 +238,7 @@ impl<C> Builder<C> {
             has_key: key.is_some(),
             timeout: self.timeout,
             max_retries: self.max_retries,
+            split_long_texts: self.split_long_texts,
             cache,
             clock: self.clock.clone().unwrap_or_else(|| Arc::new(Instant::now)),
         };
@@ -247,6 +262,7 @@ impl<C> fmt::Debug for Builder<C> {
             .field("timeout", &self.timeout)
             .field("max_retries", &self.max_retries)
             .field("cache", &self.cache)
+            .field("split_long_texts", &self.split_long_texts)
             .finish_non_exhaustive()
     }
 }
@@ -262,6 +278,7 @@ pub(crate) struct Settings {
     pub(crate) has_key: bool,
     pub(crate) timeout: Duration,
     pub(crate) max_retries: u32,
+    split_long_texts: bool,
     cache: Option<Mutex<LruMap<String, AnalyzeResult>>>,
     clock: Clock,
 }
@@ -273,6 +290,15 @@ pub(crate) enum Outcome {
 }
 
 impl Settings {
+    /// The text as the requests it is sent in, in order: always at least one.
+    pub(crate) fn segments<'a>(&self, text: &'a str) -> Vec<&'a str> {
+        if self.split_long_texts {
+            segments_of(text, MAX_TEXT_LENGTH)
+        } else {
+            vec![text]
+        }
+    }
+
     pub(crate) fn cached(&self, text: &str) -> Option<AnalyzeResult> {
         let now = (self.clock)();
 
@@ -358,6 +384,7 @@ impl fmt::Debug for Settings {
             .field("timeout", &self.timeout)
             .field("max_retries", &self.max_retries)
             .field("cache", &self.cache.is_some())
+            .field("split_long_texts", &self.split_long_texts)
             .finish()
     }
 }
@@ -502,6 +529,7 @@ mod tests {
         assert_eq!(settings.timeout, Duration::from_secs(30));
         assert_eq!(settings.max_retries, 2);
         assert!(settings.cache.is_some());
+        assert!(settings.split_long_texts);
         assert!(!headers.contains_key(AUTHORIZATION));
         assert_eq!(
             CacheOptions::default(),

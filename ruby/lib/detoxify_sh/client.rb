@@ -29,6 +29,9 @@ module DetoxifySh
   #
   # Results are kept in memory, so analyzing the same text again neither calls the API nor is
   # charged: by default 1000 of them, each for six hours. Errors are never kept.
+  #
+  # A text longer than one request takes (MAX_TEXT_LENGTH) is sent as several, one after
+  # another: see `analyze` and `analyze_segments`.
   class Client
     # Codes that may succeed if the same call is made again.
     RETRIED_CODES = %w[
@@ -46,19 +49,24 @@ module DetoxifySh
 
     private_constant :RETRIED_CODES, :MAX_RETRY_AFTER_SECONDS, :NETWORK_FAILURES
 
-    attr_reader :base_url, :timeout, :max_retries
+    attr_reader :base_url, :timeout, :max_retries, :split_long_texts
 
     # api_key: defaults to DETOXIFY_API_KEY; nil calls without a key, with the small
     # anonymous allowance. timeout: seconds, per attempt. cache: true for the defaults, a Hash
     # of max_size and max_age (seconds, or nil for no limit) to change them, or false or nil to
-    # keep no results. sleep: how to wait before a retry (for tests; it is given seconds).
+    # keep no results. split_long_texts: sends a text longer than MAX_TEXT_LENGTH as several
+    # requests, cut between sentences where it can be, each charged as one; with false a long
+    # text is sent whole and the API refuses it (InvalidRequestError). sleep: how to wait
+    # before a retry (for tests; it is given seconds).
     def initialize(api_key: :from_environment, base_url: DEFAULT_BASE_URL, timeout: 30,
-                   max_retries: 2, cache: true, sleep: ->(seconds) { Kernel.sleep(seconds) })
+                   max_retries: 2, cache: true, split_long_texts: true,
+                   sleep: ->(seconds) { Kernel.sleep(seconds) })
       api_key = ENV.fetch("DETOXIFY_API_KEY", nil) if api_key == :from_environment
       @api_key = api_key.nil? || api_key.empty? ? nil : api_key
       @base_url = base_url.sub(%r{/+\z}, "")
       @timeout = timeout
       @max_retries = max_retries
+      @split_long_texts = split_long_texts ? true : false
       @sleep = sleep
       @cache = make_cache(cache)
     end
@@ -68,9 +76,34 @@ module DetoxifySh
     end
 
     # Scores one piece of text. Raises DetoxifyError (or one of its subclasses).
+    #
+    # A text too long for one request is sent in segments (see split_long_texts), and each
+    # score is the highest among them: a text is as toxic as its worst part. Use
+    # analyze_segments for each segment's own scores.
     def analyze(text)
+      results = analyze_segments(text)
+      return results.first if results.size == 1
+
+      # Results are immutable, so the highest scores go in a new one, not in a cached one.
+      highest = SCORE_FIELDS.to_h { |field| [field, results.map { |result| result.scores.public_send(field) }.max] }
+      AnalyzeResult.new(model: results.first.model, scores: Scores.new(**highest))
+    end
+
+    # Scores a text segment by segment: one result for each segment it was sent in, in order.
+    # Always an Array, of one result when the text fits in one request (or split_long_texts is
+    # off). Segments are sent one after another; the first error is raised and nothing more
+    # is sent.
+    def analyze_segments(text)
       raise TypeError, "analyze takes the text to analyze, as a String." unless text.is_a?(String)
 
+      segments = @split_long_texts ? DetoxifySh.segments_of(text) : [text]
+      segments.map { |segment| analyze_one(segment) }
+    end
+
+    private
+
+    # One request's worth of text: from the cache, or from the API with retries.
+    def analyze_one(text)
       cached = @cache&.get(text)
       return cached if cached
 
@@ -91,8 +124,6 @@ module DetoxifySh
         retry_number += 1
       end
     end
-
-    private
 
     def make_cache(cache)
       case cache

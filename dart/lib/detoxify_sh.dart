@@ -13,4 +13,5 @@ export 'src/errors.dart' hide exceptionFor;
 export 'src/lru.dart'
     show CacheOptions, defaultCacheMaxAge, defaultCacheMaxSize;
 export 'src/result.dart' show AnalyzeResult, Scores;
+export 'src/segments.dart' show maxTextLength;
 export 'src/version.dart';

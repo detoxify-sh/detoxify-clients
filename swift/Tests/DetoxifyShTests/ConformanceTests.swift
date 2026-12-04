@@ -18,6 +18,7 @@ import Testing
 struct ConformanceFile: Decodable {
     var apiKey: String
     var userAgent: String
+    var maxTextLength: Int
     var cases: [ConformanceCase]
 }
 
@@ -26,6 +27,12 @@ struct ConformanceCase: Decodable, Sendable, CustomTestStringConvertible {
         var apiKey: String?
         var maxRetries: Int?
         var timeoutMs: Int?
+        var splitLongTexts: Bool?
+    }
+
+    struct Run: Decodable, Sendable {
+        var unit: String
+        var times: Int
     }
 
     struct ExpectedError: Decodable, Sendable {
@@ -40,6 +47,8 @@ struct ConformanceCase: Decodable, Sendable, CustomTestStringConvertible {
 
     struct Expect: Decodable, Sendable {
         var result: JSON?
+        var results: [JSON]?
+        var segments: [Int]?
         var error: ExpectedError?
         var attempts: Int?
         var delays: [JSON]?
@@ -50,10 +59,17 @@ struct ConformanceCase: Decodable, Sendable, CustomTestStringConvertible {
     var connect: String?
     var env: [String: String]?
     var client: Client
+    var method: String?
     var text: String
+    var `repeat`: [Run]?
     var expect: Expect
 
     var testDescription: String { name }
+
+    /// The case's text: its `text`, then each of its `repeat` runs.
+    var wholeText: String {
+        (`repeat` ?? []).reduce(text) { $0 + String(repeating: $1.unit, count: $1.times) }
+    }
 }
 
 let conformanceFile: ConformanceFile = {
@@ -86,6 +102,10 @@ private struct Recorded: Decodable {
     var body: String
 }
 
+@Test func carriesTheAPIsLongestText() {
+    #expect(DetoxifyClient.maxTextLength == conformanceFile.maxTextLength)
+}
+
 extension UsesEnvironment {
     @Suite(
         "conformance",
@@ -112,8 +132,11 @@ extension UsesEnvironment {
             }
             let timeout = Duration.milliseconds(entry.client.timeoutMs ?? 30_000)
             let maxRetries = entry.client.maxRetries ?? 2
+            let split = entry.client.splitLongTexts ?? true
+            let text = entry.wholeText
+            let bySegment = entry.method == "analyzeSegments"
 
-            let outcome: Result<AnalyzeResult, any Error> = await withEnvironmentKey(
+            let outcome: Result<[AnalyzeResult], any Error> = await withEnvironmentKey(
                 entry.env?["DETOXIFY_API_KEY"]
             ) {
                 // Omitting the key, rather than passing nil, is what reads the environment.
@@ -122,22 +145,31 @@ extension UsesEnvironment {
                         DetoxifyClient(
                             apiKey: apiKey, baseURL: baseURL, timeout: timeout,
                             maxRetries: maxRetries,
-                            cache: nil, session: .shared, sleep: sleep, now: monotonicNow)
+                            cache: nil, splitLongTexts: split, session: .shared, sleep: sleep,
+                            now: monotonicNow)
                     } else {
                         DetoxifyClient(
                             baseURL: baseURL, timeout: timeout, maxRetries: maxRetries,
-                            cache: nil, session: .shared, sleep: sleep, now: monotonicNow)
+                            cache: nil, splitLongTexts: split, session: .shared, sleep: sleep,
+                            now: monotonicNow)
                     }
                 do {
-                    return .success(try await client.analyze(entry.text))
+                    return .success(
+                        bySegment
+                            ? try await client.analyzeSegments(text)
+                            : [try await client.analyze(text)])
                 } catch {
                     return .failure(error)
                 }
             }
 
             switch (outcome, entry.expect.error) {
-            case (.success(let result), nil):
-                #expect(try JSON.from(result) == entry.expect.result)
+            case (.success(let results), nil):
+                if bySegment {
+                    #expect(try JSON.from(results) == entry.expect.results.map(JSON.array))
+                } else {
+                    #expect(try JSON.from(results[0]) == entry.expect.result)
+                }
             case (.failure(let thrown), let expected?):
                 let error = try #require(thrown as? DetoxifyError, "threw \(thrown)")
                 #expect(error.kind == kinds[expected.class])
@@ -188,6 +220,7 @@ extension UsesEnvironment {
                 #expect(sent.map(JSON.string) ?? .null == authorization)
             }
             let userAgent = try Regex(conformanceFile.userAgent)
+            var sent: [String] = []
             for request in requests {
                 #expect(request.method == "POST")
                 #expect(request.path == "/v1/analyze")
@@ -195,7 +228,20 @@ extension UsesEnvironment {
                 let agent = request.headers["user-agent"] ?? ""
                 #expect(agent.wholeMatch(of: userAgent) != nil, "user-agent: \(agent)")
                 let body = try JSONDecoder().decode(JSON.self, from: Data(request.body.utf8))
-                #expect(body == .object(["text": .string(entry.text)]))
+                guard case .object(let fields) = body, case .string(let segment)? = fields["text"]
+                else {
+                    Issue.record("the body is not {text}: \(request.body.prefix(200))")
+                    continue
+                }
+                #expect(Array(fields.keys) == ["text"])
+                sent.append(segment)
+            }
+            // By code units, because Strings that differ only in normalization are equal.
+            if let segments = entry.expect.segments {
+                #expect(sent.map(\.utf16.count) == segments)
+                #expect(text.utf16.starts(with: sent.joined().utf16))
+            } else {
+                for segment in sent { #expect(Array(segment.utf16) == Array(text.utf16)) }
             }
         }
     }

@@ -7,11 +7,21 @@
     "expect.delays: a number is exact seconds; 'backoff' is the n-th retry's backoff (n = 0, 1, ...), within [0.25 * 2^n, 0.75 * 2^n] seconds.",
     "expect.attempts: how many requests the server recorded (null: not checked). expect.request: checked on the first request; null means absent.",
     "Every request: POST <base>/v1/analyze, content-type application/json, body parsing to exactly {text}, user-agent matching userAgent.",
-    "Every error: class ('Error' is 'Exception' in Java, .NET and Dart; Go, Rust and Swift map a class to their own form, see their runners), code, status, helpUrl, details and retryAfter as listed, message when listed,",
-    "and its string form never contains apiKey."
+    "Every error: class ('Error' is 'Exception' in Java, .NET and Dart; Go, Rust and Swift map a class to their own form, and the shell to an exit status, see their runners), code, status, helpUrl, details and retryAfter as listed, message when listed,",
+    "and its string form never contains apiKey.",
+    "Long texts. maxTextLength is the longest text the API takes, in UTF-16 code units; every client carries the number and counts in those units, whatever its strings are made of.",
+    "A case's text is its text followed by each run in repeat (unit, times over), when it has one. method is analyze (the default) or analyzeSegments, whose list is compared with expect.results.",
+    "client.splitLongTexts false turns splitting off (the default is on). A text no longer than maxTextLength is always one request.",
+    "Splitting, repeated while more than maxTextLength code units remain: with W the first maxTextLength code units of what remains, cut after the last '.', '!' or '?' in W that is followed by a space, tab, line feed or carriage return;",
+    "failing that, after the last such whitespace character in W; failing that, at maxTextLength, or one code unit sooner if that would part a surrogate pair. What remains at the end is the last segment.",
+    "Segments made only of those four whitespace characters are dropped; if none is left, the text is sent whole. Segments are sent one after another, each as its own call (its own retries and its own cache entry);",
+    "the first error is raised and nothing more is sent. analyze returns the first segment's model and, for each score, the highest among the segments.",
+    "expect.segments, when listed: the k-th request's text has that many UTF-16 code units, and the requests' texts joined are the start of the case's text. When not listed, every request's text is the case's text.",
+    "A segment the client has cached is not sent again, so a case's segments all differ."
   ],
   "apiKey": "dtx_conformance_0123456789abcdef",
-  "userAgent": "^detoxify-sh-(node|python|ruby|php|java|dotnet|go|rust|elixir|swift|dart)/\\d+\\.\\d+\\.\\d+(-[0-9A-Za-z.]+)? \\(.+\\)$",
+  "userAgent": "^detoxify-sh-(node|python|ruby|php|java|dotnet|go|rust|elixir|swift|dart|shell)/\\d+\\.\\d+\\.\\d+(-[0-9A-Za-z.]+)? \\(.+\\)$",
+  "maxTextLength": 20000,
   "cases": [
     {
       "name": "success",
@@ -1089,6 +1099,472 @@
         },
         "attempts": null,
         "delays": ["backoff"]
+      }
+    },
+    {
+      "name": "long_text_at_limit",
+      "description": "A text of exactly maxTextLength UTF-16 code units is one request.",
+      "client": {
+        "apiKey": "dtx_conformance_0123456789abcdef"
+      },
+      "text": "",
+      "repeat": [
+        {
+          "unit": "word ",
+          "times": 4000
+        }
+      ],
+      "responses": [
+        {
+          "status": 200,
+          "body": {
+            "model": "original",
+            "scores": {
+              "toxicity": 0.91,
+              "severe_toxicity": 0.0001,
+              "obscene": 0.0002,
+              "threat": 0.00014,
+              "insult": 0.72,
+              "identity_attack": 0.00014
+            }
+          }
+        }
+      ],
+      "expect": {
+        "result": {
+          "model": "original",
+          "scores": {
+            "toxicity": 0.91,
+            "severe_toxicity": 0.0001,
+            "obscene": 0.0002,
+            "threat": 0.00014,
+            "insult": 0.72,
+            "identity_attack": 0.00014
+          }
+        },
+        "attempts": 1,
+        "segments": [20000]
+      }
+    },
+    {
+      "name": "split_at_sentence",
+      "description": "A longer text is sent in segments, each cut after the last sentence end that fits; analyze returns each score's highest.",
+      "client": {
+        "apiKey": "dtx_conformance_0123456789abcdef"
+      },
+      "text": "",
+      "repeat": [
+        {
+          "unit": "Aaaa bbbb cccc. ",
+          "times": 1500
+        }
+      ],
+      "responses": [
+        {
+          "status": 200,
+          "body": {
+            "model": "original",
+            "scores": {
+              "toxicity": 0.91,
+              "severe_toxicity": 0.0001,
+              "obscene": 0.0002,
+              "threat": 0.00014,
+              "insult": 0.72,
+              "identity_attack": 0.00014
+            }
+          }
+        },
+        {
+          "status": 200,
+          "body": {
+            "model": "original",
+            "scores": {
+              "toxicity": 0.05,
+              "severe_toxicity": 0.0001,
+              "obscene": 0.64,
+              "threat": 0.33,
+              "insult": 0.00018,
+              "identity_attack": 0.00014
+            }
+          }
+        }
+      ],
+      "expect": {
+        "result": {
+          "model": "original",
+          "scores": {
+            "toxicity": 0.91,
+            "severe_toxicity": 0.0001,
+            "obscene": 0.64,
+            "threat": 0.33,
+            "insult": 0.72,
+            "identity_attack": 0.00014
+          }
+        },
+        "attempts": 2,
+        "segments": [19999, 4001]
+      }
+    },
+    {
+      "name": "split_at_space",
+      "description": "With no sentence end to cut at, a segment is cut after the last whitespace that fits; analyzeSegments returns one result per segment, in order.",
+      "client": {
+        "apiKey": "dtx_conformance_0123456789abcdef"
+      },
+      "method": "analyzeSegments",
+      "text": "x ",
+      "repeat": [
+        {
+          "unit": "word ",
+          "times": 9000
+        }
+      ],
+      "responses": [
+        {
+          "status": 200,
+          "body": {
+            "model": "original",
+            "scores": {
+              "toxicity": 0.91,
+              "severe_toxicity": 0.0001,
+              "obscene": 0.0002,
+              "threat": 0.00014,
+              "insult": 0.72,
+              "identity_attack": 0.00014
+            }
+          }
+        },
+        {
+          "status": 200,
+          "body": {
+            "model": "original",
+            "scores": {
+              "toxicity": 0.05,
+              "severe_toxicity": 0.0001,
+              "obscene": 0.64,
+              "threat": 0.33,
+              "insult": 0.00018,
+              "identity_attack": 0.00014
+            }
+          }
+        },
+        {
+          "status": 200,
+          "body": {
+            "model": "original",
+            "scores": {
+              "toxicity": 0.0007,
+              "severe_toxicity": 0.12,
+              "obscene": 0.0002,
+              "threat": 0.00014,
+              "insult": 0.00018,
+              "identity_attack": 0.41
+            }
+          }
+        }
+      ],
+      "expect": {
+        "results": [
+          {
+            "model": "original",
+            "scores": {
+              "toxicity": 0.91,
+              "severe_toxicity": 0.0001,
+              "obscene": 0.0002,
+              "threat": 0.00014,
+              "insult": 0.72,
+              "identity_attack": 0.00014
+            }
+          },
+          {
+            "model": "original",
+            "scores": {
+              "toxicity": 0.05,
+              "severe_toxicity": 0.0001,
+              "obscene": 0.64,
+              "threat": 0.33,
+              "insult": 0.00018,
+              "identity_attack": 0.00014
+            }
+          },
+          {
+            "model": "original",
+            "scores": {
+              "toxicity": 0.0007,
+              "severe_toxicity": 0.12,
+              "obscene": 0.0002,
+              "threat": 0.00014,
+              "insult": 0.00018,
+              "identity_attack": 0.41
+            }
+          }
+        ],
+        "attempts": 3,
+        "segments": [19997, 20000, 5005]
+      }
+    },
+    {
+      "name": "split_hard",
+      "description": "With nowhere else to cut, a segment is cut at the limit, counted in UTF-16 code units and never inside a surrogate pair.",
+      "client": {
+        "apiKey": "dtx_conformance_0123456789abcdef"
+      },
+      "text": "a",
+      "repeat": [
+        {
+          "unit": "😀",
+          "times": 15000
+        }
+      ],
+      "responses": [
+        {
+          "status": 200,
+          "body": {
+            "model": "original",
+            "scores": {
+              "toxicity": 0.05,
+              "severe_toxicity": 0.0001,
+              "obscene": 0.64,
+              "threat": 0.33,
+              "insult": 0.00018,
+              "identity_attack": 0.00014
+            }
+          }
+        },
+        {
+          "status": 200,
+          "body": {
+            "model": "original",
+            "scores": {
+              "toxicity": 0.0007,
+              "severe_toxicity": 0.12,
+              "obscene": 0.0002,
+              "threat": 0.00014,
+              "insult": 0.00018,
+              "identity_attack": 0.41
+            }
+          }
+        }
+      ],
+      "expect": {
+        "result": {
+          "model": "original",
+          "scores": {
+            "toxicity": 0.05,
+            "severe_toxicity": 0.12,
+            "obscene": 0.64,
+            "threat": 0.33,
+            "insult": 0.00018,
+            "identity_attack": 0.41
+          }
+        },
+        "attempts": 2,
+        "segments": [19999, 10002]
+      }
+    },
+    {
+      "name": "split_drops_blank_segment",
+      "description": "A segment that is only whitespace is not sent.",
+      "client": {
+        "apiKey": "dtx_conformance_0123456789abcdef"
+      },
+      "text": "",
+      "repeat": [
+        {
+          "unit": "word ",
+          "times": 4000
+        },
+        {
+          "unit": " ",
+          "times": 20000
+        }
+      ],
+      "responses": [
+        {
+          "status": 200,
+          "body": {
+            "model": "original",
+            "scores": {
+              "toxicity": 0.91,
+              "severe_toxicity": 0.0001,
+              "obscene": 0.0002,
+              "threat": 0.00014,
+              "insult": 0.72,
+              "identity_attack": 0.00014
+            }
+          }
+        }
+      ],
+      "expect": {
+        "result": {
+          "model": "original",
+          "scores": {
+            "toxicity": 0.91,
+            "severe_toxicity": 0.0001,
+            "obscene": 0.0002,
+            "threat": 0.00014,
+            "insult": 0.72,
+            "identity_attack": 0.00014
+          }
+        },
+        "attempts": 1,
+        "segments": [20000]
+      }
+    },
+    {
+      "name": "split_off",
+      "description": "With splitLongTexts off, a long text is sent whole, and the API's refusal is raised.",
+      "client": {
+        "apiKey": "dtx_conformance_0123456789abcdef",
+        "splitLongTexts": false
+      },
+      "text": "",
+      "repeat": [
+        {
+          "unit": "word ",
+          "times": 5000
+        }
+      ],
+      "responses": [
+        {
+          "status": 400,
+          "body": {
+            "error": {
+              "code": "invalid_request",
+              "message": "Message for invalid_request.",
+              "details": [
+                {
+                  "path": "text",
+                  "message": "Too big: expected string to have <=20000 characters"
+                }
+              ]
+            }
+          }
+        }
+      ],
+      "expect": {
+        "error": {
+          "class": "InvalidRequestError",
+          "code": "invalid_request",
+          "status": 400,
+          "message": "Message for invalid_request.",
+          "helpUrl": null,
+          "details": [
+            {
+              "path": "text",
+              "message": "Too big: expected string to have <=20000 characters"
+            }
+          ],
+          "retryAfter": null
+        },
+        "attempts": 1,
+        "delays": [],
+        "segments": [25000]
+      }
+    },
+    {
+      "name": "split_stops_at_error",
+      "description": "An error on any segment is the call's error; later segments are not sent.",
+      "client": {
+        "apiKey": "dtx_conformance_0123456789abcdef"
+      },
+      "text": "x ",
+      "repeat": [
+        {
+          "unit": "word ",
+          "times": 9000
+        }
+      ],
+      "responses": [
+        {
+          "status": 200,
+          "body": {
+            "model": "original",
+            "scores": {
+              "toxicity": 0.91,
+              "severe_toxicity": 0.0001,
+              "obscene": 0.0002,
+              "threat": 0.00014,
+              "insult": 0.72,
+              "identity_attack": 0.00014
+            }
+          }
+        },
+        {
+          "status": 400,
+          "body": {
+            "error": {
+              "code": "invalid_request",
+              "message": "Message for invalid_request.",
+              "details": [
+                {
+                  "path": "text",
+                  "message": "Too big: expected string to have <=20000 characters"
+                }
+              ]
+            }
+          }
+        }
+      ],
+      "expect": {
+        "error": {
+          "class": "InvalidRequestError",
+          "code": "invalid_request",
+          "status": 400,
+          "message": "Message for invalid_request.",
+          "helpUrl": null,
+          "details": [
+            {
+              "path": "text",
+              "message": "Too big: expected string to have <=20000 characters"
+            }
+          ],
+          "retryAfter": null
+        },
+        "attempts": 2,
+        "delays": [],
+        "segments": [19997, 20000]
+      }
+    },
+    {
+      "name": "segments_of_short_text",
+      "description": "analyzeSegments returns a list even when the text is one segment.",
+      "client": {
+        "apiKey": "dtx_conformance_0123456789abcdef"
+      },
+      "method": "analyzeSegments",
+      "text": "hello",
+      "responses": [
+        {
+          "status": 200,
+          "body": {
+            "model": "original",
+            "scores": {
+              "toxicity": 0.91,
+              "severe_toxicity": 0.0001,
+              "obscene": 0.0002,
+              "threat": 0.00014,
+              "insult": 0.72,
+              "identity_attack": 0.00014
+            }
+          }
+        }
+      ],
+      "expect": {
+        "results": [
+          {
+            "model": "original",
+            "scores": {
+              "toxicity": 0.91,
+              "severe_toxicity": 0.0001,
+              "obscene": 0.0002,
+              "threat": 0.00014,
+              "insult": 0.72,
+              "identity_attack": 0.00014
+            }
+          }
+        ],
+        "attempts": 1
       }
     }
   ]

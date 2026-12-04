@@ -53,10 +53,32 @@ Keep one client for the life of the app rather than one per call.
 - `MaxRetries`: default 2.
 - `Cache`: `MaxSize`, default 1000, and `MaxAge`, default six hours (`"06:00:00"`). Null, or a
   `MaxSize` of 0, turns it off.
+- `SplitLongTexts`: default true; see Long texts.
 
 Get an API key from the [console](https://console.detoxify.sh/keys/). Without one, calls are
 anonymous and limited to a few a day. `AnalyzeAsync` takes a `CancellationToken`, which also
 cancels any wait before a retry.
+
+## Long texts
+
+The API takes up to 20,000 characters in one request (`DetoxifyClient.MaxTextLength`, counted as
+.NET counts a string's `Length`). A longer text is sent as several requests, one after another,
+each cut after a sentence where one ends in reach, otherwise after a word.
+
+- `AnalyzeAsync(text)` returns one result: for each score, the highest among the segments. A text
+  is as toxic as its worst part.
+- `AnalyzeSegmentsAsync(text)` returns a list with one result for each segment, in order. It is
+  always a list, of one result for a text that fits in one request.
+
+```csharp
+var results = await detoxify.AnalyzeSegmentsAsync(longText);
+
+foreach (var result in results) Console.WriteLine(result.Scores.Toxicity);
+```
+
+Each segment is a request of its own: it is charged, retried and cached as one. If a segment
+fails, its error is thrown and the rest are not sent. With `SplitLongTexts` false a long text is
+sent whole and the API refuses it with an `InvalidRequestException`.
 
 ## Errors
 
@@ -113,5 +135,5 @@ services.AddDetoxify(options => options.Cache = new DetoxifyCacheOptions
 
 With `AddDetoxify`, every client the container makes shares one cache, a singleton
 `DetoxifyResultCache`. A client made with `new` has its own, so keep that client for the life of
-the app. The cache is safe to share between threads. Texts can be up to 10,000 characters, so at
-the default size the cache holds a few tens of megabytes at most.
+the app. The cache is safe to share between threads. A request's text can be up to 20,000 characters, so
+at the default size the cache holds a few tens of megabytes at most.

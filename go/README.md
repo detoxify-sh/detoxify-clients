@@ -4,7 +4,7 @@ The Go client for the [Detoxify API](https://detoxify.sh): toxicity scores for a
 call. It needs Go 1.25 or later and has no dependencies beyond the standard library.
 
 ```sh
-go get detoxify.sh/go@v0.1.0
+go get detoxify.sh/go@v1.0.1
 ```
 
 ```go
@@ -31,6 +31,7 @@ client := detoxify.New(
 	detoxify.WithBaseURL("https://api.detoxify.sh"), // the default
 	detoxify.WithTimeout(30*time.Second),            // per attempt
 	detoxify.WithMaxRetries(2),                      // 0 makes one attempt only
+	detoxify.WithSplitLongTexts(true),               // the default; see Long texts
 	detoxify.WithHTTPClient(http.DefaultClient),     // the default
 	// The default; nil (or MaxSize: 0) turns it off.
 	detoxify.WithCache(&detoxify.CacheOptions{MaxSize: 1000, MaxAge: 6 * time.Hour}),
@@ -44,9 +45,35 @@ A `Client` is safe for concurrent use: make one and share it. `Analyze` stops wh
 done, including during a wait before a retry, and then returns `ctx.Err()`. To bound a whole call,
 retries included, give it a context with a deadline.
 
+## Long texts
+
+The API takes up to 20,000 characters in one request (`detoxify.MaxTextLength`). They are counted
+in UTF-16 code units, not as `len` counts a Go string's bytes: a character above U+FFFF (most
+emoji) counts 2 and every other character 1. A longer text is sent as several requests, one after
+another, each cut after a sentence where one ends in reach, otherwise after a word.
+
+- `Analyze(ctx, text)` returns one result: for each score, the highest among the segments. A text
+  is as toxic as its worst part.
+- `AnalyzeSegments(ctx, text)` returns a slice with one result for each segment, in order. It is
+  always a slice, of one result for a text that fits in one request.
+
+```go
+results, err := client.AnalyzeSegments(ctx, longText)
+if err != nil {
+	return err
+}
+for index, result := range results {
+	fmt.Println(index, result.Scores.Toxicity)
+}
+```
+
+Each segment is a request of its own: it is charged, retried and cached as one. If a segment
+fails, its error is returned and the rest are not sent. With `WithSplitLongTexts(false)` a long
+text is sent whole and the API refuses it with an `*InvalidRequestError`.
+
 ## Errors
 
-Every other error `Analyze` returns is a `*detoxify.Error`, with:
+Every other error `Analyze` or `AnalyzeSegments` returns is a `*detoxify.Error`, with:
 
 - `Code`: the API's stable error code (empty for a network problem);
 - `Status`: the HTTP status (0 if no response arrived);
@@ -103,6 +130,6 @@ go first), each for `MaxAge` after it was fetched, however often it is read. A `
 the default, six hours; a negative one keeps results until they are pushed out. Errors are never
 kept, and every call gets its own copy of a result.
 
-The cache belongs to the client, so keep one client and reuse it. Texts can be up to 10,000
-characters, so at the default size the cache holds a few tens of megabytes at most. Turn it off with
-`WithCache(nil)` (or a `MaxSize` of 0).
+The cache belongs to the client, so keep one client and reuse it. A request's text can be up to
+20,000 characters, so at the default size the cache holds a few tens of megabytes at most. Turn it
+off with `WithCache(nil)` (or a `MaxSize` of 0).

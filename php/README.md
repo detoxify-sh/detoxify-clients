@@ -31,11 +31,35 @@ new Client(
     timeout: 30.0, // seconds, per attempt
     maxRetries: 2,
     cache: new CacheOptions(maxSize: 1000, maxAge: 6 * 60 * 60), // the default; false turns it off
+    splitLongTexts: true, // the default; see Long texts
 );
 ```
 
 Get an API key from the [console](https://console.detoxify.sh/keys/). Without one, calls are
 anonymous and limited to a few a day.
+
+## Long texts
+
+The API takes up to 20,000 characters in one request (`Client::MAX_TEXT_LENGTH`). It counts them
+in UTF-16 code units, so a character beyond U+FFFF, such as most emoji, counts as 2. That is
+neither `strlen()` nor `mb_strlen()`; `DetoxifySh\Segments::length($text)` gives the count. A
+longer text is sent as several requests, one after another, each cut after a sentence where one
+ends in reach, otherwise after a word, and never inside a character.
+
+- `analyze($text)` returns one result: for each score, the highest among the segments. A text is
+  as toxic as its worst part.
+- `analyzeSegments($text)` returns a list with one result for each segment, in order. It is always
+  a list, of one result for a text that fits in one request.
+
+```php
+foreach ($detoxify->analyzeSegments($longText) as $index => $result) {
+    echo $index, ' ', $result->scores->toxicity, "\n";
+}
+```
+
+Each segment is a request of its own: it is charged, retried and cached as one. If a segment
+fails, its exception is thrown and the rest are not sent. With `splitLongTexts: false` a long text
+is sent whole and the API refuses it with an `InvalidRequestException`.
 
 ## Errors
 
@@ -96,5 +120,6 @@ used go first), each for `maxAge` seconds after it was fetched, however often it
 
 The cache belongs to the client and lives in its process's memory: for one request under
 PHP-FPM, or for a worker's life under a long-running server such as RoadRunner, FrankenPHP or
-Swoole. Keep one client and reuse it. Texts can be up to 10,000 characters, so at the default size the cache holds a few tens of megabytes at most. Turn it off with `cache: false` (or `null`, or
-`maxSize: 0`).
+Swoole. Keep one client and reuse it. A request's text can be up to 20,000 characters, so at the
+default size the cache holds a few tens of megabytes at most. Turn it off with `cache: false` (or
+`null`, or `maxSize: 0`).

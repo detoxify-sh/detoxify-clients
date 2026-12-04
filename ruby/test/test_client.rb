@@ -47,6 +47,7 @@ class TestClient < Minitest::Test
     assert_equal DetoxifySh::VERSION, spec.version.to_s
     assert_includes spec.files, "lib/detoxify_sh/client.rb"
     assert_includes spec.files, "lib/detoxify_sh/lru_cache.rb"
+    assert_includes spec.files, "lib/detoxify_sh/segments.rb"
     assert_includes spec.files, "sig/detoxify_sh.rbs"
     assert_empty spec.runtime_dependencies
   end

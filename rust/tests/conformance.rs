@@ -13,7 +13,7 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use detoxify_sh::{AnalyzeResult, Error};
+use detoxify_sh::Error;
 use serde_json::{Value, json};
 
 #[derive(Clone, Copy, Debug)]
@@ -38,6 +38,12 @@ fn conformance() {
     let api_key = suite["apiKey"].as_str().unwrap().to_string();
     let user_agent = regex::Regex::new(suite["userAgent"].as_str().unwrap()).unwrap();
     let cases = suite["cases"].as_array().unwrap();
+
+    assert_eq!(
+        Some(detoxify_sh::MAX_TEXT_LENGTH as u64),
+        suite["maxTextLength"].as_u64(),
+        "MAX_TEXT_LENGTH is the API's longest text"
+    );
     let saved_key = std::env::var("DETOXIFY_API_KEY").ok();
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let mut failures = Vec::new();
@@ -93,7 +99,19 @@ fn play(
     let name = case["name"].as_str().unwrap();
     let options = &case["client"];
     let expect = &case["expect"];
-    let text = case["text"].as_str().unwrap();
+    // A case's text: its `text`, then each of its `repeat` runs.
+    let mut text = case["text"].as_str().unwrap().to_string();
+
+    for run in case["repeat"].as_array().into_iter().flatten() {
+        text.push_str(
+            &run["unit"]
+                .as_str()
+                .unwrap()
+                .repeat(run["times"].as_u64().unwrap() as usize),
+        );
+    }
+    let text = text.as_str();
+    let by_segment = case["method"] == "analyzeSegments";
     let mut problems = Vec::new();
 
     control(server, "DELETE", name);
@@ -123,11 +141,15 @@ fn play(
             if let Some(milliseconds) = options["timeoutMs"].as_u64() {
                 builder = builder.timeout(Duration::from_millis(milliseconds));
             }
+            if let Some(split) = options["splitLongTexts"].as_bool() {
+                builder = builder.split_long_texts(split);
+            }
             builder
         }};
     }
 
-    let outcome: Result<AnalyzeResult, Error> = match flavor {
+    // What the call returned, as the JSON the case states it in.
+    let outcome: Result<Value, Error> = match flavor {
         Flavor::Async => {
             let recorded = delays.clone();
             let client = configure!(detoxify_sh::Detoxify::builder())
@@ -138,7 +160,13 @@ fn play(
                 .build()
                 .unwrap();
 
-            runtime.block_on(client.analyze(text))
+            runtime.block_on(async {
+                if by_segment {
+                    client.analyze_segments(text).await.map(|list| json!(list))
+                } else {
+                    client.analyze(text).await.map(|result| json!(result))
+                }
+            })
         }
         #[cfg(feature = "blocking")]
         Flavor::Blocking => {
@@ -148,21 +176,25 @@ fn play(
                 .build()
                 .unwrap();
 
-            client.analyze(text)
+            if by_segment {
+                client.analyze_segments(text).map(|list| json!(list))
+            } else {
+                client.analyze(text).map(|result| json!(result))
+            }
         }
     };
 
     // The outcome.
     match (&outcome, &expect["error"]) {
-        (Ok(result), Value::Null) => {
-            let actual = serde_json::to_value(result).unwrap();
+        (Ok(actual), Value::Null) => {
+            let expected = &expect[if by_segment { "results" } else { "result" }];
 
-            if !same(&actual, &expect["result"]) {
-                problems.push(format!("result {actual}, expected {}", expect["result"]));
+            if !same(actual, expected) {
+                problems.push(format!("result {actual}, expected {expected}"));
             }
         }
         (Ok(result), expected) => {
-            problems.push(format!("succeeded with {result:?}, expected {expected}"));
+            problems.push(format!("succeeded with {result}, expected {expected}"));
         }
         (Err(error), Value::Null) => problems.push(format!("failed with {error:?}")),
         (Err(error), expected) => {
@@ -234,6 +266,8 @@ fn play(
             problems.push(format!("authorization {sent}, expected {wanted}"));
         }
     }
+    let mut sent = Vec::new();
+
     for (index, request) in requests.iter().enumerate() {
         let headers = &request["headers"];
         let body: Option<Value> = request["body"]
@@ -259,8 +293,30 @@ fn play(
         if !user_agent.is_match(agent) {
             problems.push(format!("request {index}: user-agent {agent:?}"));
         }
-        if body != Some(json!({ "text": text })) {
-            problems.push(format!("request {index}: body {}", request["body"]));
+        // The body is exactly {text}: the case's text, or with `segments` one piece of it.
+        match body.as_ref().and_then(Value::as_object) {
+            Some(body)
+                if body.len() == 1
+                    && body["text"]
+                        .as_str()
+                        .is_some_and(|sent| !expect["segments"].is_null() || sent == text) =>
+            {
+                sent.push(body["text"].as_str().unwrap().to_string());
+            }
+            _ => problems.push(format!("request {index}: body {}", request["body"])),
+        }
+    }
+    if let Some(segments) = expect["segments"].as_array() {
+        let lengths: Vec<Value> = sent
+            .iter()
+            .map(|segment| json!(segment.encode_utf16().count()))
+            .collect();
+
+        if &lengths != segments {
+            problems.push(format!("segments of {lengths:?}, expected {segments:?}"));
+        }
+        if !text.starts_with(&sent.concat()) {
+            problems.push("the segments joined are not the start of the text".to_string());
         }
     }
 

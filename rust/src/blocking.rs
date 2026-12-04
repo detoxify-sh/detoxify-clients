@@ -17,6 +17,7 @@ use std::time::Duration;
 use reqwest::header::RETRY_AFTER;
 
 use crate::config::{BuildError, Builder, Outcome, Settings};
+use crate::segments::worst_of;
 use crate::{AnalyzeResult, Error};
 
 pub(crate) type Sleep = Arc<dyn Fn(Duration) + Send + Sync>;
@@ -69,6 +70,21 @@ impl Detoxify {
 
     /// Scores one piece of text. See [`crate::Detoxify::analyze`].
     pub fn analyze(&self, text: &str) -> Result<AnalyzeResult, Error> {
+        self.analyze_segments(text).map(worst_of)
+    }
+
+    /// Scores a text segment by segment. See [`crate::Detoxify::analyze_segments`].
+    pub fn analyze_segments(&self, text: &str) -> Result<Vec<AnalyzeResult>, Error> {
+        self.inner
+            .settings
+            .segments(text)
+            .into_iter()
+            .map(|segment| self.analyze_one(segment))
+            .collect()
+    }
+
+    /// One request's worth of text: from the cache, or from the API with retries.
+    fn analyze_one(&self, text: &str) -> Result<AnalyzeResult, Error> {
         let Inner {
             settings,
             http,

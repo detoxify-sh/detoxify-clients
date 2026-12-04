@@ -17,33 +17,38 @@ errors, the same retries, the same defaults.
 | Elixir                    | [`detoxify_sh`](https://hex.pm/packages/detoxify_sh)                                               | in `mix.exs`, see [elixir/](elixir/)       |
 | Swift                     | `DetoxifySh` (SwiftPM, this repository)                                                            | in `Package.swift`, see [swift/](swift/)   |
 | Dart                      | [`detoxify_sh`](https://pub.dev/packages/detoxify_sh)                                              | `dart pub add detoxify_sh`                 |
+| Shell (a command)         | [`detoxify.sh`](shell/), one script in this repository                                             | `curl` it, see [shell/](shell/)            |
 
 Each folder's README has a quick start, configuration, errors and retries for its language:
 [node](node/), [python](python/), [ruby](ruby/), [php](php/), [java](java/), [dotnet](dotnet/),
-[go](go/), [rust](rust/), [elixir](elixir/), [swift](swift/), [dart](dart/).
+[go](go/), [rust](rust/), [elixir](elixir/), [swift](swift/), [dart](dart/), [shell](shell/).
 
 ## What every client does
 
 - **One call.** `analyze(text)` returns the model and six scores from 0 to 1: `toxicity`,
   `severe_toxicity`, `obscene`, `threat`, `insult` and `identity_attack`.
+- **Long texts in parts.** The API takes up to 20,000 characters in one request. A longer text
+  is sent as several, cut between sentences, and `analyze` returns each score's highest among
+  them; a second call returns every segment's own scores. Each segment is charged as a
+  request. An option turns splitting off.
 - **Your key from the environment.** `DETOXIFY_API_KEY` is read unless you pass a key. Without
   one, calls are anonymous and limited to a few a day.
 - **Errors you can branch on.** Every error has the API's stable code and a class per kind:
   invalid request, authentication, quota exceeded, account suspended, rate limited, service
-  unavailable, network.
+  unavailable, network. The shell command has an exit status per kind.
 - **Retries that respect the API.** Rate limits, a busy service and network failures are
   retried twice by default, waiting as long as the API asks (up to 60 seconds) or backing off
   from half a second. Quota, key and validation errors are not retried. A call the API served
   but whose answer was lost is charged again when retried.
 - **Repeated texts answered from memory.** Each client keeps its last 1,000 results for six
   hours, so analyzing the same text again costs nothing. Tune it or turn it off when you make
-  the client.
+  the client. The shell command, a new process each time, keeps them on disk.
 
 ## Development
 
 Every client is tested against the same cases ([conformance/cases.json](conformance/cases.json)),
 played by a stand-in API ([conformance/server.mjs](conformance/server.mjs), Node 18+). The
-first six languages' test commands start it themselves. Go, Rust, Elixir, Swift and Dart run
+first six languages' test commands start it themselves, as the shell's do. Go, Rust, Elixir, Swift and Dart run
 the cases only when `DETOXIFY_CONFORMANCE_URL` names a running one, and skip them otherwise:
 
 ```sh
@@ -64,10 +69,12 @@ export DETOXIFY_CONFORMANCE_URL=http://127.0.0.1:53124
 | elixir   | `cd elixir && mix deps.get && mix test`                 |
 | swift    | `swift test` (Package.swift is at the root)             |
 | dart     | `cd dart && dart pub get && dart test`                  |
+| shell    | `cd shell && node --test test/*.test.mjs`               |
 
 All the packages share one version, in [VERSION](VERSION). Each is released by a tag of its
 own: `node/v<VERSION>` publishes the Node.js package, `rust/v<VERSION>` the crate, and so on
-(`.github/workflows/release.yml`). Go is released by `go/v<VERSION>`. PHP and Swift share
+(`.github/workflows/release.yml`). Go is released by `go/v<VERSION>` and the shell script by
+`shell/v<VERSION>`, the tag its install line fetches it at. PHP and Swift share
 `v<VERSION>`, because Packagist and SwiftPM read only a repository's plain tags.
 
 ## License

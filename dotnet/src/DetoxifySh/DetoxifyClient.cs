@@ -16,8 +16,23 @@ namespace DetoxifySh
     /// <summary>The Detoxify API, as an interface to mock in tests of your own code.</summary>
     public interface IDetoxifyClient
     {
-        /// <summary>Scores one piece of text. Throws a <see cref="DetoxifyException"/> (or a subclass).</summary>
+        /// <summary>
+        /// Scores one piece of text. Throws a <see cref="DetoxifyException"/> (or a subclass).
+        /// </summary>
+        /// <remarks>
+        /// A text too long for one request is sent in segments (see <see cref="DetoxifyOptions.SplitLongTexts"/>),
+        /// and each score is the highest among them: a text is as toxic as its worst part. Use
+        /// <see cref="AnalyzeSegmentsAsync"/> for each segment's own scores.
+        /// </remarks>
         Task<AnalyzeResult> AnalyzeAsync(string text, CancellationToken cancellationToken = default);
+
+        /// <summary>
+        /// Scores a text segment by segment: one result for each segment it was sent in, in order.
+        /// Always a list, of one result when the text fits in one request (or
+        /// <see cref="DetoxifyOptions.SplitLongTexts"/> is off). Segments are sent one after another;
+        /// the first error is thrown and nothing more is sent.
+        /// </summary>
+        Task<IReadOnlyList<AnalyzeResult>> AnalyzeSegmentsAsync(string text, CancellationToken cancellationToken = default);
     }
 
     /// <summary>
@@ -42,7 +57,10 @@ namespace DetoxifySh
     public sealed class DetoxifyClient : IDetoxifyClient, IDisposable
     {
         /// <summary>This library's version, sent in its User-Agent: the one in the repository's VERSION.</summary>
-        public const string Version = "0.1.0";
+        public const string Version = "1.0.1";
+
+        /// <summary>The longest text the API takes in one request, in UTF-16 code units (a string's <c>Length</c>).</summary>
+        public const int MaxTextLength = 20_000;
 
         // Codes that may succeed if the same call is made again.
         private static readonly HashSet<string> RetriedCodes = new HashSet<string>
@@ -66,6 +84,7 @@ namespace DetoxifySh
         private readonly Uri _endpoint;
         private readonly TimeSpan _timeout;
         private readonly int _maxRetries;
+        private readonly bool _splitLongTexts;
         private readonly DetoxifyResultCache _cache;
 
         /// <summary>A client with its own connection pool. Dispose it when done, or keep one for the app's life.</summary>
@@ -104,6 +123,7 @@ namespace DetoxifySh
             _endpoint = new Uri(options.BaseUrl.TrimEnd('/') + "/v1/analyze");
             _timeout = options.Timeout;
             _maxRetries = options.MaxRetries;
+            _splitLongTexts = options.SplitLongTexts;
             _cache = cache ?? new DetoxifyResultCache(options.Cache);
         }
 
@@ -119,7 +139,39 @@ namespace DetoxifySh
         /// <inheritdoc />
         public async Task<AnalyzeResult> AnalyzeAsync(string text, CancellationToken cancellationToken = default)
         {
+            var results = await AnalyzeSegmentsAsync(text, cancellationToken).ConfigureAwait(false);
+            var first = results[0];
+            if (results.Count == 1) return first;
+
+            // Results cannot be changed, so the cache's own are safe to hand out; this one is new.
+            double Highest(Func<Scores, double> score) => results.Max(result => score(result.Scores));
+            return new AnalyzeResult(first.Model, new Scores(
+                Highest(scores => scores.Toxicity),
+                Highest(scores => scores.SevereToxicity),
+                Highest(scores => scores.Obscene),
+                Highest(scores => scores.Threat),
+                Highest(scores => scores.Insult),
+                Highest(scores => scores.IdentityAttack)));
+        }
+
+        /// <inheritdoc />
+        public async Task<IReadOnlyList<AnalyzeResult>> AnalyzeSegmentsAsync(string text, CancellationToken cancellationToken = default)
+        {
             if (text is null) throw new ArgumentNullException(nameof(text));
+            var segments = _splitLongTexts ? Segments.Of(text) : new[] { text };
+            var results = new List<AnalyzeResult>(segments.Count);
+
+            // One after another, never together: an error on one must stop the rest being sent (and charged).
+            foreach (var segment in segments)
+            {
+                results.Add(await AnalyzeOneAsync(segment, cancellationToken).ConfigureAwait(false));
+            }
+            return results;
+        }
+
+        // One request's worth of text: from the cache, or from the API with retries.
+        private async Task<AnalyzeResult> AnalyzeOneAsync(string text, CancellationToken cancellationToken)
+        {
             if (_cache.Get(text) is { } cached) return cached;
             var body = JsonSerializer.Serialize(new Dictionary<string, string> { ["text"] = text });
 

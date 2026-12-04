@@ -29,6 +29,32 @@ final class ConformanceTest extends TestCase
         }
     }
 
+    /**
+     * A case's text: its `text`, then each of its `repeat` runs.
+     *
+     * @param array<string, mixed> $case
+     */
+    private static function textOf(array $case): string
+    {
+        $text = $case['text'];
+        foreach ($case['repeat'] ?? [] as $run) {
+            $text .= str_repeat($run['unit'], $run['times']);
+        }
+
+        return $text;
+    }
+
+    /** UTF-16 code units, counted another way than the client does: characters, plus one for each beyond U+FFFF. */
+    private static function utf16Length(string $text): int
+    {
+        return (int) preg_match_all('/./su', $text) + (int) preg_match_all('/[\x{10000}-\x{10FFFF}]/u', $text);
+    }
+
+    public function testCarriesTheApisLongestText(): void
+    {
+        self::assertSame(self::cases()['maxTextLength'], Client::MAX_TEXT_LENGTH);
+    }
+
     private static function control(string $method, string $path): string
     {
         $curl = curl_init(\conformanceServerUrl() . $path);
@@ -80,21 +106,32 @@ final class ConformanceTest extends TestCase
         if (array_key_exists('timeoutMs', $options)) {
             $arguments['timeout'] = $options['timeoutMs'] / 1000;
         }
+        if (array_key_exists('splitLongTexts', $options)) {
+            $arguments['splitLongTexts'] = $options['splitLongTexts'];
+        }
+        $text = self::textOf($case);
+        $segmented = ($case['method'] ?? 'analyze') === 'analyzeSegments';
 
         $result = null;
         $error = null;
         try {
-            $result = (new Client(...$arguments))->analyze($case['text']);
+            $client = new Client(...$arguments);
+            $result = $segmented ? $client->analyzeSegments($text) : [$client->analyze($text)];
         } catch (DetoxifyException $caught) {
             $error = $caught;
         } finally {
             $saved === false ? putenv('DETOXIFY_API_KEY') : putenv("DETOXIFY_API_KEY={$saved}");
         }
 
-        if (array_key_exists('result', $expect)) {
+        if (!array_key_exists('error', $expect)) {
             self::assertNull($error, (string) $error?->getMessage());
-            self::assertSame($expect['result']['model'], $result?->model);
-            self::assertEquals($expect['result']['scores'], $result?->scores->toArray());
+            self::assertEquals(
+                $segmented ? $expect['results'] : [$expect['result']],
+                array_map(
+                    static fn ($one) => ['model' => $one->model, 'scores' => $one->scores->toArray()],
+                    $result ?? [],
+                ),
+            );
         } else {
             $want = $expect['error'];
             self::assertNotNull($error);
@@ -139,12 +176,23 @@ final class ConformanceTest extends TestCase
         if ($expect['attempts'] !== null) {
             self::assertCount($expect['attempts'], $requests);
         }
+        $sent = [];
         foreach ($requests as $request) {
             self::assertSame('POST', $request['method']);
             self::assertSame('/v1/analyze', $request['path']);
             self::assertStringStartsWith('application/json', $request['headers']['content-type']);
             self::assertMatchesRegularExpression('/' . str_replace('/', '\/', $all['userAgent']) . '/', $request['headers']['user-agent']);
-            self::assertSame(['text' => $case['text']], json_decode($request['body'], true));
+            $body = json_decode($request['body'], true);
+            self::assertSame(['text'], array_keys($body));
+            $sent[] = $body['text'];
+        }
+        if (array_key_exists('segments', $expect)) {
+            self::assertSame($expect['segments'], array_map(self::utf16Length(...), $sent));
+            self::assertStringStartsWith(implode('', $sent), $text);
+        } else {
+            foreach ($sent as $one) {
+                self::assertSame($text, $one);
+            }
         }
         if (array_key_exists('authorization', $expect['request'] ?? [])) {
             self::assertSame($expect['request']['authorization'], $requests[0]['headers']['authorization'] ?? null);

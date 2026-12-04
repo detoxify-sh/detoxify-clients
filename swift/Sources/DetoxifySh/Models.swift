@@ -1,4 +1,4 @@
-/// What `DetoxifyClient.analyze(_:)` returns.
+/// What `DetoxifyClient.analyze(_:)` returns, and `analyzeSegments(_:)` for each segment.
 public struct AnalyzeResult: Sendable, Hashable, Codable {
     /// The model that produced the scores.
     public var model: String
@@ -36,6 +36,16 @@ public struct Scores: Sendable, Hashable, Codable {
         self.threat = threat
         self.insult = insult
         self.identityAttack = identityAttack
+    }
+
+    /// Makes each score the higher of its own and `other`'s.
+    mutating func raise(to other: Scores) {
+        toxicity = max(toxicity, other.toxicity)
+        severeToxicity = max(severeToxicity, other.severeToxicity)
+        obscene = max(obscene, other.obscene)
+        threat = max(threat, other.threat)
+        insult = max(insult, other.insult)
+        identityAttack = max(identityAttack, other.identityAttack)
     }
 
     enum CodingKeys: String, CodingKey {

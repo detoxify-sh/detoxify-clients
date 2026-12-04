@@ -30,6 +30,7 @@ import java.util.stream.Stream;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.DynamicTest;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestFactory;
 
 /**
@@ -70,6 +71,11 @@ class ConformanceTest {
     if (server != null) server.destroy();
   }
 
+  @Test
+  void carriesTheApisLongestText() {
+    assertEquals(((Double) cases.get("maxTextLength")).intValue(), Detoxify.MAX_TEXT_LENGTH);
+  }
+
   @TestFactory
   Stream<DynamicTest> blocking() {
     return tests(false);
@@ -90,6 +96,34 @@ class ConformanceTest {
     try (ServerSocket socket = new ServerSocket(0)) {
       return socket.getLocalPort();
     }
+  }
+
+  /** A case's text: its text, then each of its repeat runs. */
+  private static String textOf(Map<?, ?> entry) {
+    StringBuilder text = new StringBuilder((String) entry.get("text"));
+
+    if (entry.get("repeat") != null) {
+      for (Object each : (List<?>) entry.get("repeat")) {
+        Map<?, ?> run = (Map<?, ?>) each;
+        String unit = (String) run.get("unit");
+        for (int times = ((Double) run.get("times")).intValue(); times > 0; times--) text.append(unit);
+      }
+    }
+    return text.toString();
+  }
+
+  private static AnalyzeResult resultOf(Object expected) {
+    Map<?, ?> scores = (Map<?, ?>) ((Map<?, ?>) expected).get("scores");
+
+    return new AnalyzeResult(
+        (String) ((Map<?, ?>) expected).get("model"),
+        new Scores(
+            (Double) scores.get("toxicity"),
+            (Double) scores.get("severe_toxicity"),
+            (Double) scores.get("obscene"),
+            (Double) scores.get("threat"),
+            (Double) scores.get("insult"),
+            (Double) scores.get("identity_attack")));
   }
 
   private static HttpResponse<String> control(String method, String path) throws Exception {
@@ -126,32 +160,35 @@ class ConformanceTest {
     if (client.containsKey("timeoutMs")) {
       builder.timeout(Duration.ofMillis(((Double) client.get("timeoutMs")).longValue()));
     }
+    if (client.containsKey("splitLongTexts")) {
+      builder.splitLongTexts((Boolean) client.get("splitLongTexts"));
+    }
     Detoxify detoxify = builder.build();
-    AnalyzeResult result = null;
+    String text = textOf(entry);
+    // What the call returned: a result from analyze, a list of them from analyzeSegments.
+    Object result = null;
     DetoxifyException error = null;
 
     try {
-      String text = (String) entry.get("text");
-      result = async ? detoxify.analyzeAsync(text).join() : detoxify.analyze(text);
+      if ("analyzeSegments".equals(entry.get("method"))) {
+        result = async ? detoxify.analyzeSegmentsAsync(text).join() : detoxify.analyzeSegments(text);
+      } else {
+        result = async ? detoxify.analyzeAsync(text).join() : detoxify.analyze(text);
+      }
     } catch (CompletionException e) {
       error = (DetoxifyException) e.getCause();
     } catch (DetoxifyException e) {
       error = e;
     }
 
-    if (expect.containsKey("result")) {
+    if (expect.containsKey("results")) {
+      if (error != null) fail("expected results, got " + error);
+      List<AnalyzeResult> wanted = new ArrayList<>();
+      for (Object each : (List<?>) expect.get("results")) wanted.add(resultOf(each));
+      assertEquals(wanted, result);
+    } else if (expect.containsKey("result")) {
       if (error != null) fail("expected a result, got " + error);
-      Map<?, ?> scores = (Map<?, ?>) ((Map<?, ?>) expect.get("result")).get("scores");
-      assertEquals(((Map<?, ?>) expect.get("result")).get("model"), result.getModel());
-      assertEquals(
-          new Scores(
-              (Double) scores.get("toxicity"),
-              (Double) scores.get("severe_toxicity"),
-              (Double) scores.get("obscene"),
-              (Double) scores.get("threat"),
-              (Double) scores.get("insult"),
-              (Double) scores.get("identity_attack")),
-          result.getScores());
+      assertEquals(resultOf(expect.get("result")), result);
     } else {
       Map<?, ?> want = (Map<?, ?>) expect.get("error");
       assertNotNull(error, "expected an error");
@@ -187,16 +224,29 @@ class ConformanceTest {
       assertEquals(((Double) expect.get("attempts")).intValue(), requests.size());
     }
     Pattern userAgent = Pattern.compile((String) cases.get("userAgent"));
-    for (Object each : requests) {
-      Map<?, ?> request = (Map<?, ?>) each;
+    List<?> segments = (List<?>) expect.get("segments");
+    StringBuilder sent = new StringBuilder();
+    for (int index = 0; index < requests.size(); index++) {
+      Map<?, ?> request = (Map<?, ?>) requests.get(index);
       Map<?, ?> headers = (Map<?, ?>) request.get("headers");
       assertEquals("POST", request.get("method"));
       assertEquals("/v1/analyze", request.get("path"));
       assertTrue(((String) headers.get("content-type")).startsWith("application/json"));
       assertTrue(userAgent.matcher((String) headers.get("user-agent")).find(), (String) headers.get("user-agent"));
-      Map<String, Object> body = new LinkedHashMap<>();
-      body.put("text", entry.get("text"));
-      assertEquals(body, Json.parse((String) request.get("body")));
+      Map<?, ?> body = (Map<?, ?>) Json.parse((String) request.get("body"));
+      assertEquals(Collections.singleton("text"), body.keySet());
+      if (segments == null) {
+        assertEquals(text, body.get("text"));
+      } else {
+        String segment = (String) body.get("text");
+        assertTrue(index < segments.size(), "more requests than segments");
+        assertEquals(((Double) segments.get(index)).intValue(), segment.length(), "segment " + index);
+        sent.append(segment);
+      }
+    }
+    if (segments != null) {
+      assertEquals(segments.size(), requests.size());
+      assertTrue(text.startsWith(sent.toString()), "the segments are not the start of the text");
     }
     Map<?, ?> request = (Map<?, ?>) expect.get("request");
     if (request != null && request.containsKey("authorization")) {

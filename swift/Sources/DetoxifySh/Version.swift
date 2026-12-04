@@ -1,2 +1,2 @@
 /// This client's version, sent in its User-Agent: the one in the repository's VERSION.
-public let detoxifyVersion = "0.1.0"
+public let detoxifyVersion = "1.0.1"

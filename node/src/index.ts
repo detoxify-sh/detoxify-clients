@@ -6,6 +6,7 @@ export {
   type DetoxifyOptions,
   type Scores,
 } from "./client.js";
+export { MAX_TEXT_LENGTH } from "./segments.js";
 export { DEFAULT_CACHE_MAX_AGE_MS, DEFAULT_CACHE_MAX_SIZE, type CacheOptions } from "./lru.js";
 export {
   AccountSuspendedError,

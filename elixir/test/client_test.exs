@@ -22,7 +22,7 @@ defmodule DetoxifySh.ClientTest do
     on_exit(fn ->
       if saved, do: System.put_env("DETOXIFY_API_KEY", saved)
 
-      for key <- [:api_key, :base_url, :timeout, :max_retries],
+      for key <- [:api_key, :base_url, :timeout, :max_retries, :split_long_texts],
           do: Application.delete_env(:detoxify_sh, key)
     end)
   end
@@ -81,6 +81,7 @@ defmodule DetoxifySh.ClientTest do
       assert client.timeout == 30_000
       assert client.max_retries == 2
       assert client.cache == DetoxifySh.Cache
+      assert client.split_long_texts == true
       assert client.api_key == nil
     end
 
@@ -119,6 +120,7 @@ defmodule DetoxifySh.ClientTest do
       assert_raise ArgumentError, fn -> DetoxifySh.new(timeout: 0) end
       assert_raise ArgumentError, fn -> DetoxifySh.new(max_retries: -1) end
       assert_raise ArgumentError, fn -> DetoxifySh.new(cache: [max_size: 10]) end
+      assert_raise ArgumentError, fn -> DetoxifySh.new(split_long_texts: nil) end
     end
 
     test "the client's inspected form leaves out the key" do
@@ -186,6 +188,89 @@ defmodule DetoxifySh.ClientTest do
     test "refuses text that is not a string" do
       assert_raise ArgumentError, fn -> DetoxifySh.analyze(client([ok()]), :hello) end
       assert_raise ArgumentError, fn -> DetoxifySh.analyze(client([ok()]), <<255>>) end
+      assert_raise ArgumentError, fn -> DetoxifySh.analyze_segments(client([ok()]), :hello) end
+    end
+  end
+
+  describe "a long text" do
+    @long String.duplicate("First part. ", 1_500) <> String.duplicate("Second part. ", 1_000)
+
+    defp scores(toxicity, insult) do
+      %DetoxifySh.Scores{
+        toxicity: toxicity,
+        severe_toxicity: 0.1,
+        obscene: 0.1,
+        threat: 0.1,
+        insult: insult,
+        identity_attack: 0.1
+      }
+    end
+
+    defp answer(scores) do
+      {200, [], Jason.encode!(%{model: "original", scores: Map.from_struct(scores)})}
+    end
+
+    defp answers, do: [answer(scores(0.9, 0.2)), answer(scores(0.3, 0.7))]
+
+    defp sent, do: for(request <- requests(), do: Jason.decode!(request.body)["text"])
+
+    test "is sent in segments, and analyze returns each score's highest" do
+      assert {:ok, result} = DetoxifySh.analyze(client(answers()), @long)
+      assert result == %DetoxifySh.Result{model: "original", scores: scores(0.9, 0.7)}
+
+      assert [_first, _second] = sent = sent()
+      assert Enum.join(sent) == @long
+    end
+
+    test "gives analyze_segments one result per segment, and a list of one for a short text" do
+      client = client(answers())
+
+      assert DetoxifySh.analyze_segments(client, @long) ==
+               {:ok,
+                [
+                  %DetoxifySh.Result{model: "original", scores: scores(0.9, 0.2)},
+                  %DetoxifySh.Result{model: "original", scores: scores(0.3, 0.7)}
+                ]}
+
+      assert {:ok, [%DetoxifySh.Result{}]} = DetoxifySh.analyze_segments(client, "short")
+      assert [%DetoxifySh.Result{}] = DetoxifySh.analyze_segments!(client, "short")
+    end
+
+    test "caches each segment, so a repeat sends nothing and the cache keeps each one's own scores" do
+      client = client(answers())
+      assert {:ok, %{scores: highest}} = DetoxifySh.analyze(client, @long)
+      assert highest == scores(0.9, 0.7)
+
+      assert {:ok, %{scores: ^highest}} = DetoxifySh.analyze(client, @long)
+      assert {:ok, [first, second]} = DetoxifySh.analyze_segments(client, @long)
+      assert {first.scores, second.scores} == {scores(0.9, 0.2), scores(0.3, 0.7)}
+      assert length(requests()) == 2
+      assert DetoxifySh.Cache.size(DetoxifySh.Cache) == 2
+    end
+
+    test "stops at the first segment that fails, and returns its error" do
+      client = client([answer(scores(0.9, 0.2)), error(400, "invalid_request")])
+      text = @long <> @long
+
+      assert {:error, %DetoxifySh.InvalidRequestError{}} = DetoxifySh.analyze(client, text)
+      assert length(requests()) == 2
+
+      assert_raise DetoxifySh.InvalidRequestError, fn ->
+        DetoxifySh.analyze_segments!(client, text)
+      end
+    end
+
+    test "is sent whole with split_long_texts off" do
+      client = client([answer(scores(0.1, 0.1))], split_long_texts: false)
+
+      assert {:ok, [_one]} = DetoxifySh.analyze_segments(client, @long)
+      assert sent() == [@long]
+    end
+
+    test "split_long_texts comes from configuration when not given" do
+      Application.put_env(:detoxify_sh, :split_long_texts, false)
+      assert DetoxifySh.new().split_long_texts == false
+      assert DetoxifySh.new(split_long_texts: true).split_long_texts == true
     end
   end
 

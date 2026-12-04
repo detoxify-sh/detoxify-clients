@@ -63,7 +63,8 @@ DetoxifySh.new(
   base_url: "https://api.detoxify.sh", # the default
   timeout: 30_000, # milliseconds, per attempt
   max_retries: 2,
-  cache: true # the default: the application's cache; false turns it off
+  cache: true, # the default: the application's cache; false turns it off
+  split_long_texts: true # the default; see Long texts
 )
 ```
 
@@ -75,9 +76,36 @@ Get an API key from the [console](https://console.detoxify.sh/keys/). Without on
 anonymous and limited to a few a day. Keep the key on your server. Neither the client's inspected
 form nor any error shows it.
 
+## Long texts
+
+The API takes up to 20,000 characters in one request (`DetoxifySh.max_text_length/0`). They are
+counted as the API counts them, in UTF-16 code units: a code point above U+FFFF, such as most
+emoji, counts 2 and every other one counts 1, which is neither `String.length/1` nor
+`byte_size/1`. A longer text is sent as several requests, one after another, each cut after a
+sentence where one ends in reach, otherwise after a word.
+
+- `analyze/2` returns one result: for each score, the highest among the segments. A text is as
+  toxic as its worst part.
+- `analyze_segments/2` returns `{:ok, results}`, a list with one result for each segment, in
+  order. It is always a list, of one result for a text that fits in one request.
+  `analyze_segments!/2` returns the list and raises the error instead.
+
+```elixir
+{:ok, results} = DetoxifySh.analyze_segments(client, long_text)
+
+for {%{scores: scores}, index} <- Enum.with_index(results) do
+  IO.puts("#{index} #{scores.toxicity}")
+end
+```
+
+Each segment is a request of its own: it is charged, retried and cached as one. If a segment
+fails, its error is returned and the rest are not sent. With `split_long_texts: false` a long
+text is sent whole and the API refuses it with a `DetoxifySh.InvalidRequestError`.
+
 ## Errors
 
-`analyze/2` returns `{:error, exception}`, and `analyze!/2` raises it. Every exception has:
+`analyze/2` and `analyze_segments/2` return `{:error, exception}`, and `analyze!/2` and
+`analyze_segments!/2` raise it. Every exception has:
 
 - `code`: the API's stable error code;
 - `status`: the HTTP status;
@@ -133,8 +161,8 @@ kept.
 The results live in `DetoxifySh.Cache`, a process that owns an ETS table. The `:detoxify_sh`
 application starts one when your application starts, and every client shares it, so there is
 nothing to set up. Results are kept per API address, so a client of one address never answers
-from another address's results. Texts can be up to 10,000 characters, so at the default size the cache
-holds a few tens of megabytes at most.
+from another address's results. A request's text can be up to 20,000 characters, so at the default
+size the cache holds a few tens of megabytes at most.
 
 To size the default cache, or turn it off:
 

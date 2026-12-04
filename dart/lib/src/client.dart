@@ -6,6 +6,7 @@ import 'dart:math';
 import 'errors.dart';
 import 'lru.dart';
 import 'result.dart';
+import 'segments.dart';
 import 'version.dart';
 
 /// The production API.
@@ -53,6 +54,10 @@ class Detoxify {
   /// - [maxRetries]: how many times to retry a call that may succeed if retried.
   /// - [cache]: keeps recent results in memory, so analyzing the same text again neither calls
   ///   the API nor is charged. Null turns it off.
+  /// - [splitLongTexts]: sends a text longer than the API takes in one request
+  ///   ([maxTextLength]) as several, cut between sentences where it can be. Each segment is a
+  ///   request of its own, and is charged as one. With false a long text is sent whole and the
+  ///   API refuses it ([InvalidRequestException]).
   /// - [httpClient]: an `HttpClient` to use (for a proxy, say). The client closes it in
   ///   [close] only if it made it.
   /// - [sleep] and [environment]: for tests. The defaults wait for real and read
@@ -64,6 +69,7 @@ class Detoxify {
     this.timeout = const Duration(seconds: 30),
     this.maxRetries = 2,
     CacheOptions? cache = const CacheOptions(),
+    this.splitLongTexts = true,
     HttpClient? httpClient,
     Future<void> Function(Duration delay)? sleep,
     Map<String, String>? environment,
@@ -89,6 +95,7 @@ class Detoxify {
   final String baseUrl;
   final Duration timeout;
   final int maxRetries;
+  final bool splitLongTexts;
   final String? _apiKey;
   final HttpClient _http;
   final bool _ownsHttp;
@@ -112,9 +119,48 @@ class Detoxify {
 
   /// Scores one piece of text. Throws a [DetoxifyException] (or one of its subclasses).
   ///
-  /// The text is not checked here: the API decides what is too long or empty, so this client
-  /// cannot disagree with a server whose limits change.
+  /// A text too long for one request is sent in segments (see [splitLongTexts]), and each
+  /// score is the highest among them: a text is as toxic as its worst part. Use
+  /// [analyzeSegments] for each segment's own scores.
+  ///
+  /// The text is not otherwise checked here: the API decides what is empty, so this client
+  /// cannot disagree with a server whose rules change.
   Future<AnalyzeResult> analyze(String text) async {
+    final results = await analyzeSegments(text);
+    final first = results.first;
+    // The cache's own instance, which is immutable and so safe to hand out.
+    if (results.length == 1) return first;
+    double highest(double Function(Scores) score) =>
+        results.map((result) => score(result.scores)).reduce(max);
+
+    return AnalyzeResult(
+      model: first.model,
+      scores: Scores(
+        toxicity: highest((scores) => scores.toxicity),
+        severeToxicity: highest((scores) => scores.severeToxicity),
+        obscene: highest((scores) => scores.obscene),
+        threat: highest((scores) => scores.threat),
+        insult: highest((scores) => scores.insult),
+        identityAttack: highest((scores) => scores.identityAttack),
+      ),
+    );
+  }
+
+  /// Scores a text segment by segment: one result for each segment it was sent in, in order.
+  /// Always a list, of one result when the text fits in one request (or [splitLongTexts] is
+  /// off). Segments are sent one after another; the first error is thrown and nothing more is
+  /// sent.
+  Future<List<AnalyzeResult>> analyzeSegments(String text) async {
+    final results = <AnalyzeResult>[];
+
+    for (final segment in splitLongTexts ? segmentsOf(text) : [text]) {
+      results.add(await _analyzeOne(segment));
+    }
+    return results;
+  }
+
+  /// One request's worth of text: from the cache, or from the API with retries.
+  Future<AnalyzeResult> _analyzeOne(String text) async {
     final cached = _cache?.get(text);
     if (cached != null) return cached;
     final body = utf8.encode(jsonEncode({'text': text}));

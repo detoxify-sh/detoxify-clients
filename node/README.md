@@ -33,6 +33,7 @@ new Detoxify({
   timeoutMs: 30_000, // per attempt
   maxRetries: 2,
   cache: { maxSize: 1000, maxAgeMs: 6 * 60 * 60 * 1000 }, // the default; false turns it off
+  splitLongTexts: true, // the default; see Long texts
 });
 ```
 
@@ -41,6 +42,27 @@ anonymous and limited to a few a day. Keep the key on your server: this client i
 code, not for browsers.
 
 `analyze(text, { signal })` accepts an `AbortSignal`, which also cancels any wait before a retry.
+
+## Long texts
+
+The API takes up to 20,000 characters in one request (`MAX_TEXT_LENGTH`, counted as JavaScript
+counts a string's `length`). A longer text is sent as several requests, one after another, each
+cut after a sentence where one ends in reach, otherwise after a word.
+
+- `analyze(text)` returns one result: for each score, the highest among the segments. A text is as
+  toxic as its worst part.
+- `analyzeSegments(text)` returns a list with one result for each segment, in order. It is always a
+  list, of one result for a text that fits in one request.
+
+```js
+const results = await detoxify.analyzeSegments(longText);
+
+results.forEach(({ scores }, index) => console.log(index, scores.toxicity));
+```
+
+Each segment is a request of its own: it is charged, retried and cached as one. If a segment
+fails, its error is thrown and the rest are not sent. With `splitLongTexts: false` a long text is
+sent whole and the API refuses it with an `InvalidRequestError`.
 
 ## Errors
 
@@ -98,6 +120,6 @@ without calling the API or being charged. It keeps up to `maxSize` results (the 
 used go first), each for `maxAgeMs` after it was fetched, however often it is read. `maxAgeMs:
 null` keeps results until they are pushed out. Errors are never kept.
 
-The cache belongs to the client, so keep one client and reuse it. Texts can be up to 10,000
-characters, so at the default size the cache holds a few tens of megabytes at most. Turn it off with
+The cache belongs to the client, so keep one client and reuse it. A request's text can be up
+to 20,000 characters, so at the default size the cache holds a few tens of megabytes at most. Turn it off with
 `cache: false` (or `null`, or `maxSize: 0`).

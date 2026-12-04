@@ -44,7 +44,7 @@ final class Scores {
   String toString() => 'Scores(${toJson()})';
 }
 
-/// What `analyze` returns. Immutable, so the cache can hand out the same instance to every
+/// What `analyze` returns, and `analyzeSegments` a list of. Immutable, so the cache can hand out the same instance to every
 /// caller without one caller's change reaching another.
 final class AnalyzeResult {
   const AnalyzeResult({required this.model, required this.scores});

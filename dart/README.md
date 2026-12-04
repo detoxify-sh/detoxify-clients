@@ -13,7 +13,7 @@ or in `pubspec.yaml`:
 
 ```yaml
 dependencies:
-  detoxify_sh: ^0.1.0
+  detoxify_sh: ^1.0.1
 ```
 
 ```dart
@@ -94,6 +94,7 @@ Detoxify(
   timeout: const Duration(seconds: 30), // per attempt
   maxRetries: 2,
   cache: const CacheOptions(maxSize: 1000, maxAge: Duration(hours: 6)), // the default; null turns it off
+  splitLongTexts: true, // the default; see Long texts
   httpClient: HttpClient(), // optional: your own, for a proxy, say
 );
 ```
@@ -103,6 +104,30 @@ anonymous and limited to a few a day. Keep the key on your server.
 
 Call `close()` when you are done with the client. A command-line program that does not waits a
 few seconds for idle connections to time out before it exits.
+
+## Long texts
+
+The API takes up to 20,000 characters in one request (`maxTextLength`, counted as Dart counts a
+`String`'s `length`: UTF-16 code units, so an emoji is usually 2). A longer text is sent as
+several requests, one after another, each cut after a sentence where one ends in reach,
+otherwise after a word.
+
+- `analyze(text)` returns one result: for each score, the highest among the segments. A text is as
+  toxic as its worst part.
+- `analyzeSegments(text)` returns a list with one result for each segment, in order. It is always a
+  list, of one result for a text that fits in one request.
+
+```dart
+final results = await detoxify.analyzeSegments(longText);
+
+for (final (index, result) in results.indexed) {
+  print('$index ${result.scores.toxicity}');
+}
+```
+
+Each segment is a request of its own: it is charged, retried and cached as one. If a segment
+fails, its exception is thrown and the rest are not sent. With `splitLongTexts: false` a long
+text is sent whole and the API refuses it with an `InvalidRequestException`.
 
 ## Errors
 
@@ -159,6 +184,6 @@ keeps results until they are pushed out. Errors are never kept, and two calls fo
 made at the same time both reach the API.
 
 The cache belongs to the client, so keep one client and reuse it. It lives in the client's
-isolate: each isolate that makes its own client has its own cache. Texts can be up to 10,000
-characters, so at the default size the cache holds a few tens of megabytes at most. Turn it off
+isolate: each isolate that makes its own client has its own cache. A request's text can be up to
+20,000 characters, so at the default size the cache holds a few tens of megabytes at most. Turn it off
 with `cache: null` (or `maxSize: 0`).

@@ -1,6 +1,7 @@
 module DetoxifySh
   VERSION: String
   DEFAULT_BASE_URL: String
+  MAX_TEXT_LENGTH: Integer
   SCORE_FIELDS: Array[Symbol]
 
   class ErrorDetail
@@ -8,6 +9,8 @@ module DetoxifySh
     attr_reader message: String
     def initialize: (path: String, message: String) -> void
   end
+
+  def self.segments_of: (String text, ?Integer limit) -> Array[String]
 
   class Scores
     attr_reader toxicity: Float
@@ -75,7 +78,9 @@ module DetoxifySh
     attr_reader base_url: String
     attr_reader timeout: Numeric
     attr_reader max_retries: Integer
-    def initialize: (?api_key: String | Symbol | nil, ?base_url: String, ?timeout: Numeric, ?max_retries: Integer, ?cache: bool | cache_options | nil, ?sleep: ^(Float) -> untyped) -> void
+    attr_reader split_long_texts: bool
+    def initialize: (?api_key: String | Symbol | nil, ?base_url: String, ?timeout: Numeric, ?max_retries: Integer, ?cache: bool | cache_options | nil, ?split_long_texts: boolish, ?sleep: ^(Float) -> untyped) -> void
     def analyze: (String text) -> AnalyzeResult
+    def analyze_segments: (String text) -> Array[AnalyzeResult]
   end
 end

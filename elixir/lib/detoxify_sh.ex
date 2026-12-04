@@ -12,6 +12,9 @@ defmodule DetoxifySh do
   Results are kept in memory by `DetoxifySh.Cache`, so analyzing the same text again neither
   calls the API nor is charged. Errors are never kept.
 
+  A text longer than one request takes (`max_text_length/0`) is sent as several: see
+  `analyze_segments/2`.
+
   Calls are synchronous: run them in a `Task` to do other work meanwhile.
   """
   alias DetoxifySh.{Client, Error, Result}
@@ -30,6 +33,10 @@ defmodule DetoxifySh do
     * `:cache` - `true` (the default) keeps results in the cache the application starts;
       the name of a `DetoxifySh.Cache` you started keeps them there; `false` or `nil` keeps
       none.
+    * `:split_long_texts` - `true` (the default) sends a text longer than the API takes in
+      one request (`max_text_length/0`) as several, cut between sentences where it can be.
+      Each segment is a request of its own, and is charged as one. With `false` a long text
+      is sent whole and the API refuses it (`DetoxifySh.InvalidRequestError`).
     * `:req_options` - options passed to `Req.request/1` on every attempt, such as
       `finch: MyApp.Finch` to use your own connection pool.
   """
@@ -39,6 +46,10 @@ defmodule DetoxifySh do
   @doc """
   Scores one piece of text. Returns `{:ok, %DetoxifySh.Result{}}`, or `{:error, exception}`
   with one of the exceptions listed in `DetoxifySh.Error`.
+
+  A text too long for one request is sent in segments (see `:split_long_texts` in `new/1`),
+  and each score is the highest among them: a text is as toxic as its worst part. Use
+  `analyze_segments/2` for each segment's own scores.
   """
   @spec analyze(Client.t(), String.t()) :: {:ok, Result.t()} | {:error, Error.t()}
   defdelegate analyze(client, text), to: Client
@@ -51,6 +62,33 @@ defmodule DetoxifySh do
       {:error, exception} -> raise exception
     end
   end
+
+  @doc """
+  Scores a text segment by segment. Returns `{:ok, results}` with one
+  `%DetoxifySh.Result{}` for each segment the text was sent in, in order: always a list, of
+  one result when the text fits in one request (or `:split_long_texts` is off). Segments are
+  sent one after another; the first error is returned as `{:error, exception}` and nothing
+  more is sent.
+  """
+  @spec analyze_segments(Client.t(), String.t()) :: {:ok, [Result.t()]} | {:error, Error.t()}
+  defdelegate analyze_segments(client, text), to: Client
+
+  @doc "Like `analyze_segments/2`, but returns the results and raises the error."
+  @spec analyze_segments!(Client.t(), String.t()) :: [Result.t()]
+  def analyze_segments!(client, text) do
+    case analyze_segments(client, text) do
+      {:ok, results} -> results
+      {:error, exception} -> raise exception
+    end
+  end
+
+  @doc """
+  The longest text the API takes in one request: 20,000, counted in UTF-16 code units, as
+  the API counts. That is not `String.length/1` (graphemes) nor `byte_size/1`: a code point
+  above U+FFFF, such as most emoji, counts 2, and every other one counts 1.
+  """
+  @spec max_text_length() :: pos_integer()
+  defdelegate max_text_length(), to: DetoxifySh.Segments
 
   @doc "This client's version."
   @spec version() :: String.t()

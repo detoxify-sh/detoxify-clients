@@ -56,6 +56,10 @@ void main() {
   tearDownAll(() => http.close(force: true));
 
   group('conformance', () {
+    test("carries the API's longest text", () {
+      expect(maxTextLength, suite['maxTextLength']);
+    });
+
     for (final entry in cases) {
       final name = entry['name'] as String;
 
@@ -65,6 +69,12 @@ void main() {
         final env = ((entry['env'] as Map<String, Object?>?) ?? const {})
             .cast<String, String>();
         final timeoutMs = options['timeoutMs'] as int?;
+        // A case's text: its `text`, then each of its `repeat` runs.
+        final text = (entry['text'] as String) +
+            ((entry['repeat'] as List<Object?>?) ?? const [])
+                .cast<Map<String, Object?>>()
+                .map((run) => (run['unit'] as String) * (run['times'] as int))
+                .join();
         await _getJson(http, Uri.parse('$server/_requests/$name'),
             method: 'DELETE');
 
@@ -80,13 +90,19 @@ void main() {
               : Duration(milliseconds: timeoutMs),
           // The process's environment cannot be changed from Dart, so the case's is handed in.
           environment: env,
+          splitLongTexts: options['splitLongTexts'] as bool? ?? true,
           sleep: (delay) async => delays.add(delay.inMicroseconds / 1e6),
         );
         addTearDown(() => client.close(force: true));
 
         Object? outcome;
         try {
-          outcome = (await client.analyze(entry['text'] as String)).toJson();
+          outcome = entry['method'] == 'analyzeSegments'
+              ? [
+                  for (final result in await client.analyzeSegments(text))
+                    result.toJson()
+                ]
+              : (await client.analyze(text)).toJson();
         } on DetoxifyException catch (error) {
           outcome = error;
         }
@@ -94,8 +110,8 @@ void main() {
         // The outcome is reduced to what the case states, then compared whole.
         final expectedError = expected['error'] as Map<String, Object?>?;
         if (expectedError == null) {
-          expect(outcome, isA<Map<String, Object>>(), reason: '$outcome');
-          expect(outcome, equals(expected['result']));
+          expect(outcome, isNot(isA<DetoxifyException>()), reason: '$outcome');
+          expect(outcome, equals(expected['results'] ?? expected['result']));
         } else {
           expect(outcome, isA<DetoxifyException>(),
               reason: 'returned $outcome');
@@ -155,6 +171,13 @@ void main() {
           expect(headersOf.firstOrNull?['authorization'],
               equals(request['authorization']));
         }
+        final sent = [
+          for (final recorded in requests)
+            jsonDecode(recorded['body'] as String) as Map<String, Object?>
+        ];
+        // With segments listed, each request carries one of them, checked below; otherwise
+        // every request carries the case's text.
+        final segments = (expected['segments'] as List<Object?>?)?.cast<int>();
         for (final (index, recorded) in requests.indexed) {
           final headers = headersOf[index];
           expect(
@@ -164,15 +187,21 @@ void main() {
                 'json': RegExp('^application/json')
                     .hasMatch('${headers['content-type']}'),
                 'userAgent': userAgent.hasMatch('${headers['user-agent']}'),
-                'body': jsonDecode(recorded['body'] as String),
+                'body': sent[index],
               },
               equals({
                 'method': 'POST',
                 'path': '/v1/analyze',
                 'json': true,
                 'userAgent': true,
-                'body': {'text': entry['text']},
+                'body': {'text': segments == null ? text : sent[index]['text']},
               }));
+        }
+        if (segments != null) {
+          final texts = [for (final body in sent) body['text'] as String];
+          expect(
+              [for (final segment in texts) segment.length], equals(segments));
+          expect(text.startsWith(texts.join()), isTrue);
         }
       });
     }

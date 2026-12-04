@@ -29,8 +29,8 @@ namespace Microsoft.Extensions.DependencyInjection
 
         /// <summary>
         /// The same, with settings bound from a configuration section: <c>ApiKey</c>, <c>BaseUrl</c>,
-        /// <c>Timeout</c> (as <c>00:00:30</c>), <c>MaxRetries</c>, and <c>Cache:MaxSize</c> and
-        /// <c>Cache:MaxAge</c> (as <c>06:00:00</c>).
+        /// <c>Timeout</c> (as <c>00:00:30</c>), <c>MaxRetries</c>, <c>SplitLongTexts</c>, and
+        /// <c>Cache:MaxSize</c> and <c>Cache:MaxAge</c> (as <c>06:00:00</c>).
         /// </summary>
         /// <example>
         /// <code>

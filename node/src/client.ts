@@ -1,5 +1,6 @@
 import { DetoxifyError, errorFor, NetworkError, type ErrorDetail } from "./errors.js";
 import { LRUCache, type CacheOptions } from "./lru.js";
+import { segmentsOf } from "./segments.js";
 import { VERSION } from "./version.js";
 
 /** Probabilities from 0 to 1 that the text is each of these. */
@@ -36,6 +37,13 @@ export interface DetoxifyOptions {
    * turns it off.
    */
   cache?: CacheOptions | false | null;
+  /**
+   * Sends a text longer than the API takes in one request (`MAX_TEXT_LENGTH`) as several,
+   * cut between sentences where it can be. Default true. Each segment is a request of its
+   * own, and is charged as one. With `false` a long text is sent whole and the API refuses
+   * it (`InvalidRequestError`).
+   */
+  splitLongTexts?: boolean;
   /** A `fetch` to use instead of the global one. */
   fetch?: typeof fetch;
   /** How to wait before a retry. For tests; the default waits. */
@@ -92,6 +100,7 @@ export class Detoxify {
   readonly baseUrl: string;
   readonly timeoutMs: number;
   readonly maxRetries: number;
+  readonly splitLongTexts: boolean;
   readonly #apiKey: string | null;
   readonly #fetch: typeof fetch;
   readonly #sleep: (milliseconds: number) => Promise<void>;
@@ -106,17 +115,54 @@ export class Detoxify {
     this.baseUrl = (options.baseUrl ?? DEFAULT_BASE_URL).replace(/\/+$/, "");
     this.timeoutMs = options.timeoutMs ?? 30_000;
     this.maxRetries = options.maxRetries ?? 2;
+    this.splitLongTexts = options.splitLongTexts ?? true;
     this.#fetch = options.fetch ?? globalThis.fetch.bind(globalThis);
     this.#sleep = options.sleep ?? sleepFor;
     this.#cache =
       options.cache === false || options.cache === null ? null : new LRUCache(options.cache);
   }
 
-  /** Scores one piece of text. Throws a `DetoxifyError` (or one of its subclasses). */
+  /**
+   * Scores one piece of text. Throws a `DetoxifyError` (or one of its subclasses).
+   *
+   * A text too long for one request is sent in segments (see `splitLongTexts`), and each
+   * score is the highest among them: a text is as toxic as its worst part. Use
+   * `analyzeSegments` for each segment's own scores.
+   */
   async analyze(text: string, options: AnalyzeOptions = {}): Promise<AnalyzeResult> {
+    const [first, ...others] = await this.analyzeSegments(text, options);
+    const result = first!;
+
+    for (const other of others) {
+      for (const field of SCORE_FIELDS) {
+        result.scores[field] = Math.max(result.scores[field], other.scores[field]);
+      }
+    }
+
+    return result;
+  }
+
+  /**
+   * Scores a text segment by segment: one result for each segment it was sent in, in
+   * order. Always a list, of one result when the text fits in one request (or
+   * `splitLongTexts` is off). Segments are sent one after another; the first error is
+   * thrown and nothing more is sent.
+   */
+  async analyzeSegments(text: string, options: AnalyzeOptions = {}): Promise<AnalyzeResult[]> {
     if (typeof text !== "string") {
       throw new TypeError("analyze() takes the text to analyze, as a string.");
     }
+    const results: AnalyzeResult[] = [];
+
+    for (const segment of this.splitLongTexts ? segmentsOf(text) : [text]) {
+      results.push(await this.#analyzeOne(segment, options));
+    }
+
+    return results;
+  }
+
+  /** One request's worth of text: from the cache, or from the API with retries. */
+  async #analyzeOne(text: string, options: AnalyzeOptions): Promise<AnalyzeResult> {
     const cached = this.#cache?.get(text);
 
     if (cached) return copyOf(cached);

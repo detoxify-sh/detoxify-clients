@@ -9,6 +9,24 @@ class TestConformance < Minitest::Test
   API_KEY = CASES.fetch("apiKey")
   USER_AGENT = Regexp.new(CASES.fetch("userAgent"))
 
+  # A case's text: its `text`, then each of its `repeat` runs.
+  def text_of(entry)
+    entry["text"] + entry.fetch("repeat", []).map { |run| run["unit"] * run["times"] }.join
+  end
+
+  # A text's length as the API counts it, in UTF-16 code units.
+  def units(text)
+    text.encode(Encoding::UTF_16LE).bytesize / 2
+  end
+
+  def plain(result)
+    { "model" => result.model, "scores" => result.scores.to_h.transform_keys(&:to_s) }
+  end
+
+  def test_carries_the_apis_longest_text
+    assert_equal CASES.fetch("maxTextLength"), DetoxifySh::MAX_TEXT_LENGTH
+  end
+
   def closed_port
     server = TCPServer.new("127.0.0.1", 0)
     port = server.addr[1]
@@ -39,6 +57,7 @@ class TestConformance < Minitest::Test
     chosen[:api_key] = options["apiKey"] if options.key?("apiKey")
     chosen[:max_retries] = options["maxRetries"] if options.key?("maxRetries")
     chosen[:timeout] = options["timeoutMs"] / 1000.0 if options.key?("timeoutMs")
+    chosen[:split_long_texts] = options["splitLongTexts"] if options.key?("splitLongTexts")
     DetoxifySh::Client.new(**chosen)
   end
 
@@ -75,12 +94,21 @@ class TestConformance < Minitest::Test
     expected = entry.fetch("expect")
     requests = JSON.parse(http("GET", "/_requests/#{entry['name']}").body)
     assert_equal expected["attempts"], requests.length unless expected["attempts"].nil?
-    requests.each do |request|
+    text = text_of(entry)
+    sent = requests.map do |request|
       assert_equal "POST", request["method"]
       assert_equal "/v1/analyze", request["path"]
       assert_match(%r{\Aapplication/json}, request["headers"]["content-type"])
       assert_match USER_AGENT, request["headers"]["user-agent"]
-      assert_equal({ "text" => entry["text"] }, JSON.parse(request["body"]))
+      body = JSON.parse(request["body"])
+      assert_equal ["text"], body.keys
+      # Compared with ==, not assert_equal, whose message would print both long texts.
+      assert body["text"] == text, "a request's text is not the case's" unless expected.key?("segments")
+      body["text"]
+    end
+    if expected.key?("segments")
+      assert_equal expected["segments"], sent.map { |segment| units(segment) }
+      assert text.start_with?(sent.join), "the segments joined are not the start of the text"
     end
     return unless expected.fetch("request", {}).key?("authorization")
 
@@ -93,15 +121,19 @@ class TestConformance < Minitest::Test
       http("DELETE", "/_requests/#{entry['name']}")
       delays = []
       outcome = with_environment(entry) do
-        client_for(entry, delays).analyze(entry["text"])
+        client = client_for(entry, delays)
+        entry["method"] == "analyzeSegments" ? client.analyze_segments(text_of(entry)) : client.analyze(text_of(entry))
       rescue DetoxifySh::DetoxifyError => e
         e
       end
 
       expected = entry.fetch("expect")
-      if expected.key?("result")
+      if expected.key?("results")
+        assert_kind_of Array, outcome
+        assert_equal expected["results"], outcome.map { |result| plain(result) }
+      elsif expected.key?("result")
         assert_kind_of DetoxifySh::AnalyzeResult, outcome
-        assert_equal expected["result"], { "model" => outcome.model, "scores" => outcome.scores.to_h.transform_keys(&:to_s) }
+        assert_equal expected["result"], plain(outcome)
       else
         check_error(expected["error"], outcome)
       end

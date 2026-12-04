@@ -10,6 +10,9 @@
 //
 // Results are cached in memory (see WithCache); errors never are. A Client is safe for
 // concurrent use; keep one and reuse it.
+//
+// A text longer than one request takes (MaxTextLength) is sent in segments (see
+// WithSplitLongTexts and AnalyzeSegments).
 package detoxify
 
 import (
@@ -53,7 +56,7 @@ type Scores struct {
 	IdentityAttack float64 `json:"identity_attack"`
 }
 
-// AnalyzeResult is what Analyze returns.
+// AnalyzeResult is what Analyze returns, and AnalyzeSegments for each segment.
 type AnalyzeResult struct {
 	// Model is the model that produced the scores.
 	Model  string `json:"model"`
@@ -66,6 +69,7 @@ type Client struct {
 	apiKey     string
 	timeout    time.Duration
 	maxRetries int
+	splitLong  bool
 	httpClient *http.Client
 	userAgent  string
 	cache      *lru[string, AnalyzeResult] // nil: off
@@ -81,6 +85,7 @@ type settings struct {
 	baseURL    string
 	timeout    time.Duration
 	maxRetries int
+	splitLong  bool
 	cache      *CacheOptions
 	httpClient *http.Client
 	sleep      func(context.Context, time.Duration) error
@@ -125,6 +130,14 @@ func WithCache(cache *CacheOptions) Option {
 	}
 }
 
+// WithSplitLongTexts sets whether a text longer than the API takes in one request
+// (MaxTextLength) is sent as several, cut between sentences where it can be. The default is
+// true. Each segment is a request of its own, and is charged as one. With false a long text
+// is sent whole and the API refuses it (*InvalidRequestError).
+func WithSplitLongTexts(split bool) Option {
+	return func(s *settings) { s.splitLong = split }
+}
+
 // WithHTTPClient sets the *http.Client to send requests with (for a proxy, or custom
 // transport). The default is http.DefaultClient. Its own Timeout, if set, also applies.
 func WithHTTPClient(client *http.Client) Option {
@@ -149,6 +162,7 @@ func New(options ...Option) *Client {
 		baseURL:    DefaultBaseURL,
 		timeout:    DefaultTimeout,
 		maxRetries: DefaultMaxRetries,
+		splitLong:  true,
 		cache:      &CacheOptions{MaxSize: DefaultCacheMaxSize},
 		httpClient: http.DefaultClient,
 		sleep:      sleepFor,
@@ -179,6 +193,7 @@ func New(options ...Option) *Client {
 		apiKey:     apiKey,
 		timeout:    s.timeout,
 		maxRetries: s.maxRetries,
+		splitLong:  s.splitLong,
 		httpClient: s.httpClient,
 		userAgent: fmt.Sprintf("detoxify-sh-go/%s (go/%s)",
 			Version, strings.TrimPrefix(runtime.Version(), "go")),
@@ -198,7 +213,51 @@ func New(options ...Option) *Client {
 // Analyze scores one piece of text. An error is an *Error or one of its kinds (see Error),
 // except that when ctx is done the error is ctx.Err(), as from net/http. Cancelling ctx also
 // cuts short any wait before a retry.
+//
+// A text too long for one request is sent in segments (see WithSplitLongTexts), and each
+// score is the highest among them: a text is as toxic as its worst part. Use AnalyzeSegments
+// for each segment's own scores.
 func (c *Client) Analyze(ctx context.Context, text string) (*AnalyzeResult, error) {
+	results, err := c.AnalyzeSegments(ctx, text)
+	if err != nil {
+		return nil, err
+	}
+	// The results are this call's own copies, so the first can carry the answer.
+	result := &results[0]
+	for _, other := range results[1:] {
+		result.Scores.Toxicity = max(result.Scores.Toxicity, other.Scores.Toxicity)
+		result.Scores.SevereToxicity = max(result.Scores.SevereToxicity, other.Scores.SevereToxicity)
+		result.Scores.Obscene = max(result.Scores.Obscene, other.Scores.Obscene)
+		result.Scores.Threat = max(result.Scores.Threat, other.Scores.Threat)
+		result.Scores.Insult = max(result.Scores.Insult, other.Scores.Insult)
+		result.Scores.IdentityAttack = max(result.Scores.IdentityAttack, other.Scores.IdentityAttack)
+	}
+	return result, nil
+}
+
+// AnalyzeSegments scores a text segment by segment: one result for each segment it was sent
+// in, in order. It is always a slice, of one result when the text fits in one request (or
+// WithSplitLongTexts is off). Segments are sent one after another; the first error is
+// returned, with no results, and nothing more is sent. Errors and ctx are as for Analyze.
+func (c *Client) AnalyzeSegments(ctx context.Context, text string) ([]AnalyzeResult, error) {
+	segments := []string{text}
+	if c.splitLong {
+		segments = segmentsOf(text, MaxTextLength)
+	}
+	results := make([]AnalyzeResult, 0, len(segments))
+	for _, segment := range segments {
+		result, err := c.analyzeOne(ctx, segment)
+		if err != nil {
+			return nil, err
+		}
+		results = append(results, *result)
+	}
+	return results, nil
+}
+
+// analyzeOne scores one request's worth of text: from the cache, or from the API with
+// retries.
+func (c *Client) analyzeOne(ctx context.Context, text string) (*AnalyzeResult, error) {
 	if c.cache != nil {
 		// AnalyzeResult holds only values, so handing out a copy of the cached one leaves the
 		// cache untouched by whatever the caller does with it.

@@ -5,10 +5,19 @@ defmodule DetoxifySh.Client do
 
   Its inspected form leaves out the API key, so logging a client cannot leak it.
   """
-  alias DetoxifySh.{Cache, Error, NetworkError, Result, Scores}
+  alias DetoxifySh.{Cache, Error, NetworkError, Result, Scores, Segments}
 
   @derive {Inspect, except: [:api_key, :sleep]}
-  @enforce_keys [:base_url, :timeout, :max_retries, :cache, :api_key, :sleep, :req_options]
+  @enforce_keys [
+    :base_url,
+    :timeout,
+    :max_retries,
+    :cache,
+    :split_long_texts,
+    :api_key,
+    :sleep,
+    :req_options
+  ]
   defstruct @enforce_keys
 
   @type t :: %__MODULE__{
@@ -16,6 +25,7 @@ defmodule DetoxifySh.Client do
           timeout: pos_integer(),
           max_retries: non_neg_integer(),
           cache: atom() | nil,
+          split_long_texts: boolean(),
           api_key: String.t() | nil,
           sleep: (non_neg_integer() -> any()),
           req_options: keyword()
@@ -61,6 +71,7 @@ defmodule DetoxifySh.Client do
     base_url = setting(options, :base_url, @default_base_url)
     timeout = setting(options, :timeout, 30_000)
     max_retries = setting(options, :max_retries, 2)
+    split_long_texts = setting(options, :split_long_texts, true)
 
     unless is_binary(base_url), do: raise(ArgumentError, ":base_url must be a string")
 
@@ -72,12 +83,17 @@ defmodule DetoxifySh.Client do
       raise ArgumentError, ":max_retries must be a whole number, 0 or more"
     end
 
+    unless is_boolean(split_long_texts) do
+      raise ArgumentError, ":split_long_texts must be true or false"
+    end
+
     %__MODULE__{
       api_key: if(api_key == "", do: nil, else: api_key),
       base_url: String.trim_trailing(base_url, "/"),
       timeout: timeout,
       max_retries: max_retries,
       cache: cache(Keyword.get(options, :cache, true)),
+      split_long_texts: split_long_texts,
       # How to wait before a retry, given milliseconds. For tests; the default waits.
       sleep: Keyword.get(options, :sleep, &Process.sleep/1),
       req_options: Keyword.get(options, :req_options, [])
@@ -101,11 +117,51 @@ defmodule DetoxifySh.Client do
 
   @doc false
   @spec analyze(t(), String.t()) :: {:ok, Result.t()} | {:error, Error.t()}
-  def analyze(%__MODULE__{} = client, text) when is_binary(text) do
+  def analyze(%__MODULE__{} = client, text) do
+    with {:ok, [%Result{} = first | others]} <- analyze_segments(client, text) do
+      # A text is as toxic as its worst part.
+      scores =
+        Enum.reduce(others, first.scores, fn other, highest ->
+          Map.merge(highest, other.scores, fn
+            :__struct__, module, _module -> module
+            _field, one, another -> max(one, another)
+          end)
+        end)
+
+      {:ok, %Result{first | scores: scores}}
+    end
+  end
+
+  @doc false
+  @spec analyze_segments(t(), String.t()) :: {:ok, [Result.t()]} | {:error, Error.t()}
+  def analyze_segments(%__MODULE__{} = client, text) when is_binary(text) do
     unless String.valid?(text) do
-      raise ArgumentError, "analyze/2 takes the text to analyze, as a UTF-8 string"
+      raise ArgumentError, "the text to analyze must be a UTF-8 string"
     end
 
+    segments = if client.split_long_texts, do: Segments.segments_of(text), else: [text]
+
+    # One after another, stopping at the first error: a segment is charged when it is
+    # served, so nothing is sent that a failure has already made useless.
+    segments
+    |> Enum.reduce_while([], fn segment, results ->
+      case analyze_one(client, segment) do
+        {:ok, result} -> {:cont, [result | results]}
+        {:error, error} -> {:halt, {:error, error}}
+      end
+    end)
+    |> case do
+      {:error, error} -> {:error, error}
+      results -> {:ok, Enum.reverse(results)}
+    end
+  end
+
+  def analyze_segments(%__MODULE__{}, text) do
+    raise ArgumentError, "the text to analyze must be a string, got: #{inspect(text)}"
+  end
+
+  # One request's worth of text: from the cache, or from the API with retries.
+  defp analyze_one(client, text) do
     # The default cache is shared by every client in the node, so a result is kept per API,
     # not only per text: a client of one address never answers from another's results.
     key = {client.base_url, text}
@@ -120,10 +176,6 @@ defmodule DetoxifySh.Client do
           {:ok, result}
         end
     end
-  end
-
-  def analyze(%__MODULE__{}, text) do
-    raise ArgumentError, "analyze/2 takes the text to analyze, as a string, got: #{inspect(text)}"
   end
 
   defp call(client, body, retry) do

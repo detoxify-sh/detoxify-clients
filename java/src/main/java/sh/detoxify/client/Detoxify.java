@@ -13,6 +13,7 @@ import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -40,13 +41,19 @@ import java.util.function.Function;
  * charged: by default 1000 of them, each for six hours (see {@link Builder#cache(CacheOptions)}). Errors are
  * never kept.
  *
+ * <p>A text longer than {@link #MAX_TEXT_LENGTH} is sent as several requests (see {@link
+ * Builder#splitLongTexts(boolean)} and {@link #analyzeSegments(String)}).
+ *
  * <p>A client is safe to share between threads; make one and reuse it.
  */
 public final class Detoxify {
   /** This library's version, sent in its User-Agent: the one in the repository's VERSION. */
-  public static final String VERSION = "0.1.0";
+  public static final String VERSION = "1.0.1";
 
   public static final String DEFAULT_BASE_URL = "https://api.detoxify.sh";
+
+  /** The longest text the API takes in one request, in UTF-16 code units ({@link String#length()}). */
+  public static final int MAX_TEXT_LENGTH = 20_000;
 
   /** Codes that may succeed if the same call is made again. */
   private static final Set<String> RETRIED_CODES =
@@ -83,6 +90,7 @@ public final class Detoxify {
   private final int maxRetries;
   private final HttpClient http;
   private final Waiter waiter;
+  private final boolean splitLongTexts;
   /** Null when the client keeps no results. */
   private final LruCache<String, AnalyzeResult> cache;
 
@@ -95,6 +103,7 @@ public final class Detoxify {
     this.maxRetries = builder.maxRetries;
     this.http = builder.httpClient != null ? builder.httpClient : HttpClient.newHttpClient();
     this.waiter = builder.waiter;
+    this.splitLongTexts = builder.splitLongTexts;
     this.cache = builder.cache.getMaxSize() == 0 ? null : new LruCache<>(builder.cache);
   }
 
@@ -119,23 +128,106 @@ public final class Detoxify {
   /**
    * Scores one piece of text.
    *
+   * <p>A text too long for one request is sent in segments (see {@link
+   * Builder#splitLongTexts(boolean)}), and each score is the highest among them: a text is as
+   * toxic as its worst part. Use {@link #analyzeSegments(String)} for each segment's own scores.
+   *
    * @throws DetoxifyException or one of its subclasses
    */
   public AnalyzeResult analyze(String text) {
+    return await(analyzeAsync(text));
+  }
+
+  /**
+   * Scores one piece of text, without blocking, as {@link #analyze(String)} does. The future
+   * fails with a {@link DetoxifyException} (or one of its subclasses).
+   */
+  public CompletableFuture<AnalyzeResult> analyzeAsync(String text) {
+    return analyzeSegmentsAsync(text).thenApply(Detoxify::worstOf);
+  }
+
+  /**
+   * Scores a text segment by segment: one result for each segment it was sent in, in order.
+   * Always a list, of one result when the text fits in one request (or {@link
+   * Builder#splitLongTexts(boolean)} is off). Segments are sent one after another; the first
+   * error is thrown and nothing more is sent.
+   *
+   * @throws DetoxifyException or one of its subclasses
+   */
+  public List<AnalyzeResult> analyzeSegments(String text) {
+    return await(analyzeSegmentsAsync(text));
+  }
+
+  /**
+   * Scores a text segment by segment, without blocking, as {@link #analyzeSegments(String)}
+   * does. The future fails with a {@link DetoxifyException} (or one of its subclasses).
+   */
+  public CompletableFuture<List<AnalyzeResult>> analyzeSegmentsAsync(String text) {
+    if (text == null) throw new NullPointerException("analyze() takes the text to analyze.");
+    List<String> segments =
+        splitLongTexts ? Segments.of(text, MAX_TEXT_LENGTH) : Collections.singletonList(text);
+
+    return analyzeFrom(segments, 0, new ArrayList<>(segments.size()));
+  }
+
+  private static <T> T await(CompletableFuture<T> future) {
     try {
-      return analyzeAsync(text).join();
+      return future.join();
     } catch (CompletionException e) {
       if (e.getCause() instanceof RuntimeException) throw (RuntimeException) e.getCause();
       throw e;
     }
   }
 
-  /**
-   * Scores one piece of text, without blocking. The future fails with a {@link
-   * DetoxifyException} (or one of its subclasses).
-   */
-  public CompletableFuture<AnalyzeResult> analyzeAsync(String text) {
-    if (text == null) throw new NullPointerException("analyze() takes the text to analyze.");
+  /** The segments from {@code from} on, one after another, added to {@code results}. */
+  private CompletableFuture<List<AnalyzeResult>> analyzeFrom(
+      List<String> segments, int from, List<AnalyzeResult> results) {
+    for (int at = from; at < segments.size(); at++) {
+      CompletableFuture<AnalyzeResult> one = analyzeOne(segments.get(at));
+      int next = at + 1;
+
+      // Only a segment that has to wait is chained: a very long text answered from the cache
+      // would otherwise nest a call per segment.
+      if (!one.isDone() || one.isCompletedExceptionally()) {
+        return one.thenCompose(
+            result -> {
+              results.add(result);
+              return analyzeFrom(segments, next, results);
+            });
+      }
+      results.add(one.join());
+    }
+    return CompletableFuture.completedFuture(results);
+  }
+
+  /** The first segment's model and, for each score, the highest among the segments. */
+  private static AnalyzeResult worstOf(List<AnalyzeResult> results) {
+    AnalyzeResult first = results.get(0);
+    // One segment's result is returned as it is: results cannot be changed, so the cache's may
+    // be shared.
+    if (results.size() == 1) return first;
+    double[] highest = new double[SCORE_FIELDS.length];
+
+    for (AnalyzeResult result : results) {
+      Scores scores = result.getScores();
+      double[] values = {
+        scores.getToxicity(),
+        scores.getSevereToxicity(),
+        scores.getObscene(),
+        scores.getThreat(),
+        scores.getInsult(),
+        scores.getIdentityAttack()
+      };
+
+      for (int i = 0; i < values.length; i++) highest[i] = Math.max(highest[i], values[i]);
+    }
+    return new AnalyzeResult(
+        first.getModel(),
+        new Scores(highest[0], highest[1], highest[2], highest[3], highest[4], highest[5]));
+  }
+
+  /** One request's worth of text: from the cache, or from the API with retries. */
+  private CompletableFuture<AnalyzeResult> analyzeOne(String text) {
     if (cache != null) {
       AnalyzeResult cached = cache.get(text);
       if (cached != null) return CompletableFuture.completedFuture(cached);
@@ -374,6 +466,7 @@ public final class Detoxify {
     private Function<String, String> environment = System::getenv;
     private Waiter waiter = REAL_TIME;
     private CacheOptions cache = CacheOptions.defaults();
+    private boolean splitLongTexts = true;
 
     private Builder() {}
 
@@ -418,6 +511,17 @@ public final class Detoxify {
      */
     public Builder cache(CacheOptions cache) {
       this.cache = cache == null ? CacheOptions.disabled() : cache;
+      return this;
+    }
+
+    /**
+     * Sends a text longer than the API takes in one request ({@link Detoxify#MAX_TEXT_LENGTH})
+     * as several, cut between sentences where it can be. Default true. Each segment is a
+     * request of its own, and is charged as one. With false a long text is sent whole and the
+     * API refuses it ({@link InvalidRequestException}).
+     */
+    public Builder splitLongTexts(boolean splitLongTexts) {
+      this.splitLongTexts = splitLongTexts;
       return this;
     }
 

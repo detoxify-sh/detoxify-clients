@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.1
+
+- Released with every other client at one version, 1.0.1.
+
 ## 0.1.0
 
 - First release: `Detoxify.analyze`, an exception class per kind of error, retries with

@@ -8,6 +8,7 @@ from ._client import (
     Detoxify,
     Scores,
 )
+from ._segments import MAX_TEXT_LENGTH
 from ._lru import DEFAULT_CACHE_MAX_AGE, DEFAULT_CACHE_MAX_SIZE, CacheOptions
 from ._errors import (
     AccountSuspendedError,
@@ -27,6 +28,7 @@ __all__ = [
     "DEFAULT_CACHE_MAX_AGE",
     "DEFAULT_CACHE_MAX_SIZE",
     "FROM_ENVIRONMENT",
+    "MAX_TEXT_LENGTH",
     "AccountSuspendedError",
     "AnalyzeResult",
     "AsyncDetoxify",

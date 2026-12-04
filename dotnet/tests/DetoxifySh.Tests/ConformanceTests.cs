@@ -67,6 +67,35 @@ public sealed class ConformanceTests : IClassFixture<ConformanceServer>
         _ => element.GetRawText(),
     };
 
+    private static Scores ScoresOf(JsonElement result)
+    {
+        var scores = result.GetProperty("scores");
+        return new Scores(
+            scores.GetProperty("toxicity").GetDouble(),
+            scores.GetProperty("severe_toxicity").GetDouble(),
+            scores.GetProperty("obscene").GetDouble(),
+            scores.GetProperty("threat").GetDouble(),
+            scores.GetProperty("insult").GetDouble(),
+            scores.GetProperty("identity_attack").GetDouble());
+    }
+
+    /// <summary>A case's text: its <c>text</c>, then each of its <c>repeat</c> runs.</summary>
+    private static string TextOf(JsonElement entry)
+    {
+        var text = new System.Text.StringBuilder(entry.GetProperty("text").GetString()!);
+        if (entry.TryGetProperty("repeat", out var repeat))
+        {
+            foreach (var run in repeat.EnumerateArray())
+            {
+                text.Insert(text.Length, run.GetProperty("unit").GetString()!, run.GetProperty("times").GetInt32());
+            }
+        }
+        return text.ToString();
+    }
+
+    [Fact]
+    public void CarriesTheApisLongestText() => Assert.Equal(DetoxifyClient.MaxTextLength, All.GetProperty("maxTextLength").GetInt32());
+
     [Theory]
     [MemberData(nameof(Cases))]
     public async Task Case(string name)
@@ -92,6 +121,7 @@ public sealed class ConformanceTests : IClassFixture<ConformanceServer>
         if (client.TryGetProperty("apiKey", out var given)) options.ApiKey = given.GetString();
         if (client.TryGetProperty("maxRetries", out var retries)) options.MaxRetries = retries.GetInt32();
         if (client.TryGetProperty("timeoutMs", out var timeout)) options.Timeout = TimeSpan.FromMilliseconds(timeout.GetDouble());
+        if (client.TryGetProperty("splitLongTexts", out var split)) options.SplitLongTexts = split.GetBoolean();
 
         var delays = new List<double>();
         using var detoxify = new DetoxifyClient(options)
@@ -103,31 +133,26 @@ public sealed class ConformanceTests : IClassFixture<ConformanceServer>
             },
         };
 
-        AnalyzeResult? result = null;
+        var text = TextOf(entry);
+        var bySegment = entry.TryGetProperty("method", out var method) && method.GetString() == "analyzeSegments";
+        IReadOnlyList<AnalyzeResult>? results = null;
         DetoxifyException? error = null;
         try
         {
-            result = await detoxify.AnalyzeAsync(entry.GetProperty("text").GetString()!);
+            results = bySegment ? await detoxify.AnalyzeSegmentsAsync(text) : new[] { await detoxify.AnalyzeAsync(text) };
         }
         catch (DetoxifyException caught)
         {
             error = caught;
         }
 
-        if (expect.TryGetProperty("result", out var wantResult))
+        if (expect.TryGetProperty("results", out var wantResults) || expect.TryGetProperty("result", out _))
         {
+            // analyze's one result is compared as a list of one, so both methods are checked alike.
+            var wanted = bySegment ? wantResults.EnumerateArray().ToList() : new List<JsonElement> { expect.GetProperty("result") };
             Assert.Null(error);
-            var scores = wantResult.GetProperty("scores");
-            Assert.Equal(wantResult.GetProperty("model").GetString(), result!.Model);
-            Assert.Equal(
-                new Scores(
-                    scores.GetProperty("toxicity").GetDouble(),
-                    scores.GetProperty("severe_toxicity").GetDouble(),
-                    scores.GetProperty("obscene").GetDouble(),
-                    scores.GetProperty("threat").GetDouble(),
-                    scores.GetProperty("insult").GetDouble(),
-                    scores.GetProperty("identity_attack").GetDouble()),
-                result.Scores);
+            Assert.Equal(wanted.Select(want => want.GetProperty("model").GetString()), results!.Select(result => result.Model));
+            Assert.Equal(wanted.Select(ScoresOf), results!.Select(result => result.Scores));
         }
         else
         {
@@ -170,6 +195,7 @@ public sealed class ConformanceTests : IClassFixture<ConformanceServer>
         var requests = JsonDocument.Parse(await Http.GetStringAsync($"{_server.Url}/_requests/{name}")).RootElement.EnumerateArray().ToList();
         if (expect.GetProperty("attempts").ValueKind != JsonValueKind.Null) Assert.Equal(expect.GetProperty("attempts").GetInt32(), requests.Count);
         var userAgent = new Regex(All.GetProperty("userAgent").GetString()!);
+        var texts = new List<string>();
         foreach (var request in requests)
         {
             var headers = request.GetProperty("headers");
@@ -180,7 +206,16 @@ public sealed class ConformanceTests : IClassFixture<ConformanceServer>
             var body = JsonDocument.Parse(request.GetProperty("body").GetString()!).RootElement;
             Assert.Equal(JsonValueKind.Object, body.ValueKind);
             Assert.Equal(1, body.EnumerateObject().Count());
-            Assert.Equal(entry.GetProperty("text").GetString(), body.GetProperty("text").GetString());
+            texts.Add(body.GetProperty("text").GetString()!);
+        }
+        if (expect.TryGetProperty("segments", out var segments))
+        {
+            Assert.Equal(segments.EnumerateArray().Select(length => length.GetInt32()), texts.Select(segment => segment.Length));
+            Assert.StartsWith(string.Concat(texts), text, StringComparison.Ordinal);
+        }
+        else
+        {
+            Assert.All(texts, segment => Assert.Equal(text, segment));
         }
         if (expect.TryGetProperty("request", out var wantRequest) && wantRequest.TryGetProperty("authorization", out var authorization))
         {

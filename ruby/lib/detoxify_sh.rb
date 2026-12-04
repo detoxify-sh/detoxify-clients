@@ -4,4 +4,5 @@
 require_relative "detoxify_sh/version"
 require_relative "detoxify_sh/errors"
 require_relative "detoxify_sh/lru_cache"
+require_relative "detoxify_sh/segments"
 require_relative "detoxify_sh/client"

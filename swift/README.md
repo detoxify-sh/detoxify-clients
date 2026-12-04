@@ -8,7 +8,7 @@ Add it to your `Package.swift`:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/detoxify-sh/detoxify-clients", from: "0.1.0"),
+    .package(url: "https://github.com/detoxify-sh/detoxify-clients", from: "1.0.1"),
 ],
 targets: [
     .target(name: "App", dependencies: [
@@ -64,6 +64,7 @@ DetoxifyClient(
     timeout: .seconds(30), // per attempt
     maxRetries: 2,
     cache: CacheOptions(maxSize: 1000, maxAge: .seconds(6 * 60 * 60)), // the default; nil turns it off
+    splitLongTexts: true, // the default; see Long texts
     session: .shared // the URLSession to send with
 )
 ```
@@ -76,9 +77,33 @@ server-side code, not for apps you ship to people's devices.
 Cancelling the task that calls `analyze` cancels the call, including any wait before a retry; it
 then throws `CancellationError`.
 
+## Long texts
+
+The API takes up to 20,000 characters in one request (`DetoxifyClient.maxTextLength`). They are
+counted in UTF-16 code units, `text.utf16.count`, not `text.count`: an emoji is one `Character`
+and two or more code units. A longer text is sent as several requests, one after another, each
+cut after a sentence where one ends in reach, otherwise after a word.
+
+- `analyze(text)` returns one result: for each score, the highest among the segments. A text is as
+  toxic as its worst part.
+- `analyzeSegments(text)` returns an array with one result for each segment, in order. It is always
+  an array, of one result for a text that fits in one request.
+
+```swift
+let results = try await detoxify.analyzeSegments(longText)
+
+for (index, result) in results.enumerated() {
+    print(index, result.scores.toxicity)
+}
+```
+
+Each segment is a request of its own: it is charged, retried and cached as one. If a segment
+fails, its error is thrown and the rest are not sent. With `splitLongTexts: false` a long text is
+sent whole and the API refuses it with an `.invalidRequest` error.
+
 ## Errors
 
-Everything else `analyze` throws is a `DetoxifyError`, with:
+Everything else `analyze` and `analyzeSegments` throw is a `DetoxifyError`, with:
 
 - `kind`: what sort of problem it is (below);
 - `code`: the API's stable error code;
@@ -132,9 +157,9 @@ used go first), each for `maxAge` after it was fetched, however often it is read
 keeps results until they are pushed out. Errors are never kept, and two calls for the same text at
 the same moment each call the API.
 
-The cache belongs to the client (an actor inside it), so keep one client and share it. Texts can
-be up to 10,000 characters, so at the default size the cache holds a few tens of megabytes at
-most. Turn it off with `cache: nil` (or `maxSize: 0`).
+The cache belongs to the client (an actor inside it), so keep one client and share it. A request's
+text can be up to 20,000 characters, so at the default size the cache holds a few tens of megabytes
+at most. Turn it off with `cache: nil` (or `maxSize: 0`).
 
 ## Development
 

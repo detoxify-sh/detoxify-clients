@@ -24,10 +24,14 @@ interface Case {
   name: string;
   connect?: "refused";
   env?: Record<string, string>;
-  client: { apiKey?: string; maxRetries?: number; timeoutMs?: number };
+  client: { apiKey?: string; maxRetries?: number; timeoutMs?: number; splitLongTexts?: boolean };
+  method?: "analyze" | "analyzeSegments";
   text: string;
+  repeat?: { unit: string; times: number }[];
   expect: {
     result?: unknown;
+    results?: unknown[];
+    segments?: number[];
     error?: Expected;
     attempts: number | null;
     delays?: (number | "backoff")[];
@@ -42,7 +46,16 @@ interface Recorded {
   body: string;
 }
 
-const { apiKey, userAgent, cases } = CASES as { apiKey: string; userAgent: string; cases: Case[] };
+const { apiKey, userAgent, maxTextLength, cases } = CASES as {
+  apiKey: string;
+  userAgent: string;
+  maxTextLength: number;
+  cases: Case[];
+};
+
+/** A case's text: its `text`, then each of its `repeat` runs. */
+const textOf = (entry: Case) =>
+  entry.text + (entry.repeat ?? []).map((run) => run.unit.repeat(run.times)).join("");
 
 async function closedPort(): Promise<number> {
   const server = createServer();
@@ -68,6 +81,10 @@ describe("conformance", () => {
     else process.env.DETOXIFY_API_KEY = savedKey;
   });
 
+  it("carries the API's longest text", () => {
+    expect(detoxify.MAX_TEXT_LENGTH).toBe(maxTextLength);
+  });
+
   it.each(cases.map((entry) => [entry.name, entry] as const))("%s", async (_, entry) => {
     await fetch(`${server.url}/_requests/${entry.name}`, { method: "DELETE" });
     if (entry.env?.DETOXIFY_API_KEY) process.env.DETOXIFY_API_KEY = entry.env.DETOXIFY_API_KEY;
@@ -82,11 +99,15 @@ describe("conformance", () => {
           : `${server.url}/case/${entry.name}`,
       maxRetries: entry.client.maxRetries,
       timeoutMs: entry.client.timeoutMs,
+      splitLongTexts: entry.client.splitLongTexts,
       sleep: async (milliseconds) => {
         delays.push(milliseconds / 1000);
       },
     });
-    const outcome = await client.analyze(entry.text).then(
+    const text = textOf(entry);
+    const outcome = await (
+      entry.method === "analyzeSegments" ? client.analyzeSegments(text) : client.analyze(text)
+    ).then(
       (result) => ({ result }),
       (error: unknown) => ({ error }),
     );
@@ -118,7 +139,7 @@ describe("conformance", () => {
     ).toEqual(
       expectedError
         ? { error: { ...expectedError, isA: true, leaksKey: false } }
-        : { result: entry.expect.result },
+        : { result: entry.expect.results ?? entry.expect.result },
     );
 
     const planned = entry.expect.delays ?? [];
@@ -146,22 +167,31 @@ describe("conformance", () => {
           ? entry.expect.request.authorization
           : authorization,
     });
+    const sent = requests.map((request) => (JSON.parse(request.body) as { text: string }).text);
+
     expect(
-      requests.map((request) => ({
+      requests.map((request, index) => ({
+        text: sent[index],
         method: request.method,
         path: request.path,
         json: /^application\/json/.test(request.headers["content-type"] ?? ""),
         userAgent: new RegExp(userAgent).test(request.headers["user-agent"] ?? ""),
-        body: JSON.parse(request.body) as unknown,
+        keys: Object.keys(JSON.parse(request.body) as object),
       })),
     ).toEqual(
-      requests.map(() => ({
+      requests.map((_, index) => ({
+        text: entry.expect.segments ? sent[index] : text,
         method: "POST",
         path: "/v1/analyze",
         json: true,
         userAgent: true,
-        body: { text: entry.text },
+        keys: ["text"],
       })),
     );
+
+    if (entry.expect.segments) {
+      expect(sent.map((segment) => segment.length)).toEqual(entry.expect.segments);
+      expect(text.startsWith(sent.join(""))).toBe(true);
+    }
   });
 });

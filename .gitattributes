@@ -11,6 +11,7 @@
 /python export-ignore
 /ruby export-ignore
 /rust export-ignore
+/shell export-ignore
 /swift export-ignore
 /php/tests export-ignore
 /php/phpunit.xml export-ignore

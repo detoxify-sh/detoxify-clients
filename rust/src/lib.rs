@@ -28,6 +28,7 @@ mod client;
 mod config;
 mod error;
 mod lru;
+mod segments;
 
 use serde::{Deserialize, Serialize};
 
@@ -36,6 +37,7 @@ pub use config::{
     BuildError, Builder, CacheOptions, DEFAULT_BASE_URL, DEFAULT_MAX_RETRIES, DEFAULT_TIMEOUT,
 };
 pub use error::{ApiError, Error, ErrorDetail, NetworkError};
+pub use segments::MAX_TEXT_LENGTH;
 
 /// This client's version.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

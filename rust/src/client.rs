@@ -7,6 +7,7 @@ use std::time::Duration;
 use reqwest::header::RETRY_AFTER;
 
 use crate::config::{BuildError, Builder, Outcome, Settings};
+use crate::segments::worst_of;
 use crate::{AnalyzeResult, Error};
 
 pub(crate) type Sleep =
@@ -74,11 +75,33 @@ impl Detoxify {
         &self.inner.settings.base_url
     }
 
-    /// Scores one piece of text.
+    /// Scores one piece of text. The API says whether it is empty ([`Error::InvalidRequest`]).
     ///
-    /// The text is sent as it is: the API says whether it is too long or empty
-    /// ([`Error::InvalidRequest`]).
+    /// A text too long for one request ([`MAX_TEXT_LENGTH`](crate::MAX_TEXT_LENGTH)) is sent
+    /// in segments (see [`Builder::split_long_texts`]), and each score is the highest among
+    /// them: a text is as toxic as its worst part. Use [`Detoxify::analyze_segments`] for
+    /// each segment's own scores.
     pub async fn analyze(&self, text: &str) -> Result<AnalyzeResult, Error> {
+        self.analyze_segments(text).await.map(worst_of)
+    }
+
+    /// Scores a text segment by segment: one result for each segment it was sent in, in
+    /// order. Always a list, of one result when the text fits in one request (or
+    /// [`Builder::split_long_texts`] is off). Segments are sent one after another; the first
+    /// error is returned and nothing more is sent.
+    pub async fn analyze_segments(&self, text: &str) -> Result<Vec<AnalyzeResult>, Error> {
+        let segments = self.inner.settings.segments(text);
+        let mut results = Vec::with_capacity(segments.len());
+
+        for segment in segments {
+            results.push(self.analyze_one(segment).await?);
+        }
+
+        Ok(results)
+    }
+
+    /// One request's worth of text: from the cache, or from the API with retries.
+    async fn analyze_one(&self, text: &str) -> Result<AnalyzeResult, Error> {
         let Inner {
             settings,
             http,

@@ -198,11 +198,11 @@ private func client(
         let result = try await client.analyze(text)
         let key = DetoxifyClient.cacheKey(baseURL: client.baseURL, text: text)
         #expect(store.reads.current == [key])
+        // Encoded outside the expectation: Swift 6.0's #expect takes no call that can throw.
+        let written = try DetoxifyClient.encodeCached(result)
         #expect(
             store.writes.current == [
-                FakeStore.Write(
-                    key: key, value: try DetoxifyClient.encodeCached(result),
-                    ttlSeconds: cacheFile.ttlSeconds)
+                FakeStore.Write(key: key, value: written, ttlSeconds: cacheFile.ttlSeconds)
             ])
         for (key, value) in store.kept.current {
             #expect(!key.contains("sentence") && !value.contains("sentence"))

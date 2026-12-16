@@ -1,6 +1,6 @@
 [project]
 name = "detoxify-sh"
-version = "1.0.3"
+version = "1.0.4"
 description = "Client for the Detoxify API: toxicity scores for any text, from one call."
 readme = "README.md"
 license = "MIT"

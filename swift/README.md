@@ -8,7 +8,7 @@ Add it to your `Package.swift`:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/detoxify-sh/detoxify-clients", from: "1.0.3"),
+    .package(url: "https://github.com/detoxify-sh/detoxify-clients", from: "1.0.4"),
 ],
 targets: [
     .target(name: "App", dependencies: [

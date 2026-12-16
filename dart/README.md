@@ -13,7 +13,7 @@ or in `pubspec.yaml`:
 
 ```yaml
 dependencies:
-  detoxify_sh: ^1.0.3
+  detoxify_sh: ^1.0.4
 ```
 
 ```dart

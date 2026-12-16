@@ -16,8 +16,9 @@ class DetoxifyError(Exception):
 
     Catch this to catch everything the client raises; catch a subclass for one kind of
     problem. ``code`` is the API's stable error code (a string, so a code newer than this
-    client still arrives); ``"unexpected_response"`` when the answer was not the API's; None
-    for a network problem. The message is for people and may change: branch on ``code`` or
+    client still arrives); ``"unexpected_response"`` when the answer was not the API's;
+    ``"invalid_configuration"`` when the client was set up in a way it refuses (an API key in
+    client mode, say), which is found before anything is sent; None for a network problem. The message is for people and may change: branch on ``code`` or
     the class, not on it.
     """
 
@@ -52,11 +53,18 @@ class InvalidRequestError(DetoxifyError):
 
 
 class AuthenticationError(DetoxifyError):
-    """The API key was not accepted (``unauthorized``)."""
+    """The key was not accepted (``unauthorized``), or a publishable key has expired
+    (``publishable_key_expired``): fetch a new one from your server."""
+
+
+class PermissionDeniedError(DetoxifyError):
+    """The key is genuine and may not be used this way (``key_not_allowed``): a publishable key
+    from an origin or device it is not locked to, or used for anything but analyzing."""
 
 
 class QuotaExceededError(DetoxifyError):
-    """The allowance is used up: the free plan's month, or the day's calls without a key. See ``help_url``."""
+    """The allowance is used up: the free plan's month, the day's calls without a key, or the
+    units a publishable key was given. See ``help_url``, when there is somewhere to get more."""
 
 
 class AccountSuspendedError(DetoxifyError):
@@ -79,6 +87,9 @@ _CLASSES: dict[str, type[DetoxifyError]] = {
     "invalid_request": InvalidRequestError,
     "payload_too_large": InvalidRequestError,
     "unauthorized": AuthenticationError,
+    "publishable_key_expired": AuthenticationError,
+    "key_not_allowed": PermissionDeniedError,
+    "publishable_key_exhausted": QuotaExceededError,
     "quota_exceeded": QuotaExceededError,
     "anonymous_quota_exceeded": QuotaExceededError,
     "account_suspended": AccountSuspendedError,
@@ -94,3 +105,8 @@ _CLASSES: dict[str, type[DetoxifyError]] = {
 
 def error_class_for(code: str) -> type[DetoxifyError]:
     return _CLASSES.get(code, DetoxifyError)
+
+
+def configuration_error(message: str) -> DetoxifyError:
+    """A mistake in how the client was set up, found before anything is sent."""
+    return DetoxifyError(message, code="invalid_configuration", status=None)

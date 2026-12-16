@@ -29,8 +29,9 @@ namespace Microsoft.Extensions.DependencyInjection
 
         /// <summary>
         /// The same, with settings bound from a configuration section: <c>ApiKey</c>, <c>BaseUrl</c>,
-        /// <c>Timeout</c> (as <c>00:00:30</c>), <c>MaxRetries</c>, <c>SplitLongTexts</c>, and
-        /// <c>Cache:MaxSize</c> and <c>Cache:MaxAge</c> (as <c>06:00:00</c>).
+        /// <c>Timeout</c> (as <c>00:00:30</c>), <c>MaxRetries</c>, <c>SplitLongTexts</c>,
+        /// <c>Cache:MaxSize</c> and <c>Cache:MaxAge</c> (as <c>06:00:00</c>), and <c>PublishableKey</c>
+        /// (which means client mode) or <c>Mode</c> (<c>Server</c> or <c>Client</c>).
         /// </summary>
         /// <example>
         /// <code>
@@ -48,6 +49,9 @@ namespace Microsoft.Extensions.DependencyInjection
             // Typed clients are made per use, so the results they keep live in a singleton they share.
             services.TryAddSingleton(provider =>
                 new DetoxifyResultCache(provider.GetRequiredService<IOptions<DetoxifyOptions>>().Value.Cache));
+            // The same goes for a publishable key: one fetched, not one for each use.
+            services.TryAddSingleton(provider =>
+                new DetoxifyPublishableKeys(provider.GetRequiredService<IOptions<DetoxifyOptions>>().Value));
             var builder = services.AddHttpClient<DetoxifyClient>(http => http.Timeout = System.Threading.Timeout.InfiniteTimeSpan);
             services.AddTransient<IDetoxifyClient>(provider => provider.GetRequiredService<DetoxifyClient>());
             return builder;

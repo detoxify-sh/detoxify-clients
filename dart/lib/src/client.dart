@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
+import 'device.dart';
 import 'errors.dart';
 import 'lru.dart';
 import 'result.dart';
@@ -25,6 +26,52 @@ const _retriedCodes = {
 /// The longest wait a `Retry-After` can ask for; a longer one is waited this long.
 const _maxRetryAfter = Duration(seconds: 60);
 
+const _apiKeyPrefix = 'dtx_';
+const _publishableKeyPrefix = 'dtxp_';
+
+/// Whether this program was compiled with Flutter. `dart:ui` exists only there (on every
+/// Flutter target, in debug and release builds, and under `flutter test`) and never on the
+/// plain Dart VM or in a `dart compile exe` program, and the compiler states which libraries
+/// exist as `dart.library.*` constants. Read as a constant, rather than through a conditional
+/// import of a second file, because it is the same fact (a conditional import tests the very
+/// same constant), it needs no stub library, and the compiler folds it. The web
+/// (`dart.library.js_interop`) is not asked about: this package's transport is `dart:io`,
+/// which does not work there at all.
+const _flutter = bool.fromEnvironment('dart.library.ui');
+
+/// Where the client runs.
+enum DetoxifyMode {
+  /// On your server, with your API key.
+  server,
+
+  /// In an app on someone's device, where an API key must never be, with a publishable key
+  /// your server minted.
+  client;
+
+  /// The mode of a [Detoxify] made without one: [client] in a Flutter app, which can only be
+  /// on someone's device, and [server] everywhere else (the Dart VM and compiled
+  /// command-line programs). Decided when the program is compiled.
+  static const DetoxifyMode platformDefault = _flutter ? client : server;
+}
+
+/// The mode of a client given [mode] (null when left out) and whether it was given a
+/// publishable key, a provider of them or a device key, which only client mode has a use
+/// for. An explicit mode always wins, so those with `DetoxifyMode.server` are still refused.
+///
+/// Not exported. It takes [platformDefault] so that the tests, which run on the Dart VM, can
+/// make a client as one is made in a Flutter app.
+DetoxifyMode resolveMode(
+  DetoxifyMode? mode, {
+  required bool clientCredential,
+  DetoxifyMode platformDefault = DetoxifyMode.platformDefault,
+}) =>
+    mode ?? (clientCredential ? DetoxifyMode.client : platformDefault);
+
+/// How a client in client mode gets a publishable key: usually a request to a route on your
+/// own server that calls [Detoxify.createPublishableKey]. Called before the first request
+/// that needs a key, and again when the API says the key has expired.
+typedef PublishableKeyProvider = FutureOr<String> Function();
+
 /// The Detoxify API.
 ///
 /// ```dart
@@ -40,15 +87,38 @@ const _maxRetryAfter = Duration(seconds: 60);
 /// Results are cached in memory (see [CacheOptions]); errors never are. Keep one client and
 /// reuse it, and [close] it when done.
 ///
-/// It uses `dart:io`, so it runs on the server and the command line, not in a browser (where
-/// the API key would be anyone's anyway).
+/// In an app (Flutter, say), never use your API key: anyone with the app could read it. Your
+/// server mints a short-lived publishable key ([createPublishableKey]), and the app uses that:
+///
+/// ```dart
+/// final detoxify = Detoxify(publishableKeyProvider: fetchKeyFromYourServer);
+/// ```
+///
+/// That client is in client mode, as is every client made in a Flutter app
+/// ([DetoxifyMode.platformDefault]).
+///
+/// It uses `dart:io`, so it runs on servers, the command line, phones and desktops, not on the
+/// web platform.
 class Detoxify {
   /// Makes a client.
   ///
-  /// - [apiKey]: your API key (`dtx_...`). When omitted (or null), the `DETOXIFY_API_KEY`
-  ///   environment variable is used. Dart cannot tell an omitted argument from a null one, so
-  ///   to call without a key even when the variable is set, pass `useEnvironmentKey: false`.
-  ///   With no key, calls are anonymous and get the small anonymous allowance.
+  /// - [mode]: [DetoxifyMode.server] or [DetoxifyMode.client]. In client mode the client
+  ///   refuses an API key instead of using one where it could leak, and never reads the
+  ///   environment. Left out, it is client mode when a [publishableKey], a
+  ///   [publishableKeyProvider] or a [deviceKey] is given, and otherwise
+  ///   [DetoxifyMode.platformDefault]: client in a Flutter app, server anywhere else. A mode
+  ///   given here always wins.
+  /// - [apiKey]: server mode. Your API key (`dtx_...`). When omitted (or null), the
+  ///   `DETOXIFY_API_KEY` environment variable is used. Dart cannot tell an omitted argument
+  ///   from a null one, so to call without a key even when the variable is set, pass
+  ///   `useEnvironmentKey: false`. With no key, calls are anonymous and get the small
+  ///   anonymous allowance.
+  /// - [publishableKey]: client mode. A publishable key (`dtxp_...`) from your server.
+  /// - [publishableKeyProvider]: client mode. A function that fetches a publishable key from
+  ///   your server; with it the client replaces an expired key by itself. Given both, the
+  ///   [publishableKey] is used until it expires. With neither, calls are anonymous.
+  /// - [deviceKey]: client mode. The device key the publishable key is locked to; each
+  ///   request is then signed with it.
   /// - [baseUrl]: defaults to https://api.detoxify.sh.
   /// - [timeout]: how long one attempt may take.
   /// - [maxRetries]: how many times to retry a call that may succeed if retried.
@@ -62,19 +132,68 @@ class Detoxify {
   ///   [close] only if it made it.
   /// - [sleep] and [environment]: for tests. The defaults wait for real and read
   ///   `Platform.environment`.
+  ///
+  /// Throws a [DetoxifyException] with code `invalid_configuration` for a key in the wrong
+  /// place: an API key in client mode, or a publishable key, a provider or a device key in
+  /// server mode.
   Detoxify({
+    DetoxifyMode? mode,
     String? apiKey,
     bool useEnvironmentKey = true,
+    String? publishableKey,
+    PublishableKeyProvider? publishableKeyProvider,
+    DeviceKey? deviceKey,
     String baseUrl = defaultBaseUrl,
-    this.timeout = const Duration(seconds: 30),
-    this.maxRetries = 2,
+    Duration timeout = const Duration(seconds: 30),
+    int maxRetries = 2,
     CacheOptions? cache = const CacheOptions(),
-    this.splitLongTexts = true,
+    bool splitLongTexts = true,
     HttpClient? httpClient,
     Future<void> Function(Duration delay)? sleep,
     Map<String, String>? environment,
-  })  : baseUrl = baseUrl.replaceFirst(RegExp(r'/+$'), ''),
-        _apiKey = _keyFrom(apiKey, useEnvironmentKey, environment),
+  }) : this._(
+          resolveMode(mode,
+              clientCredential: publishableKey != null ||
+                  publishableKeyProvider != null ||
+                  deviceKey != null),
+          apiKey,
+          useEnvironmentKey,
+          publishableKey,
+          publishableKeyProvider,
+          deviceKey,
+          baseUrl,
+          timeout,
+          maxRetries,
+          cache,
+          splitLongTexts,
+          httpClient,
+          sleep,
+          environment,
+        );
+
+  /// The mode is settled before anything else, because every key is checked against it.
+  Detoxify._(
+    this.mode,
+    String? apiKey,
+    bool useEnvironmentKey,
+    String? publishableKey,
+    PublishableKeyProvider? publishableKeyProvider,
+    DeviceKey? deviceKey,
+    String baseUrl,
+    this.timeout,
+    this.maxRetries,
+    CacheOptions? cache,
+    this.splitLongTexts,
+    HttpClient? httpClient,
+    Future<void> Function(Duration delay)? sleep,
+    Map<String, String>? environment,
+  )   : baseUrl = baseUrl.replaceFirst(RegExp(r'/+$'), ''),
+        // The keys are checked before anything is made, so a refusal leaves nothing to close.
+        _apiKey = _apiKeyFor(mode, apiKey, useEnvironmentKey, environment),
+        _publishableKey = _publishableKeyFor(
+            mode, publishableKey, publishableKeyProvider, deviceKey),
+        _provider = publishableKeyProvider,
+        _deviceKey = deviceKey,
         _http = httpClient ?? HttpClient(),
         _ownsHttp = httpClient == null,
         _sleep = sleep ?? Future<void>.delayed,
@@ -86,23 +205,57 @@ class Detoxify {
       throw ArgumentError.value(timeout, 'timeout', 'must be more than zero');
     }
     // Parsed now so a malformed address fails here, not on the first call.
-    _endpoint = Uri.parse('${this.baseUrl}/v1/analyze');
+    _analyzeUrl = Uri.parse('${this.baseUrl}/v1/analyze');
+    _publishableKeysUrl = Uri.parse('${this.baseUrl}/v1/publishable-keys');
     // A connection that never opens has no request to abort when the attempt's deadline
     // passes, so it is given the same deadline.
     if (_ownsHttp) _http.connectionTimeout = timeout;
   }
 
+  /// The mode in force: the one given, or the one chosen for it (see the constructor).
+  final DetoxifyMode mode;
   final String baseUrl;
   final Duration timeout;
   final int maxRetries;
   final bool splitLongTexts;
   final String? _apiKey;
+
+  /// Client mode: the key in use, how to get another, and the fetch under way if there is one.
+  String? _publishableKey;
+  final PublishableKeyProvider? _provider;
+  Future<String>? _fetchingKey;
+  final DeviceKey? _deviceKey;
   final HttpClient _http;
   final bool _ownsHttp;
   final Future<void> Function(Duration) _sleep;
   final LruCache<String, AnalyzeResult>? _cache;
   final _random = Random();
-  late final Uri _endpoint;
+  late final Uri _analyzeUrl;
+  late final Uri _publishableKeysUrl;
+
+  static String? _apiKeyFor(DetoxifyMode mode, String? given,
+      bool useEnvironment, Map<String, String>? environment) {
+    if (mode == DetoxifyMode.client) {
+      // The environment is not read at all: on a device it is not the app's to trust, and
+      // nothing there should be able to hand this client a key.
+      if (given != null && given.isNotEmpty) {
+        throw configurationException(
+            'An API key must not be used in client mode: anyone with the app could read it. '
+            'Mint a publishable key on your server (createPublishableKey) and pass it as '
+            'publishableKey. (Client mode is the default in a Flutter app and with a '
+            'publishable key, a provider or a device key; code that does run on your server '
+            'sets mode: DetoxifyMode.server.)');
+      }
+      return null;
+    }
+    final key = _keyFrom(given, useEnvironment, environment);
+    if (key != null && key.startsWith(_publishableKeyPrefix)) {
+      throw configurationException(
+          'A publishable key is for client mode: pass it as publishableKey, not as the '
+          'API key.');
+    }
+    return key;
+  }
 
   static String? _keyFrom(
       String? given, bool useEnvironment, Map<String, String>? environment) {
@@ -115,6 +268,78 @@ class Detoxify {
     return fromEnvironment == null || fromEnvironment.isEmpty
         ? null
         : fromEnvironment;
+  }
+
+  static String? _publishableKeyFor(DetoxifyMode mode, String? given,
+      PublishableKeyProvider? provider, DeviceKey? deviceKey) {
+    if (mode == DetoxifyMode.client) {
+      return given == null ? null : _checkedPublishableKey(given);
+    }
+    if (given != null || provider != null || deviceKey != null) {
+      throw configurationException(
+          'publishableKey, publishableKeyProvider and deviceKey are for client mode: leave '
+          'mode out, or set mode: DetoxifyMode.client.');
+    }
+    return null;
+  }
+
+  /// A publishable key as given or fetched, or the reason it cannot be one. The key is never
+  /// part of the message.
+  static String _checkedPublishableKey(String key) {
+    if (key.isEmpty) {
+      throw configurationException(
+          'The publishable key must not be empty (dtxp_...).');
+    }
+    if (key.startsWith(_apiKeyPrefix)) {
+      throw configurationException(
+          'That is an API key, not a publishable key. An API key must never reach an app: '
+          'have your server mint a publishable key (createPublishableKey) and send that.');
+    }
+    return key;
+  }
+
+  /// Server mode. Mints a publishable key for an app to call the API with, so your API key
+  /// never leaves your server. Send its [PublishableKey.key] to the app. Its calls count
+  /// against your account exactly as your own do. Minting is free.
+  ///
+  /// - [expiresIn]: how long the key works, from a minute to a day, in whole seconds. The
+  ///   API's default is an hour.
+  /// - [allowedOrigins]: origins the key may be used from, such as `https://app.example.com`
+  ///   or `https://*.example.com`. Browsers enforce this; a program can send any origin, so
+  ///   also keep the key short-lived or capped.
+  /// - [deviceKey]: locks the key to one device: the [DeviceKey.thumbprint] the app sent.
+  /// - [maxUnits]: the most units the key may use in its life.
+  /// - [label]: your own name for whoever the key is for, shown beside its usage. No personal
+  ///   data.
+  ///
+  /// Retried like [analyze], and never cached.
+  Future<PublishableKey> createPublishableKey({
+    Duration? expiresIn,
+    List<String>? allowedOrigins,
+    String? deviceKey,
+    int? maxUnits,
+    String? label,
+  }) async {
+    if (mode != DetoxifyMode.server) {
+      throw configurationException(
+          'A client in client mode cannot mint publishable keys: do it on your server.');
+    }
+    if (_apiKey == null) {
+      throw configurationException(
+          'Minting a publishable key needs your API key.');
+    }
+
+    return _call(
+      _publishableKeysUrl,
+      utf8.encode(jsonEncode({
+        if (expiresIn != null) 'expires_in': expiresIn.inSeconds,
+        if (allowedOrigins != null) 'allowed_origins': allowedOrigins,
+        if (deviceKey != null) 'device_key': deviceKey,
+        if (maxUnits != null) 'max_units': maxUnits,
+        if (label != null) 'label': label,
+      })),
+      readPublishableKey,
+    );
   }
 
   /// Scores one piece of text. Throws a [DetoxifyException] (or one of its subclasses).
@@ -163,21 +388,70 @@ class Detoxify {
   Future<AnalyzeResult> _analyzeOne(String text) async {
     final cached = _cache?.get(text);
     if (cached != null) return cached;
-    final body = utf8.encode(jsonEncode({'text': text}));
+    final result = await _call(
+        _analyzeUrl, utf8.encode(jsonEncode({'text': text})), readResult);
+    _cache?.set(text, result);
+    return result;
+  }
 
-    for (var retry = 0;; retry++) {
-      final outcome = await _attempt(body);
+  /// One call to the API: its attempts, the waits between them, and one change of key.
+  Future<T> _call<T extends Object>(
+      Uri url, List<int> body, T? Function(Object? json) read) async {
+    var refreshed = false;
+
+    for (var retry = 0;;) {
+      final credential = await _credential();
+      final outcome = await _attempt(url, body, read, credential);
       switch (outcome) {
         case _Success(:final result):
-          _cache?.set(text, result);
           return result;
         case _Failure(:final error, :final retryable):
+          // An expired publishable key is not a failure to wait out: get another and send the
+          // request again at once. Once for each call, so a server handing out dead keys ends
+          // in its error, not in a loop.
+          if (error.code == 'publishable_key_expired' &&
+              _provider != null &&
+              credential != null &&
+              !refreshed) {
+            refreshed = true;
+            await _replaceKey(credential);
+            continue;
+          }
           if (!retryable || retry >= maxRetries) throw error;
           final retryAfter = error.retryAfter;
           await _sleep(retryAfter == null
               ? _backoff(retry)
               : (retryAfter > _maxRetryAfter ? _maxRetryAfter : retryAfter));
+          retry++;
       }
+    }
+  }
+
+  /// The key to send: the API key, or the publishable key, fetched if there is none yet.
+  Future<String?> _credential() async {
+    if (mode == DetoxifyMode.server) return _apiKey;
+    final key = _publishableKey;
+    return key != null || _provider == null ? key : _fetchKey();
+  }
+
+  /// Fetches a key to replace [stale], unless a call in flight beside this one already has.
+  Future<void> _replaceKey(String stale) async {
+    if (_publishableKey == stale) _publishableKey = null;
+    if (_publishableKey == null) await _fetchKey();
+  }
+
+  /// Asks the provider for a key. Calls in flight together share one fetch.
+  Future<String> _fetchKey() => _fetchingKey ??= _fetchNewKey();
+
+  Future<String> _fetchNewKey() async {
+    // Started a tick later, so that the fetch is in place as the one under way before a
+    // provider that throws at once can clear it. Otherwise its failure would be kept.
+    await null;
+    try {
+      return _publishableKey = _checkedPublishableKey(await _provider!());
+    } finally {
+      // A failed fetch is not kept either: the next call asks again.
+      _fetchingKey = null;
     }
   }
 
@@ -192,7 +466,15 @@ class Detoxify {
     if (_ownsHttp) _http.close(force: force);
   }
 
-  Future<_Outcome> _attempt(List<int> body) async {
+  Future<_Outcome<T>> _attempt<T extends Object>(Uri url, List<int> body,
+      T? Function(Object? json) read, String? credential) async {
+    final device = _deviceKey;
+    // Signed before the deadline starts: it is ours to do, not the API's to answer. A new
+    // proof for every attempt, because the API takes each only once.
+    final proof = credential == null || device == null
+        ? null
+        : await deviceProof(device,
+            method: 'POST', url: url, publishableKey: credential);
     HttpClientRequest? request;
     int status;
     Duration? retryAfter;
@@ -202,15 +484,15 @@ class Detoxify {
       // One deadline over the whole attempt, connecting and reading included, as in the other
       // clients; HttpClient's own timeouts cover only parts of it.
       (status, retryAfter, text) = await () async {
-        final sent = request = await _http.postUrl(_endpoint);
+        final sent = request = await _http.postUrl(url);
         final headers = sent.headers;
         headers.set(HttpHeaders.acceptHeader, 'application/json');
         headers.contentType = ContentType.json;
         headers.set(HttpHeaders.userAgentHeader, userAgent);
-        final key = _apiKey;
-        if (key != null) {
-          headers.set(HttpHeaders.authorizationHeader, 'Bearer $key');
+        if (credential != null) {
+          headers.set(HttpHeaders.authorizationHeader, 'Bearer $credential');
         }
+        if (proof != null) headers.set('DPoP', proof);
         headers.contentLength = body.length;
         sent.add(body);
         final response = await sent.close();
@@ -242,7 +524,7 @@ class Detoxify {
 
     final json = _parseJson(text);
     if (status == 200) {
-      final result = readResult(json);
+      final result = read(json);
       return result == null
           ? _Failure(_unexpected(status, retryAfter), retryable: false)
           : _Success(result);
@@ -271,14 +553,14 @@ class Detoxify {
       'detoxify-sh-dart/$packageVersion (dart/${Platform.version.split(' ').first})';
 }
 
-sealed class _Outcome {}
+sealed class _Outcome<T> {}
 
-final class _Success extends _Outcome {
+final class _Success<T> extends _Outcome<T> {
   _Success(this.result);
-  final AnalyzeResult result;
+  final T result;
 }
 
-final class _Failure extends _Outcome {
+final class _Failure<T> extends _Outcome<T> {
   _Failure(this.error, {required this.retryable});
   final DetoxifyException error;
   final bool retryable;

@@ -1,0 +1,47 @@
+// Runs the Java client on a device or an emulator. Nothing here is published: the client is
+// one jar for every platform, and this project exists to prove that very jar works on Android.
+// Build it first (`mvn package -DskipTests` in the directory above).
+plugins {
+  id "com.android.library" version "8.13.0"
+}
+
+android {
+  namespace = "sh.detoxify.client.androidtest"
+  compileSdk = 36
+
+  defaultConfig {
+    // The lowest Android the client runs on without the app desugaring anything: java.time
+    // and java.util.Base64 arrived in 8.0 (API 26).
+    minSdk = 26
+    testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+  }
+
+  compileOptions {
+    sourceCompatibility = JavaVersion.VERSION_11
+    targetCompatibility = JavaVersion.VERSION_11
+  }
+
+  sourceSets {
+    androidTest.java.srcDirs = ["src/androidTest/java", "$buildDir/shared-test-sources"]
+    // cases.json, read on the device.
+    androidTest.assets.srcDirs = ["../../conformance"]
+  }
+
+}
+
+// The one test class the device shares with the JVM's tests, which are otherwise JUnit 5.
+def sharedTestSources = tasks.register("sharedTestSources", Copy) {
+  from("../src/test/java") { include "**/ConformanceRunner.java" }
+  into("$buildDir/shared-test-sources")
+}
+tasks.matching { it.name.startsWith("compile") && it.name.contains("AndroidTest") }.configureEach {
+  dependsOn(sharedTestSources)
+}
+
+dependencies {
+  // The jar as it is published: its sources would not even compile here, because one of its
+  // two transports is for runtimes with java.net.http.
+  implementation files("../target/detoxify-client-${file("../../VERSION").text.trim()}.jar")
+  androidTestImplementation "androidx.test:runner:1.6.2"
+  androidTestImplementation "androidx.test.ext:junit:1.2.1"
+}

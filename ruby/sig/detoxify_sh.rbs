@@ -26,6 +26,16 @@ module DetoxifySh
     attr_reader scores: Scores
   end
 
+  class PublishableKey
+    attr_reader id: String
+    attr_reader key: String
+    attr_reader expires_at: String
+    attr_reader allowed_origins: Array[String]?
+    attr_reader device_key: String?
+    attr_reader max_units: Integer?
+    attr_reader label: String?
+  end
+
   class DetoxifyError < StandardError
     attr_reader code: String?
     attr_reader status: Integer?
@@ -41,6 +51,9 @@ module DetoxifySh
   end
 
   class AuthenticationError < DetoxifyError
+  end
+
+  class PermissionDeniedError < DetoxifyError
   end
 
   class QuotaExceededError < DetoxifyError
@@ -59,6 +72,7 @@ module DetoxifySh
   end
 
   def self.error_class_for: (String code) -> singleton(DetoxifyError)
+  def self.configuration_error: (String message) -> DetoxifyError
 
   class LRUCache[K, V]
     DEFAULT_MAX_SIZE: Integer
@@ -74,12 +88,23 @@ module DetoxifySh
 
   type cache_options = { ?max_size: Integer, ?max_age: Numeric?, ?clock: ^() -> Numeric }
 
+  type mode = :server | :client
+
+  # How a client in client mode gets a publishable key: a proc, a lambda, a Method, or any
+  # object of yours that answers `call` with the key.
+  interface _PublishableKeySource
+    def call: () -> String
+  end
+
   class Client
+    MODES: Array[mode]
+    attr_reader mode: mode
     attr_reader base_url: String
     attr_reader timeout: Numeric
     attr_reader max_retries: Integer
     attr_reader split_long_texts: bool
-    def initialize: (?api_key: String | Symbol | nil, ?base_url: String, ?timeout: Numeric, ?max_retries: Integer, ?cache: bool | cache_options | nil, ?split_long_texts: boolish, ?sleep: ^(Float) -> untyped) -> void
+    def initialize: (?api_key: String | Symbol | nil, ?base_url: String, ?timeout: Numeric, ?max_retries: Integer, ?cache: bool | cache_options | nil, ?split_long_texts: boolish, ?sleep: ^(Float) -> untyped, ?mode: mode | String | nil, ?publishable_key: String | _PublishableKeySource | nil) -> void
+    def create_publishable_key: (?expires_in: Integer?, ?allowed_origins: Array[String]?, ?device_key: String?, ?max_units: Integer?, ?label: String?) -> PublishableKey
     def analyze: (String text) -> AnalyzeResult
     def analyze_segments: (String text) -> Array[AnalyzeResult]
   end

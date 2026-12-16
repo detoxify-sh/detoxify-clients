@@ -4,7 +4,7 @@ The Go client for the [Detoxify API](https://detoxify.sh): toxicity scores for a
 call. It needs Go 1.25 or later and has no dependencies beyond the standard library.
 
 ```sh
-go get detoxify.sh/go@v1.0.4
+go get detoxify.sh/go@v1.1.0
 ```
 
 ```go
@@ -27,6 +27,7 @@ if result.Scores.Toxicity > 0.8 {
 
 ```go
 client := detoxify.New(
+	detoxify.WithMode(detoxify.ModeServer),          // the default, unless given a publishable key
 	detoxify.WithAPIKey("dtx_…"),                    // default: $DETOXIFY_API_KEY; "" calls without a key
 	detoxify.WithBaseURL("https://api.detoxify.sh"), // the default
 	detoxify.WithTimeout(30*time.Second),            // per attempt
@@ -39,11 +40,119 @@ client := detoxify.New(
 ```
 
 Get an API key from the [console](https://console.detoxify.sh/keys/). Without one, calls are
-anonymous and limited to a few a day. Keep the key on your server.
+anonymous and limited to a few a day. Keep the key on your server. In a browser, or in an app on
+someone's device, use a publishable key instead: see the next section.
 
 A `Client` is safe for concurrent use: make one and share it. `Analyze` stops when its context is
 done, including during a wait before a retry, and then returns `ctx.Err()`. To bound a whole call,
 retries included, give it a context with a deadline.
+
+## In a browser or an app
+
+Your API key must never be in a page or an app, where anyone can read it. Your server mints a
+short-lived **publishable key** with it, and the page or app calls the API directly with that.
+What the publishable key uses counts against your account exactly as your own calls do.
+
+On your server (`detoxify.ModeServer`, the default):
+
+```go
+client := detoxify.New() // reads DETOXIFY_API_KEY
+
+// In a route only your signed-in users can reach:
+func detoxifyKey(w http.ResponseWriter, r *http.Request) {
+	minted, err := client.CreatePublishableKey(r.Context(), detoxify.PublishableKeyParams{
+		ExpiresIn:      10 * time.Minute,                    // default an hour, at most a day
+		AllowedOrigins: []string{"https://app.example.com"}, // only pages of yours may use it
+		MaxUnits:       200,                                 // the most it may use
+		Label:          sessionID(r),                        // shown beside its usage; no personal data
+	})
+	if err != nil {
+		http.Error(w, "No key right now.", http.StatusBadGateway)
+		return
+	}
+	io.WriteString(w, minted.Key)
+}
+```
+
+It returns a `*PublishableKey`: `ID`, `Key` (what you send to the page or app), `ExpiresAt` and the
+locks it was given. Minting is free, and is retried like `Analyze`.
+
+A web page then calls the API with the key, through the JavaScript client or `fetch`. A Go program
+on someone's device (a desktop app, a command-line tool you hand out) uses this client with the
+key:
+
+```go
+client := detoxify.New(
+	detoxify.WithPublishableKeyFunc(func(ctx context.Context) (string, error) {
+		// Ask your own server, as the signed-in user.
+		request, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://app.example.com/detoxify-key", nil)
+		if err != nil {
+			return "", err
+		}
+		response, err := http.DefaultClient.Do(request)
+		if err != nil {
+			return "", err
+		}
+		defer response.Body.Close()
+		if response.StatusCode != http.StatusOK {
+			return "", fmt.Errorf("no publishable key: %s", response.Status)
+		}
+		key, err := io.ReadAll(response.Body)
+		return strings.TrimSpace(string(key)), err
+	}),
+)
+
+result, err := client.Analyze(ctx, comment)
+```
+
+Given a function, the client fetches a key when it first needs one and again when the API says
+the key has expired, then repeats the request. Calls made together share one fetch, and an error
+the function returns is the call's error, unchanged. `WithPublishableKey("dtxp_…")` gives a key
+you already have; alone, its expiry is an `*AuthenticationError` (`publishable_key_expired`).
+
+A client given a publishable key (or a function that fetches one, or a device key) is in client
+mode without being told; `detoxify.WithMode` is there to say otherwise.
+
+In client mode the client protects you from the mistake that matters. It never reads
+`DETOXIFY_API_KEY`, it refuses an API key wherever one is given to it, and it cannot mint. In
+server mode it refuses a publishable key the same way. `New` returns no error, so a refused setup
+is the error of every call on that client, before anything is sent: a `*detoxify.Error` with the
+code `invalid_configuration`.
+
+What each lock does:
+
+- `ExpiresIn` always applies. Keep it short and let the client fetch a new key.
+- `AllowedOrigins` stops other websites using the key: browsers say which page is calling and a
+  page cannot change that. A program can claim any origin, so it does not stop a determined
+  copier, and a key locked to origins is of no use to an app that is not a web page.
+- `MaxUnits` caps what one key can use.
+- `DeviceKey` locks the key to one device, and does stop a copier:
+
+```go
+// In the app: make the device's key once, and keep it where only the app can read it.
+device, err := detoxify.NewDeviceKey()
+if err != nil {
+	return err
+}
+
+client := detoxify.New(
+	detoxify.WithDeviceKey(device),
+	// Send device.Thumbprint() with the request for a key. Your server passes it on:
+	//   CreatePublishableKey(ctx, detoxify.PublishableKeyParams{DeviceKey: thumbprint})
+	detoxify.WithPublishableKeyFunc(fetchKeyFor(device.Thumbprint())),
+)
+```
+
+Each request is then signed with the device's private key (a `DPoP` header), so a copy of the
+publishable key is useless anywhere else. `NewDeviceKey` holds a P-256 key in memory;
+`device.Signer()` is its `*ecdsa.PrivateKey`, to store and give back to `DeviceKeyFrom`. Better,
+where the platform has a key store or a hardware module, make the key there and wrap it:
+`detoxify.DeviceKeyFrom(signer)` takes any `crypto.Signer` with a P-256 public key, so the private
+half need never be readable at all. An error from the signer is returned as the call's error.
+
+A publishable key cannot be revoked alone. Deleting the API key that minted them stops all of
+them within five minutes. The console's Usage page lists each publishable key, what it used and
+how often it was refused.
 
 ## Long texts
 
@@ -73,9 +182,11 @@ text is sent whole and the API refuses it with an `*InvalidRequestError`.
 
 ## Errors
 
-Every other error `Analyze` or `AnalyzeSegments` returns is a `*detoxify.Error`, with:
+Every other error `Analyze`, `AnalyzeSegments` or `CreatePublishableKey` returns is a
+`*detoxify.Error` (apart from what your own key function or device key returned), with:
 
-- `Code`: the API's stable error code (empty for a network problem);
+- `Code`: the API's stable error code (empty for a network problem; `invalid_configuration` for
+  a setup the client refuses);
 - `Status`: the HTTP status (0 if no response arrived);
 - `Message`: for people, and it may change;
 - `Details`: per-field problems, on `invalid_request`;
@@ -87,8 +198,9 @@ Each kind of problem has its own type, with the same fields, matched with `error
 | Type                       | When                                                                    |
 | -------------------------- | ----------------------------------------------------------------------- |
 | `*InvalidRequestError`     | The text is empty or too long (`invalid_request`, `payload_too_large`). |
-| `*AuthenticationError`     | The API key was not accepted.                                           |
-| `*QuotaExceededError`      | The free plan's month, or the anonymous day, is used up. See `HelpURL`. |
+| `*AuthenticationError`     | The key was not accepted, or a publishable key has expired.             |
+| `*PermissionDeniedError`   | A publishable key used from an origin or device it is not locked to.    |
+| `*QuotaExceededError`      | The month, the anonymous day or a publishable key's units are used up.  |
 | `*AccountSuspendedError`   | Unpaid usage must be paid first. See `HelpURL`.                         |
 | `*RateLimitError`          | Too many requests in a short time.                                      |
 | `*ServiceUnavailableError` | The service could not answer right now.                                 |

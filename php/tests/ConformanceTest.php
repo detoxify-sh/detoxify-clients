@@ -36,7 +36,7 @@ final class ConformanceTest extends TestCase
      */
     private static function textOf(array $case): string
     {
-        $text = $case['text'];
+        $text = $case['text'] ?? '';
         foreach ($case['repeat'] ?? [] as $run) {
             $text .= str_repeat($run['unit'], $run['times']);
         }
@@ -48,6 +48,25 @@ final class ConformanceTest extends TestCase
     private static function utf16Length(string $text): int
     {
         return (int) preg_match_all('/./su', $text) + (int) preg_match_all('/[\x{10000}-\x{10FFFF}]/u', $text);
+    }
+
+    /**
+     * Every string passed to a call in the error's stack trace, when PHP records arguments.
+     *
+     * @return list<string>
+     */
+    public static function stringArguments(\Throwable $error): array
+    {
+        $strings = [];
+        foreach ($error->getTrace() as $frame) {
+            foreach ($frame['args'] ?? [] as $argument) {
+                if (is_string($argument)) {
+                    $strings[] = $argument;
+                }
+            }
+        }
+
+        return $strings;
     }
 
     public function testCarriesTheApisLongestText(): void
@@ -76,6 +95,11 @@ final class ConformanceTest extends TestCase
     #[DataProvider('provide')]
     public function testCase(array $case): void
     {
+        // This client signs no device proofs: PHP runs on servers, which mint keys and do not
+        // hold a device's.
+        if (($case['requires'] ?? []) !== []) {
+            self::markTestSkipped('needs ' . implode(', ', $case['requires']));
+        }
         $all = self::cases();
         $name = $case['name'];
         $options = $case['client'];
@@ -109,14 +133,34 @@ final class ConformanceTest extends TestCase
         if (array_key_exists('splitLongTexts', $options)) {
             $arguments['splitLongTexts'] = $options['splitLongTexts'];
         }
+        if (array_key_exists('mode', $options)) {
+            $arguments['mode'] = $options['mode'];
+        }
+        $keys = $options['publishableKeys'] ?? null;
+        $keyFetches = 0;
+        if ($keys !== null) {
+            $arguments['publishableKey'] = static function () use ($keys, &$keyFetches): string {
+                return $keys[min($keyFetches++, count($keys) - 1)];
+            };
+        } elseif (array_key_exists('publishableKey', $options)) {
+            $arguments['publishableKey'] = $options['publishableKey'];
+        }
         $text = self::textOf($case);
-        $segmented = ($case['method'] ?? 'analyze') === 'analyzeSegments';
+        $method = $case['method'] ?? 'analyze';
+        $minting = $method === 'createPublishableKey';
+        $segmented = $method === 'analyzeSegments';
 
         $result = null;
         $error = null;
+        $minted = null;
         try {
+            // Making the client is part of the case: a setup the client refuses is its outcome.
             $client = new Client(...$arguments);
-            $result = $segmented ? $client->analyzeSegments($text) : [$client->analyze($text)];
+            if ($minting) {
+                $minted = $client->createPublishableKey(...$case['params']);
+            } else {
+                $result = $segmented ? $client->analyzeSegments($text) : [$client->analyze($text)];
+            }
         } catch (DetoxifyException $caught) {
             $error = $caught;
         } finally {
@@ -125,6 +169,18 @@ final class ConformanceTest extends TestCase
 
         if (!array_key_exists('error', $expect)) {
             self::assertNull($error, (string) $error?->getMessage());
+        }
+        if (array_key_exists('publishableKey', $expect)) {
+            self::assertSame($expect['publishableKey'], $minted === null ? null : [
+                'id' => $minted->id,
+                'key' => $minted->key,
+                'expiresAt' => $minted->expiresAt,
+                'allowedOrigins' => $minted->allowedOrigins,
+                'deviceKey' => $minted->deviceKey,
+                'maxUnits' => $minted->maxUnits,
+                'label' => $minted->label,
+            ]);
+        } elseif (!array_key_exists('error', $expect)) {
             self::assertEquals(
                 $segmented ? $expect['results'] : [$expect['result']],
                 array_map(
@@ -158,7 +214,15 @@ final class ConformanceTest extends TestCase
             if (array_key_exists('message', $want)) {
                 self::assertSame($want['message'], $error->getMessage());
             }
-            self::assertStringNotContainsString($all['apiKey'], (string) $error);
+            $secrets = [$all['apiKey'], ...($keys ?? [])];
+            if (array_key_exists('publishableKey', $options)) {
+                $secrets[] = $options['publishableKey'];
+            }
+            foreach ($secrets as $secret) {
+                self::assertStringNotContainsString($secret, (string) $error);
+                // What a logger would write of the calls that led here.
+                self::assertNotContains($secret, self::stringArguments($error));
+            }
         }
 
         $planned = $expect['delays'] ?? [];
@@ -179,12 +243,35 @@ final class ConformanceTest extends TestCase
         $sent = [];
         foreach ($requests as $request) {
             self::assertSame('POST', $request['method']);
-            self::assertSame('/v1/analyze', $request['path']);
+            self::assertSame($minting ? '/v1/publishable-keys' : '/v1/analyze', $request['path']);
             self::assertStringStartsWith('application/json', $request['headers']['content-type']);
             self::assertMatchesRegularExpression('/' . str_replace('/', '\/', $all['userAgent']) . '/', $request['headers']['user-agent']);
+            // No device key is ever given to this client, so nothing may be signed.
+            self::assertArrayNotHasKey('dpop', $request['headers']);
             $body = json_decode($request['body'], true);
+            if ($minting) {
+                // An object even when empty: {} and not [].
+                self::assertInstanceOf(\stdClass::class, json_decode($request['body']));
+                self::assertSame($expect['request']['body'] ?? [], $body);
+                continue;
+            }
             self::assertSame(['text'], array_keys($body));
             $sent[] = $body['text'];
+        }
+        if (array_key_exists('keyFetches', $expect)) {
+            self::assertSame($expect['keyFetches'], $keyFetches);
+        }
+        if (array_key_exists('authorizations', $expect)) {
+            self::assertSame(
+                $expect['authorizations'],
+                array_map(static fn (array $request) => $request['headers']['authorization'] ?? null, $requests),
+            );
+        }
+        if (array_key_exists('authorization', $expect['request'] ?? [])) {
+            self::assertSame($expect['request']['authorization'], $requests[0]['headers']['authorization'] ?? null);
+        }
+        if ($minting) {
+            return;
         }
         if (array_key_exists('segments', $expect)) {
             self::assertSame($expect['segments'], array_map(self::utf16Length(...), $sent));
@@ -193,9 +280,6 @@ final class ConformanceTest extends TestCase
             foreach ($sent as $one) {
                 self::assertSame($text, $one);
             }
-        }
-        if (array_key_exists('authorization', $expect['request'] ?? [])) {
-            self::assertSame($expect['request']['authorization'], $requests[0]['headers']['authorization'] ?? null);
         }
     }
 }

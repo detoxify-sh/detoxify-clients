@@ -6,7 +6,7 @@ feature, and needs Rust 1.85 or later.
 
 ```toml
 [dependencies]
-detoxify-sh = "1.0.4"
+detoxify-sh = "1.1.0"
 ```
 
 ```rust
@@ -45,12 +45,125 @@ let detoxify = Detoxify::builder()
 Without `api_key`, the key is read from `DETOXIFY_API_KEY` when the client is built.
 `.no_api_key()` calls without one even if the variable is set. Without a key, calls are anonymous
 and limited to a few a day. Get an API key from the [console](https://console.detoxify.sh/keys/),
-and keep it on your server.
+and keep it on your server. In an app on someone's device, use a publishable key instead: see the
+next section.
 
-`build()` returns a `BuildError` for a base URL that is not http(s) or a key that cannot be sent
-in a header. `Detoxify::from_env()` (or `Detoxify::new()`) panics on those instead.
+`build()` returns a `BuildError` for a base URL that is not http(s), a key that cannot be sent
+in a header, or settings that do not fit the mode. `Detoxify::from_env()` (or `Detoxify::new()`)
+panics on those instead.
 
-The key never appears in the client's `Debug` output or in any error.
+No key ever appears in the client's `Debug` output or in any error.
+
+## In an app on a device
+
+Your API key must never be in an app that runs on someone else's machine (a desktop or mobile
+app, a command-line tool you ship, a web page), where anyone can read it. Your server mints a
+short-lived **publishable key** with it, and the app calls the API directly with that. What the
+publishable key uses counts against your account exactly as your own calls do.
+
+On your server:
+
+```rust
+use detoxify_sh::{Detoxify, PublishableKeyParams};
+
+let detoxify = Detoxify::from_env(); // reads DETOXIFY_API_KEY
+
+// In a route only your signed-in users can reach:
+let minted = detoxify
+    .create_publishable_key(PublishableKeyParams {
+        expires_in: Some(600), // seconds; default 3600, at most 86400
+        allowed_origins: Some(vec!["https://app.example.com".into()]), // for a web page of yours
+        max_units: Some(200), // the most it may use
+        label: Some(session.id.clone()), // shown beside its usage in the console; no personal data
+        ..Default::default()
+    })
+    .await?;
+
+Ok(minted.key) // send this to the app
+```
+
+In the app:
+
+```rust
+use detoxify_sh::Detoxify;
+
+let detoxify = Detoxify::builder()
+    .publishable_key_fn(|| async {
+        // Any async function that returns the key, or an error of your own.
+        reqwest::get("https://app.example.com/detoxify-key").await?.text().await
+    })
+    .build()?;
+
+let result = detoxify.analyze(comment).await?;
+```
+
+Given a function, the client fetches a key when it first needs one and again when the API says
+the key has expired, then repeats the request. Calls in flight together share one fetch. An error
+the function returns is the call's error, `Error::Callback`, holding yours unchanged. With
+`.publishable_key("dtxp_…")` alone, an expired key is an `Error::Authentication`
+(`publishable_key_expired`).
+
+A client given a publishable key, a function that fetches one or a device key is in client mode
+without being told; `.mode(Mode::Server)` or `.mode(Mode::Client)` is there to say otherwise.
+
+In client mode the client protects you from the mistake that matters. It never reads
+`DETOXIFY_API_KEY`, it refuses an API key wherever one is given to it, and it cannot mint. In
+server mode it refuses a publishable key the same way. A refusal is found before anything is
+sent: `build()` returns `BuildError::InvalidConfiguration`, and a call returns `Error::Api` with
+the code `invalid_configuration` and no status (`Error::from` turns the first into the second).
+
+What each lock does:
+
+- `expires_in` always applies. Keep it short and let the client fetch a new key.
+- `allowed_origins` stops other websites using the key: browsers say which page is calling and a
+  page cannot change that. A program can claim any origin, so it does not stop a determined
+  copier; the expiry and `max_units` limit what one gets.
+- `max_units` caps what one key can use.
+- `device_key` locks the key to one device, and does stop a copier.
+
+### Device keys
+
+The device holds a P-256 key pair, best in its keystore (the Secure Enclave, Android Keystore, a
+TPM), where the private key cannot be read out. The app sends the key's thumbprint to your
+server, which mints the publishable key with `device_key: Some(thumbprint)`. Each request is
+then signed with the private key (a `DPoP` header), so a copy of the publishable key is useless
+anywhere else.
+
+This crate builds and encodes the proof and leaves the one signature to you, so it needs no
+cryptography of its own. You give it the public key and a function that signs: ECDSA with
+SHA-256 over the bytes it is given, answered as `r` then `s`, 32 bytes each (not DER). With the
+`p256` crate (`features = ["ecdsa"]`):
+
+```rust
+use detoxify_sh::{Detoxify, DeviceKey};
+use p256::ecdsa::signature::Signer;
+use p256::ecdsa::{Signature, SigningKey};
+
+let signing = SigningKey::from_slice(&stored_private_key)?; // or the keystore's own handle
+let public = signing.verifying_key().to_encoded_point(false); // 0x04, then x, then y
+
+let device = DeviceKey::from_sec1_bytes(public.as_bytes(), move |message| {
+    let signature: Signature = signing.sign(message);
+
+    Ok::<[u8; 64], std::convert::Infallible>(signature.to_bytes().into())
+})
+.expect("an uncompressed P-256 point");
+
+// Your server passes this as device_key when it mints the key.
+let key = key_from_my_server(device.thumbprint()).await?;
+
+let detoxify = Detoxify::builder()
+    .publishable_key(key)
+    .device_key(device)
+    .build()?;
+```
+
+`DeviceKey::new(x, y, sign)` takes the two coordinates as `[u8; 32]` instead. An error the
+signing function returns is the call's error, `Error::Callback`.
+
+A publishable key cannot be revoked alone. Deleting the API key that minted them stops all of
+them within five minutes. The console's Usage page lists each publishable key, what it used and
+how often it was refused.
 
 ## Long texts
 
@@ -83,21 +196,23 @@ text is sent whole and the API refuses it with an `Error::InvalidRequest`.
 `Result<Vec<AnalyzeResult>, detoxify_sh::Error>`). Match a variant to handle one kind
 of problem:
 
-| Variant                     | When                                                                     |
-| --------------------------- | ------------------------------------------------------------------------ |
-| `Error::InvalidRequest`     | The text is empty or too long (`invalid_request`, `payload_too_large`).  |
-| `Error::Authentication`     | The API key was not accepted.                                            |
-| `Error::QuotaExceeded`      | The free plan's month, or the anonymous day, is used up. See `help_url`. |
-| `Error::AccountSuspended`   | Unpaid usage must be paid first. See `help_url`.                         |
-| `Error::RateLimit`          | Too many requests in a short time.                                       |
-| `Error::ServiceUnavailable` | The service could not answer right now.                                  |
-| `Error::Network`            | The API could not be reached, or did not answer in time.                 |
-| `Error::Api`                | Anything else, including codes newer than this client.                   |
+| Variant                     | When                                                                    |
+| --------------------------- | ----------------------------------------------------------------------- |
+| `Error::InvalidRequest`     | The text is empty or too long (`invalid_request`, `payload_too_large`). |
+| `Error::Authentication`     | The key was not accepted, or a publishable key has expired.             |
+| `Error::PermissionDenied`   | A publishable key used from an origin or device it is not locked to.    |
+| `Error::QuotaExceeded`      | The month, the anonymous day or a publishable key's units are used up.  |
+| `Error::AccountSuspended`   | Unpaid usage must be paid first. See `help_url`.                        |
+| `Error::RateLimit`          | Too many requests in a short time.                                      |
+| `Error::ServiceUnavailable` | The service could not answer right now.                                 |
+| `Error::Network`            | The API could not be reached, or did not answer in time.                |
+| `Error::Callback`           | Your own key function or device key signer returned an error.           |
+| `Error::Api`                | Anything else, including codes newer than this client.                  |
 
-Every variant but `Network` holds an `ApiError`. The `Error` itself answers:
+Every variant but `Network` and `Callback` holds an `ApiError`. The `Error` itself answers:
 
-- `code()`: the API's stable error code (`None` for a network error);
-- `status()`: the HTTP status;
+- `code()`: the API's stable error code (`None` for a network error or one of your own);
+- `status()`: the HTTP status (`None` when no response arrived);
 - `message()`: for people, and it may change;
 - `details()`: per-field problems, on `invalid_request`;
 - `help_url()`: where to subscribe, pay or sign up;
@@ -116,7 +231,8 @@ match detoxify.analyze(text).await {
 ```
 
 An answer that is not the API's (a proxy's error page, say) is `Error::Api` with the code
-`unexpected_response`. `Error` is `#[non_exhaustive]`, so a match needs a catch-all arm.
+`unexpected_response`, and a client used in a way its mode refuses is `Error::Api` with the code
+`invalid_configuration`. `Error` is `#[non_exhaustive]`, so a match needs a catch-all arm.
 
 ## Retries
 
@@ -151,7 +267,7 @@ For code without an async runtime, turn on the `blocking` feature:
 
 ```toml
 [dependencies]
-detoxify-sh = { version = "1.0.4", features = ["blocking"] }
+detoxify-sh = { version = "1.1.0", features = ["blocking"] }
 ```
 
 ```rust
@@ -159,5 +275,6 @@ let detoxify = detoxify_sh::blocking::Detoxify::from_env();
 let result = detoxify.analyze("You are a wonderful person")?;
 ```
 
-It takes the same builder settings, has the same two methods and behaves the same way. Like
+It takes the same builder settings, has the same methods and behaves the same way; its
+`publishable_key_fn` takes a plain function, `Fn() -> Result<String, E>`. Like
 `reqwest::blocking`, which it uses, it must not be created or used inside an async runtime.

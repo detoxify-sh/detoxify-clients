@@ -1,8 +1,8 @@
 name: detoxify_sh
 description: >-
-  Client for the Detoxify API: toxicity scores for any text, from one call. For server-side Dart,
-  such as Dart Frog and Shelf.
-version: 1.0.4
+  Client for the Detoxify API: toxicity scores for any text, from one call. For Flutter apps,
+  with a publishable key, and for server-side Dart, such as Dart Frog and Shelf.
+version: 1.1.0
 homepage: https://detoxify.sh
 repository: https://github.com/detoxify-sh/detoxify-clients
 documentation: https://detoxify.sh/docs/
@@ -11,6 +11,8 @@ topics:
   - moderation
   - api-client
 platforms:
+  android:
+  ios:
   linux:
   macos:
   windows:
@@ -20,4 +22,6 @@ environment:
 
 dev_dependencies:
   lints: ^5.0.0
+  # Signs the device proofs in the tests, as an app would. Not a dependency of the package.
+  pointycastle: ^3.9.1
   test: ^1.25.0

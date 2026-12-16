@@ -75,7 +75,7 @@ class TestSegments < Minitest::Test
   def recording(*outcomes, **options)
     client = DetoxifySh::Client.new(api_key: nil, **options)
     texts = []
-    client.define_singleton_method(:attempt) do |body|
+    client.define_singleton_method(:attempt) do |_path, body, _key, _read|
       texts << JSON.parse(body)["text"]
       outcomes[[texts.size - 1, outcomes.size - 1].min]
     end

@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using Xunit;
 
@@ -35,9 +36,20 @@ public sealed class ConformanceServer : IDisposable
 }
 
 /// <summary>
+/// The tests that set DETOXIFY_API_KEY. The environment is the whole process's, so they run one
+/// after another.
+/// </summary>
+[CollectionDefinition(Name)]
+public sealed class EnvironmentCollection
+{
+    public const string Name = "environment";
+}
+
+/// <summary>
 /// Plays every case in conformance/cases.json against this client. The rules for a runner
 /// are at the top of that file.
 /// </summary>
+[Collection(EnvironmentCollection.Name)]
 public sealed class ConformanceTests : IClassFixture<ConformanceServer>
 {
     private static readonly JsonElement All = JsonDocument.Parse(File.ReadAllText(Path.Combine(ConformanceServer.Directory, "cases.json"))).RootElement;
@@ -93,6 +105,16 @@ public sealed class ConformanceTests : IClassFixture<ConformanceServer>
         return text.ToString();
     }
 
+    /// <summary>A mint's <c>params</c>, as the options the client takes.</summary>
+    private static PublishableKeyOptions ParamsOf(JsonElement given) => new()
+    {
+        ExpiresIn = given.TryGetProperty("expiresIn", out var expiresIn) ? TimeSpan.FromSeconds(expiresIn.GetDouble()) : null,
+        AllowedOrigins = given.TryGetProperty("allowedOrigins", out var origins) ? origins.EnumerateArray().Select(origin => origin.GetString()!).ToList() : null,
+        DeviceKey = given.TryGetProperty("deviceKey", out var deviceKey) ? deviceKey.GetString() : null,
+        MaxUnits = given.TryGetProperty("maxUnits", out var maxUnits) ? maxUnits.GetInt64() : null,
+        Label = given.TryGetProperty("label", out var label) ? label.GetString() : null,
+    };
+
     [Fact]
     public void CarriesTheApisLongestText() => Assert.Equal(DetoxifyClient.MaxTextLength, All.GetProperty("maxTextLength").GetInt32());
 
@@ -106,50 +128,92 @@ public sealed class ConformanceTests : IClassFixture<ConformanceServer>
         var apiKey = All.GetProperty("apiKey").GetString()!;
         await Http.DeleteAsync($"{_server.Url}/_requests/{name}");
 
+        // Every key the case uses: none may appear in an error.
+        var keys = client.TryGetProperty("publishableKeys", out var listed) ? listed.EnumerateArray().Select(key => key.GetString()!).ToList() : null;
+        var secrets = new List<string> { apiKey };
+        if (client.TryGetProperty("publishableKey", out var fixedKey)) secrets.Add(fixedKey.GetString()!);
+        if (keys is not null) secrets.AddRange(keys);
+        var keyFetches = 0;
+        using var deviceKey = client.TryGetProperty("deviceKey", out var device) && device.GetBoolean() ? DeviceKey.Create() : null;
+
+        var delays = new List<double>();
+        var text = entry.TryGetProperty("text", out _) ? TextOf(entry) : "";
+        var method = entry.TryGetProperty("method", out var named) ? named.GetString() : "analyze";
+        IReadOnlyList<AnalyzeResult>? results = null;
+        PublishableKey? minted = null;
+        DetoxifyException? error = null;
+
+        // Making the client is part of the case: a setup the client refuses is its outcome.
+        DetoxifyClient? made = null;
         var saved = Environment.GetEnvironmentVariable("DETOXIFY_API_KEY");
         Environment.SetEnvironmentVariable("DETOXIFY_API_KEY", entry.TryGetProperty("env", out var env) && env.TryGetProperty("DETOXIFY_API_KEY", out var key) ? key.GetString() : null);
-        DetoxifyOptions options;
         try
         {
-            options = new DetoxifyOptions();
+            var options = new DetoxifyOptions
+            {
+                BaseUrl = entry.TryGetProperty("connect", out _) ? $"http://127.0.0.1:{ClosedPort()}" : $"{_server.Url}/case/{name}",
+            };
+            if (client.TryGetProperty("mode", out var mode)) options.Mode = mode.GetString() == "client" ? DetoxifyMode.Client : DetoxifyMode.Server;
+            if (client.TryGetProperty("apiKey", out var given)) options.ApiKey = given.GetString();
+            if (fixedKey.ValueKind == JsonValueKind.String) options.PublishableKey = fixedKey.GetString();
+            if (keys is not null) options.PublishableKeyProvider = _ => Task.FromResult(keys[Math.Min(keyFetches++, keys.Count - 1)]);
+            options.DeviceKey = deviceKey;
+            if (client.TryGetProperty("maxRetries", out var retries)) options.MaxRetries = retries.GetInt32();
+            if (client.TryGetProperty("timeoutMs", out var timeout)) options.Timeout = TimeSpan.FromMilliseconds(timeout.GetDouble());
+            if (client.TryGetProperty("splitLongTexts", out var split)) options.SplitLongTexts = split.GetBoolean();
+
+            made = new DetoxifyClient(options)
+            {
+                Delay = (delay, _) =>
+                {
+                    delays.Add(delay.TotalSeconds);
+                    return Task.CompletedTask;
+                },
+            };
+        }
+        catch (DetoxifyException caught)
+        {
+            error = caught;
         }
         finally
         {
+            // The environment is the whole process's, so it is changed only while the client reads it.
             Environment.SetEnvironmentVariable("DETOXIFY_API_KEY", saved);
         }
-        options.BaseUrl = entry.TryGetProperty("connect", out _) ? $"http://127.0.0.1:{ClosedPort()}" : $"{_server.Url}/case/{name}";
-        if (client.TryGetProperty("apiKey", out var given)) options.ApiKey = given.GetString();
-        if (client.TryGetProperty("maxRetries", out var retries)) options.MaxRetries = retries.GetInt32();
-        if (client.TryGetProperty("timeoutMs", out var timeout)) options.Timeout = TimeSpan.FromMilliseconds(timeout.GetDouble());
-        if (client.TryGetProperty("splitLongTexts", out var split)) options.SplitLongTexts = split.GetBoolean();
 
-        var delays = new List<double>();
-        using var detoxify = new DetoxifyClient(options)
-        {
-            Delay = (delay, _) =>
-            {
-                delays.Add(delay.TotalSeconds);
-                return Task.CompletedTask;
-            },
-        };
-
-        var text = TextOf(entry);
-        var bySegment = entry.TryGetProperty("method", out var method) && method.GetString() == "analyzeSegments";
-        IReadOnlyList<AnalyzeResult>? results = null;
-        DetoxifyException? error = null;
+        using var detoxify = made;
         try
         {
-            results = bySegment ? await detoxify.AnalyzeSegmentsAsync(text) : new[] { await detoxify.AnalyzeAsync(text) };
+            if (detoxify is null)
+            {
+                // Refused when it was made.
+            }
+            else if (method == "createPublishableKey") minted = await detoxify.CreatePublishableKeyAsync(ParamsOf(entry.GetProperty("params")));
+            else if (method == "analyzeSegments") results = await detoxify.AnalyzeSegmentsAsync(text);
+            else results = new[] { await detoxify.AnalyzeAsync(text) };
         }
         catch (DetoxifyException caught)
         {
             error = caught;
         }
 
-        if (expect.TryGetProperty("results", out var wantResults) || expect.TryGetProperty("result", out _))
+        if (expect.TryGetProperty("publishableKey", out var wantKey))
+        {
+            Assert.Null(error);
+            Assert.Equal(wantKey.GetProperty("id").GetString(), minted!.Id);
+            Assert.Equal(wantKey.GetProperty("key").GetString(), minted.Key);
+            Assert.Equal(wantKey.GetProperty("expiresAt").GetString(), minted.ExpiresAt);
+            Assert.Equal(
+                wantKey.GetProperty("allowedOrigins").ValueKind == JsonValueKind.Null ? null : wantKey.GetProperty("allowedOrigins").EnumerateArray().Select(origin => origin.GetString()!).ToList(),
+                minted.AllowedOrigins);
+            Assert.Equal(wantKey.GetProperty("deviceKey").GetString(), minted.DeviceKey);
+            Assert.Equal(wantKey.GetProperty("maxUnits").ValueKind == JsonValueKind.Null ? null : wantKey.GetProperty("maxUnits").GetInt64(), minted.MaxUnits);
+            Assert.Equal(wantKey.GetProperty("label").GetString(), minted.Label);
+        }
+        else if (expect.TryGetProperty("results", out var wantResults) || expect.TryGetProperty("result", out _))
         {
             // analyze's one result is compared as a list of one, so both methods are checked alike.
-            var wanted = bySegment ? wantResults.EnumerateArray().ToList() : new List<JsonElement> { expect.GetProperty("result") };
+            var wanted = method == "analyzeSegments" ? wantResults.EnumerateArray().ToList() : new List<JsonElement> { expect.GetProperty("result") };
             Assert.Null(error);
             Assert.Equal(wanted.Select(want => want.GetProperty("model").GetString()), results!.Select(result => result.Model));
             Assert.Equal(wanted.Select(ScoresOf), results!.Select(result => result.Scores));
@@ -175,7 +239,7 @@ public sealed class ConformanceTests : IClassFixture<ConformanceServer>
                     error.Details!.Select(detail => ((string?)detail.Path, (string?)detail.Message)));
             }
             if (want.TryGetProperty("message", out var message)) Assert.Equal(message.GetString(), error.Message);
-            Assert.DoesNotContain(apiKey, error.ToString());
+            Assert.All(secrets, secret => Assert.DoesNotContain(secret, error.ToString()));
         }
 
         var planned = expect.TryGetProperty("delays", out var plannedDelays) ? plannedDelays.EnumerateArray().ToList() : new List<JsonElement>();
@@ -195,20 +259,57 @@ public sealed class ConformanceTests : IClassFixture<ConformanceServer>
         var requests = JsonDocument.Parse(await Http.GetStringAsync($"{_server.Url}/_requests/{name}")).RootElement.EnumerateArray().ToList();
         if (expect.GetProperty("attempts").ValueKind != JsonValueKind.Null) Assert.Equal(expect.GetProperty("attempts").GetInt32(), requests.Count);
         var userAgent = new Regex(All.GetProperty("userAgent").GetString()!);
+        if (expect.TryGetProperty("keyFetches", out var fetches)) Assert.Equal(fetches.GetInt32(), keyFetches);
+        if (expect.TryGetProperty("authorizations", out var authorizations))
+        {
+            Assert.Equal(
+                authorizations.EnumerateArray().Select(header => header.GetString()),
+                requests.Select(request => request.GetProperty("headers").TryGetProperty("authorization", out var header) ? header.GetString() : null));
+        }
+
+        if (expect.TryGetProperty("deviceProofs", out var deviceProofs))
+        {
+            Assert.Equal(deviceProofs.GetInt32(), requests.Count);
+            var ids = new HashSet<string>();
+            foreach (var request in requests)
+            {
+                var proof = request.GetProperty("deviceProof");
+                Assert.Equal(JsonValueKind.Null, proof.GetProperty("problem").ValueKind);
+                Assert.True(proof.GetProperty("valid").GetBoolean());
+                Assert.Equal(deviceKey!.Thumbprint, proof.GetProperty("thumbprint").GetString());
+                Assert.True(ids.Add(proof.GetProperty("jti").GetString()!));
+            }
+        }
+        else
+        {
+            Assert.All(requests, request => Assert.False(request.GetProperty("headers").TryGetProperty("dpop", out _)));
+        }
+
         var texts = new List<string>();
         foreach (var request in requests)
         {
             var headers = request.GetProperty("headers");
             Assert.Equal("POST", request.GetProperty("method").GetString());
-            Assert.Equal("/v1/analyze", request.GetProperty("path").GetString());
+            Assert.Equal(method == "createPublishableKey" ? "/v1/publishable-keys" : "/v1/analyze", request.GetProperty("path").GetString());
             Assert.StartsWith("application/json", headers.GetProperty("content-type").GetString());
             Assert.Matches(userAgent, headers.GetProperty("user-agent").GetString());
             var body = JsonDocument.Parse(request.GetProperty("body").GetString()!).RootElement;
             Assert.Equal(JsonValueKind.Object, body.ValueKind);
+            if (method == "createPublishableKey")
+            {
+                var wantBody = expect.TryGetProperty("request", out var stated) && stated.TryGetProperty("body", out var statedBody) ? statedBody.GetRawText() : "{}";
+                // JsonNode's comparison, because JsonElement's own is newer than the oldest runtime these tests run on.
+                Assert.True(JsonNode.DeepEquals(JsonNode.Parse(wantBody), JsonNode.Parse(body.GetRawText())), $"body was {body.GetRawText()}");
+                continue;
+            }
             Assert.Equal(1, body.EnumerateObject().Count());
             texts.Add(body.GetProperty("text").GetString()!);
         }
-        if (expect.TryGetProperty("segments", out var segments))
+        if (method == "createPublishableKey")
+        {
+            // A mint has no text to compare.
+        }
+        else if (expect.TryGetProperty("segments", out var segments))
         {
             Assert.Equal(segments.EnumerateArray().Select(length => length.GetInt32()), texts.Select(segment => segment.Length));
             Assert.StartsWith(string.Concat(texts), text, StringComparison.Ordinal);

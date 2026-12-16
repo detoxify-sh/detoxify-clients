@@ -9,12 +9,15 @@ import 'dart:math';
 import 'package:detoxify_sh/detoxify_sh.dart';
 import 'package:test/test.dart';
 
+import 'device_keys.dart';
+
 /// Whether an exception is of the class a case names, by the class itself rather than its name,
 /// so a subclass of the wrong family cannot pass by being named alike.
 final Map<String, bool Function(Object)> _isA = {
   'DetoxifyException': (e) => e is DetoxifyException,
   'InvalidRequestException': (e) => e is InvalidRequestException,
   'AuthenticationException': (e) => e is AuthenticationException,
+  'PermissionDeniedException': (e) => e is PermissionDeniedException,
   'QuotaExceededException': (e) => e is QuotaExceededException,
   'AccountSuspendedException': (e) => e is AccountSuspendedException,
   'RateLimitException': (e) => e is RateLimitException,
@@ -70,7 +73,7 @@ void main() {
             .cast<String, String>();
         final timeoutMs = options['timeoutMs'] as int?;
         // A case's text: its `text`, then each of its `repeat` runs.
-        final text = (entry['text'] as String) +
+        final text = (entry['text'] as String? ?? '') +
             ((entry['repeat'] as List<Object?>?) ?? const [])
                 .cast<Map<String, Object?>>()
                 .map((run) => (run['unit'] as String) * (run['times'] as int))
@@ -79,39 +82,90 @@ void main() {
             method: 'DELETE');
 
         final delays = <double>[];
-        final client = Detoxify(
-          apiKey: options['apiKey'] as String?,
-          baseUrl: entry['connect'] == 'refused'
-              ? 'http://127.0.0.1:${await _closedPort()}'
-              : '$server/case/$name',
-          maxRetries: options['maxRetries'] as int? ?? 2,
-          timeout: timeoutMs == null
-              ? const Duration(seconds: 30)
-              : Duration(milliseconds: timeoutMs),
-          // The process's environment cannot be changed from Dart, so the case's is handed in.
-          environment: env,
-          splitLongTexts: options['splitLongTexts'] as bool? ?? true,
-          sleep: (delay) async => delays.add(delay.inMicroseconds / 1e6),
-        );
-        addTearDown(() => client.close(force: true));
+        final keys =
+            (options['publishableKeys'] as List<Object?>?)?.cast<String>();
+        var keyFetches = 0;
+        final deviceKey = options['deviceKey'] == true ? newDeviceKey() : null;
+        final params = (entry['params'] as Map<String, Object?>?) ?? const {};
+        final baseUrl = entry['connect'] == 'refused'
+            ? 'http://127.0.0.1:${await _closedPort()}'
+            : '$server/case/$name';
 
         Object? outcome;
         try {
-          outcome = entry['method'] == 'analyzeSegments'
-              ? [
-                  for (final result in await client.analyzeSegments(text))
-                    result.toJson()
-                ]
-              : (await client.analyze(text)).toJson();
+          // Making the client is part of the case: a setup the client refuses is its outcome.
+          final client = Detoxify(
+            // A case without a mode means server mode, except one that gives a publishable
+            // key: there the mode is left unsaid, for the client to work out.
+            mode: switch (options['mode']) {
+              'client' => DetoxifyMode.client,
+              'server' => DetoxifyMode.server,
+              _ => options['publishableKey'] != null || keys != null
+                  ? null
+                  : DetoxifyMode.server,
+            },
+            apiKey: options['apiKey'] as String?,
+            publishableKey: options['publishableKey'] as String?,
+            publishableKeyProvider: keys == null
+                ? null
+                : () async => keys[min(keyFetches++, keys.length - 1)],
+            deviceKey: deviceKey,
+            baseUrl: baseUrl,
+            maxRetries: options['maxRetries'] as int? ?? 2,
+            timeout: timeoutMs == null
+                ? const Duration(seconds: 30)
+                : Duration(milliseconds: timeoutMs),
+            // The process's environment cannot be changed from Dart, so the case's is handed in.
+            environment: env,
+            splitLongTexts: options['splitLongTexts'] as bool? ?? true,
+            sleep: (delay) async => delays.add(delay.inMicroseconds / 1e6),
+          );
+          addTearDown(() => client.close(force: true));
+
+          switch (entry['method']) {
+            case 'createPublishableKey':
+              final expiresIn = params['expiresIn'] as int?;
+              final minted = await client.createPublishableKey(
+                expiresIn:
+                    expiresIn == null ? null : Duration(seconds: expiresIn),
+                allowedOrigins: (params['allowedOrigins'] as List<Object?>?)
+                    ?.cast<String>(),
+                deviceKey: params['deviceKey'] as String?,
+                maxUnits: params['maxUnits'] as int?,
+                label: params['label'] as String?,
+              );
+              outcome = {
+                'id': minted.id,
+                'key': minted.key,
+                'expiresAt': minted.expiresAt,
+                'allowedOrigins': minted.allowedOrigins,
+                'deviceKey': minted.deviceKey,
+                'maxUnits': minted.maxUnits,
+                'label': minted.label,
+              };
+            case 'analyzeSegments':
+              outcome = [
+                for (final result in await client.analyzeSegments(text))
+                  result.toJson()
+              ];
+            default:
+              outcome = (await client.analyze(text)).toJson();
+          }
         } on DetoxifyException catch (error) {
           outcome = error;
         }
+        final secrets =
+            [apiKey, options['publishableKey'] as String?, ...?keys].nonNulls;
 
         // The outcome is reduced to what the case states, then compared whole.
         final expectedError = expected['error'] as Map<String, Object?>?;
         if (expectedError == null) {
           expect(outcome, isNot(isA<DetoxifyException>()), reason: '$outcome');
-          expect(outcome, equals(expected['results'] ?? expected['result']));
+          expect(
+              outcome,
+              equals(expected['results'] ??
+                  expected['publishableKey'] ??
+                  expected['result']));
         } else {
           expect(outcome, isA<DetoxifyException>(),
               reason: 'returned $outcome');
@@ -135,7 +189,8 @@ void main() {
                         {'path': detail.path, 'message': detail.message})
                     .toList(),
                 'retryAfter': error.retryAfter?.inSeconds,
-                'leaksKey': error.toString().contains(apiKey),
+                'leaksKey': secrets.any(
+                    (secret) => '$error ${error.message}'.contains(secret)),
               },
               equals({
                 ...expectedError,
@@ -171,10 +226,60 @@ void main() {
           expect(headersOf.firstOrNull?['authorization'],
               equals(request['authorization']));
         }
+        if (expected['keyFetches'] != null) {
+          expect(keyFetches, expected['keyFetches']);
+        }
+        if (expected['authorizations'] != null) {
+          expect([for (final headers in headersOf) headers['authorization']],
+              equals(expected['authorizations']));
+        }
+        final proofs = [for (final r in requests) r['deviceProof']];
+        final deviceProofs = expected['deviceProofs'] as int?;
+        if (deviceProofs == null) {
+          expect([for (final headers in headersOf) headers['dpop']],
+              everyElement(isNull));
+        } else {
+          expect(
+              proofs,
+              equals([
+                for (var i = 0; i < deviceProofs; i++)
+                  {
+                    'valid': true,
+                    'problem': null,
+                    'thumbprint': deviceKey!.thumbprint,
+                    'jti': isA<String>(),
+                  }
+              ]));
+          expect({
+            for (final proof in proofs) (proof as Map<String, Object?>)['jti']
+          }, hasLength(deviceProofs));
+        }
         final sent = [
           for (final recorded in requests)
             jsonDecode(recorded['body'] as String) as Map<String, Object?>
         ];
+        if (entry['method'] == 'createPublishableKey') {
+          for (final (index, recorded) in requests.indexed) {
+            final headers = headersOf[index];
+            expect(
+                {
+                  'method': recorded['method'],
+                  'path': recorded['path'],
+                  'json': RegExp('^application/json')
+                      .hasMatch('${headers['content-type']}'),
+                  'userAgent': userAgent.hasMatch('${headers['user-agent']}'),
+                  'body': sent[index],
+                },
+                equals({
+                  'method': 'POST',
+                  'path': '/v1/publishable-keys',
+                  'json': true,
+                  'userAgent': true,
+                  'body': request?['body'] ?? const <String, Object?>{},
+                }));
+          }
+          return;
+        }
         // With segments listed, each request carries one of them, checked below; otherwise
         // every request carries the case's text.
         final segments = (expected['segments'] as List<Object?>?)?.cast<int>();

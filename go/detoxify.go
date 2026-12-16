@@ -13,6 +13,16 @@
 //
 // A text longer than one request takes (MaxTextLength) is sent in segments (see
 // WithSplitLongTexts and AnalyzeSegments).
+//
+// In an app on someone's device, never use your API key. Your server mints a short-lived
+// publishable key (CreatePublishableKey), and the app uses that:
+//
+//	client := detoxify.New(
+//		detoxify.WithPublishableKeyFunc(fetchKeyFromYourServer),
+//	)
+//
+// A client given a publishable key is in client mode without being told; WithMode is there to
+// say otherwise.
 package detoxify
 
 import (
@@ -28,6 +38,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -65,8 +76,20 @@ type AnalyzeResult struct {
 
 // Client calls the Detoxify API. Make one with New.
 type Client struct {
-	baseURL    string
-	apiKey     string
+	mode Mode
+	// A setting New refused. New returns no error, so every call returns this one instead,
+	// before anything is sent.
+	configErr error
+	baseURL   string
+	apiKey    string
+	// Client mode: how to get a publishable key, and what signs each request.
+	keyFunc   PublishableKeyFunc
+	deviceKey *DeviceKey
+	// keyMu guards the publishable key in use and the fetch of the next one.
+	keyMu          sync.Mutex
+	publishableKey string
+	keyFetch       *keyFetch
+
 	timeout    time.Duration
 	maxRetries int
 	splitLong  bool
@@ -81,20 +104,25 @@ type Client struct {
 type Option func(*settings)
 
 type settings struct {
-	apiKey     *string
-	baseURL    string
-	timeout    time.Duration
-	maxRetries int
-	splitLong  bool
-	cache      *CacheOptions
-	httpClient *http.Client
-	sleep      func(context.Context, time.Duration) error
-	now        func() time.Time
+	mode           Mode
+	apiKey         *string
+	publishableKey string
+	keyFunc        PublishableKeyFunc
+	deviceKey      *DeviceKey
+	baseURL        string
+	timeout        time.Duration
+	maxRetries     int
+	splitLong      bool
+	cache          *CacheOptions
+	httpClient     *http.Client
+	sleep          func(context.Context, time.Duration) error
+	now            func() time.Time
 }
 
-// WithAPIKey sets the API key (dtx_…). Without this option the key is read from the
-// DETOXIFY_API_KEY environment variable. An empty key calls without one, whatever the
-// environment holds; calls without a key get the small anonymous allowance.
+// WithAPIKey sets the API key (dtx_…), in server mode. Without this option the key is read
+// from the DETOXIFY_API_KEY environment variable. An empty key calls without one, whatever
+// the environment holds; calls without a key get the small anonymous allowance. In client
+// mode an API key is refused (see WithMode).
 func WithAPIKey(key string) Option {
 	return func(s *settings) { s.apiKey = &key }
 }
@@ -157,6 +185,12 @@ func withNow(now func() time.Time) Option {
 // New returns a Client. It panics on a setting that cannot work (a negative MaxRetries, a
 // timeout that is not positive, a negative cache size), as those are mistakes in the code
 // calling it rather than conditions to handle.
+//
+// A key in the wrong place is not a panic, because keys come from configuration that is
+// often right on one machine and wrong on the next: an API key in client mode, or a
+// publishable key in server mode. The client is still
+// returned, and every call on it returns an *Error with the code "invalid_configuration"
+// before anything is sent.
 func New(options ...Option) *Client {
 	s := settings{
 		baseURL:    DefaultBaseURL,
@@ -184,13 +218,17 @@ func New(options ...Option) *Client {
 		s.httpClient = http.DefaultClient
 	}
 
-	apiKey := os.Getenv("DETOXIFY_API_KEY")
-	if s.apiKey != nil {
-		apiKey = *s.apiKey
+	// No mode given: a publishable key, a way to fetch one or a device key means client mode.
+	if s.mode == "" {
+		s.mode = ModeServer
+		if s.publishableKey != "" || s.keyFunc != nil || s.deviceKey != nil {
+			s.mode = ModeClient
+		}
 	}
+
 	client := &Client{
+		mode:       s.mode,
 		baseURL:    strings.TrimRight(s.baseURL, "/"),
-		apiKey:     apiKey,
 		timeout:    s.timeout,
 		maxRetries: s.maxRetries,
 		splitLong:  s.splitLong,
@@ -206,6 +244,46 @@ func New(options ...Option) *Client {
 			maxAge = DefaultCacheMaxAge
 		}
 		client.cache = newLRU[string, AnalyzeResult](s.cache.MaxSize, maxAge, s.now)
+	}
+
+	switch s.mode {
+	case ModeClient:
+		// The environment is not read at all: an app may have been built or started with a
+		// server's variable set.
+		switch {
+		case s.apiKey != nil && *s.apiKey != "":
+			client.configErr = configurationError(
+				"An API key must not be used in client mode: anyone using the app could read it. " +
+					"Mint a publishable key on your server (CreatePublishableKey) and give it " +
+					"with WithPublishableKey or WithPublishableKeyFunc.")
+		case s.publishableKey != "":
+			if err := checkPublishableKey(s.publishableKey); err != nil {
+				client.configErr = err
+				break
+			}
+			client.publishableKey = s.publishableKey
+		}
+		client.keyFunc = s.keyFunc
+		client.deviceKey = s.deviceKey
+	case ModeServer:
+		apiKey := os.Getenv("DETOXIFY_API_KEY")
+		if s.apiKey != nil {
+			apiKey = *s.apiKey
+		}
+		switch {
+		case strings.HasPrefix(apiKey, publishableKeyPrefix):
+			client.configErr = configurationError(
+				"A publishable key is for client mode: give it with WithPublishableKey, " +
+					"not as the API key.")
+		case s.publishableKey != "" || s.keyFunc != nil || s.deviceKey != nil:
+			client.configErr = configurationError(
+				"WithPublishableKey, WithPublishableKeyFunc and WithDeviceKey are for client " +
+					"mode: drop WithMode(ModeServer).")
+		default:
+			client.apiKey = apiKey
+		}
+	default:
+		client.configErr = configurationError("The mode must be ModeServer or ModeClient.")
 	}
 	return client
 }
@@ -240,6 +318,9 @@ func (c *Client) Analyze(ctx context.Context, text string) (*AnalyzeResult, erro
 // WithSplitLongTexts is off). Segments are sent one after another; the first error is
 // returned, with no results, and nothing more is sent. Errors and ctx are as for Analyze.
 func (c *Client) AnalyzeSegments(ctx context.Context, text string) ([]AnalyzeResult, error) {
+	if c.configErr != nil {
+		return nil, c.configErr
+	}
 	segments := []string{text}
 	if c.splitLong {
 		segments = segmentsOf(text, MaxTextLength)
@@ -271,17 +352,54 @@ func (c *Client) analyzeOne(ctx context.Context, text string) (*AnalyzeResult, e
 	if err != nil {
 		return nil, err
 	}
+	result, err := call(ctx, c, "/v1/analyze", body, readResult)
+	if err != nil {
+		return nil, err
+	}
+	if c.cache != nil {
+		c.cache.set(text, *result)
+	}
+	return result, nil
+}
 
-	for retry := 0; ; retry++ {
-		result, failure, retryable := c.attempt(ctx, body)
-		if result != nil {
-			if c.cache != nil {
-				c.cache.set(text, *result)
+// call makes one call to the API: its attempts, the waits between them, and one change of
+// publishable key. It is a function because a method cannot have a type parameter.
+func call[T any](
+	ctx context.Context, c *Client, path string, body []byte, read func([]byte) *T,
+) (*T, error) {
+	address := c.baseURL + path
+	refreshed := false
+	for retry := 0; ; {
+		credential, err := c.credential(ctx)
+		if err != nil {
+			return nil, err
+		}
+		proof := ""
+		if credential != "" && c.deviceKey != nil {
+			// A new proof for each attempt, retries included. Signed before the attempt's
+			// timer starts: it is ours to do, not the API's to answer.
+			proof, err = c.deviceKey.proof(http.MethodPost, address, credential, c.now())
+			if err != nil {
+				return nil, fmt.Errorf("detoxify: signing the request with the device key: %w", err)
 			}
+		}
+
+		result, failure, retryable := attempt(ctx, c, address, body, credential, proof, read)
+		if result != nil {
 			return result, nil
 		}
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
+		}
+		// An expired publishable key is not a failure to wait out: get another and send the
+		// request again at once. Once for each call, so a server handing out dead keys ends in
+		// its error, not in a loop.
+		if failure.Code == "publishable_key_expired" && c.keyFunc != nil && credential != "" && !refreshed {
+			refreshed = true
+			if err := c.replaceKey(ctx, credential); err != nil {
+				return nil, err
+			}
+			continue
 		}
 		if !retryable || retry >= c.maxRetries {
 			return nil, errorFor(failure)
@@ -295,19 +413,23 @@ func (c *Client) analyzeOne(ctx context.Context, text string) (*AnalyzeResult, e
 		if err := c.sleep(ctx, min(wait, maxRetryAfter)); err != nil {
 			return nil, err
 		}
+		retry++
 	}
 }
 
 // attempt makes one request. It returns the result, or the error and whether a retry may
 // succeed.
-func (c *Client) attempt(ctx context.Context, body []byte) (*AnalyzeResult, *Error, bool) {
+func attempt[T any](
+	ctx context.Context, c *Client, address string, body []byte, credential, proof string,
+	read func([]byte) *T,
+) (*T, *Error, bool) {
 	// The timeout covers reading the body too, so a server that sends headers and then stalls
 	// is still cut off.
 	attemptCtx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
 
 	request, err := http.NewRequestWithContext(
-		attemptCtx, http.MethodPost, c.baseURL+"/v1/analyze", bytes.NewReader(body))
+		attemptCtx, http.MethodPost, address, bytes.NewReader(body))
 	if err != nil {
 		// A base URL that cannot be parsed is the caller's mistake and fails the same way
 		// every time.
@@ -316,8 +438,11 @@ func (c *Client) attempt(ctx context.Context, body []byte) (*AnalyzeResult, *Err
 	request.Header.Set("Accept", "application/json")
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("User-Agent", c.userAgent)
-	if c.apiKey != "" {
-		request.Header.Set("Authorization", "Bearer "+c.apiKey)
+	if credential != "" {
+		request.Header.Set("Authorization", "Bearer "+credential)
+	}
+	if proof != "" {
+		request.Header.Set("DPoP", proof)
 	}
 
 	response, err := c.httpClient.Do(request)
@@ -338,7 +463,7 @@ func (c *Client) attempt(ctx context.Context, body []byte) (*AnalyzeResult, *Err
 	retryAfter, retryAfterGiven := parseRetryAfter(response.Header.Get("Retry-After"), c.now())
 
 	if status == http.StatusOK {
-		if result := readResult(raw); result != nil {
+		if result := read(raw); result != nil {
 			return result, nil, false
 		}
 		return nil, unexpected(status, retryAfter, retryAfterGiven), false

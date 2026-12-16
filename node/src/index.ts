@@ -3,9 +3,14 @@ export {
   Detoxify,
   type AnalyzeOptions,
   type AnalyzeResult,
+  type CreatePublishableKeyOptions,
   type DetoxifyOptions,
+  type Mode,
+  type PublishableKey,
+  type PublishableKeyProvider,
   type Scores,
 } from "./client.js";
+export { createDeviceKey, deviceKeyFrom, type DeviceKey, type DeviceKeyPair } from "./device.js";
 export { MAX_TEXT_LENGTH } from "./segments.js";
 export { DEFAULT_CACHE_MAX_AGE_MS, DEFAULT_CACHE_MAX_SIZE, type CacheOptions } from "./lru.js";
 export {
@@ -14,6 +19,7 @@ export {
   DetoxifyError,
   InvalidRequestError,
   NetworkError,
+  PermissionDeniedError,
   QuotaExceededError,
   RateLimitError,
   ServiceUnavailableError,

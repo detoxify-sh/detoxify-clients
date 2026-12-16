@@ -6,6 +6,8 @@ namespace DetoxifySh\Tests;
 
 use DetoxifySh\CacheOptions;
 use DetoxifySh\Client;
+use DetoxifySh\Exception\AuthenticationException;
+use DetoxifySh\Exception\DetoxifyException;
 use DetoxifySh\Exception\InvalidRequestException;
 use PHPUnit\Framework\TestCase;
 
@@ -219,5 +221,250 @@ final class ClientTest extends TestCase
         } catch (\InvalidArgumentException) {
         }
         self::assertSame([], self::textsSent('success'));
+    }
+
+    /** @return list<string|null> The Authorization header of each request the server was sent for the case. */
+    private static function authorizationsSent(string $case): array
+    {
+        $requests = json_decode(self::control('GET', $case), true);
+
+        return array_map(
+            static fn (array $request): ?string => $request['headers']['authorization'] ?? null,
+            is_array($requests) ? $requests : [],
+        );
+    }
+
+    /** The error making a client, or calling it, ends in. */
+    private static function refusal(\Closure $make): DetoxifyException
+    {
+        try {
+            $make();
+        } catch (DetoxifyException $error) {
+            return $error;
+        }
+        self::fail('expected an error');
+    }
+
+    public function testIsInServerModeUnlessAskedAndRefusesAModeItDoesNotKnow(): void
+    {
+        self::assertSame('server', (new Client(null))->mode);
+        self::assertSame(Client::MODE_CLIENT, (new Client(mode: 'client'))->mode);
+        self::assertSame('invalid_configuration', self::refusal(static fn () => new Client(null, mode: 'browser'))->errorCode);
+    }
+
+    public function testClientModeNeverReadsTheEnvironmentAndRefusesAnApiKey(): void
+    {
+        $saved = getenv('DETOXIFY_API_KEY');
+        putenv('DETOXIFY_API_KEY=dtx_from_env');
+        try {
+            self::control('DELETE', 'success');
+            $base = \conformanceServerUrl() . '/case/success';
+            (new Client(baseUrl: $base, mode: 'client', publishableKey: 'dtxp_device'))->analyze('hi');
+            (new Client(baseUrl: $base, mode: 'client'))->analyze('hello');
+            self::assertSame(['Bearer dtxp_device', null], self::authorizationsSent('success'));
+
+            $error = self::refusal(static fn () => new Client('dtx_secret', mode: 'client'));
+            self::assertSame('invalid_configuration', $error->errorCode);
+            self::assertNull($error->status);
+        } finally {
+            $saved === false ? putenv('DETOXIFY_API_KEY') : putenv("DETOXIFY_API_KEY={$saved}");
+        }
+    }
+
+    public function testRefusesAnApiKeyFromTheEnvironmentThatIsAPublishableKey(): void
+    {
+        $saved = getenv('DETOXIFY_API_KEY');
+        putenv('DETOXIFY_API_KEY=dtxp_misplaced');
+        try {
+            self::assertSame('invalid_configuration', self::refusal(static fn () => new Client())->errorCode);
+        } finally {
+            $saved === false ? putenv('DETOXIFY_API_KEY') : putenv("DETOXIFY_API_KEY={$saved}");
+        }
+    }
+
+    public function testServerModeRefusesAPublishableKeyOrAWayToFetchOne(): void
+    {
+        foreach (['dtxp_k', static fn (): string => 'dtxp_k'] as $given) {
+            $error = self::refusal(static fn () => new Client('dtx_k', mode: 'server', publishableKey: $given));
+            self::assertSame('invalid_configuration', $error->errorCode);
+            $error = self::refusal(static fn () => new Client(mode: 'server', publishableKey: $given));
+            self::assertSame('invalid_configuration', $error->errorCode);
+        }
+    }
+
+    public function testAPublishableKeyOrAWayToFetchOneMeansClientMode(): void
+    {
+        $saved = getenv('DETOXIFY_API_KEY');
+        putenv('DETOXIFY_API_KEY=dtx_from_env');
+        try {
+            self::control('DELETE', 'success');
+            $base = \conformanceServerUrl() . '/case/success';
+            foreach (['dtxp_k', static fn (): string => 'dtxp_k'] as $given) {
+                $client = new Client(baseUrl: $base, cache: false, publishableKey: $given);
+                self::assertSame(Client::MODE_CLIENT, $client->mode);
+                $client->analyze('hi');
+                // Client mode, so an API key given beside it is refused.
+                $error = self::refusal(static fn () => new Client('dtx_k', publishableKey: $given));
+                self::assertSame('invalid_configuration', $error->errorCode);
+            }
+            self::assertSame(['Bearer dtxp_k', 'Bearer dtxp_k'], self::authorizationsSent('success'));
+            self::assertSame(Client::MODE_SERVER, (new Client())->mode);
+        } finally {
+            $saved === false ? putenv('DETOXIFY_API_KEY') : putenv("DETOXIFY_API_KEY={$saved}");
+        }
+    }
+
+    public function testNeverPutsARefusedKeyInTheErrorOrItsStackTrace(): void
+    {
+        $makes = [
+            static fn () => new Client('dtx_secret_value', mode: 'client'),
+            static fn () => new Client(mode: 'client', publishableKey: 'dtx_secret_value'),
+            static fn () => new Client('dtxp_secret_value'),
+            static fn () => (new Client(mode: 'client', publishableKey: static fn (): string => 'dtx_secret_value'))
+                ->analyze('hi'),
+        ];
+        foreach ($makes as $make) {
+            $error = self::refusal($make);
+            self::assertStringNotContainsString('secret_value', (string) $error);
+            foreach (ConformanceTest::stringArguments($error) as $argument) {
+                self::assertStringNotContainsString('secret_value', $argument);
+            }
+        }
+    }
+
+    public function testAnApiErrorsStackTraceDoesNotHoldTheKeyThatWasSent(): void
+    {
+        self::control('DELETE', 'error_invalid_request');
+        $client = new Client('dtx_secret_value', \conformanceServerUrl() . '/case/error_invalid_request');
+        $error = self::refusal(static fn () => $client->analyze('hi'));
+
+        self::assertInstanceOf(InvalidRequestException::class, $error);
+        self::assertSame(['Bearer dtx_secret_value'], self::authorizationsSent('error_invalid_request'));
+        foreach (ConformanceTest::stringArguments($error) as $argument) {
+            self::assertStringNotContainsString('secret_value', $argument);
+        }
+    }
+
+    public function testFetchesAKeyOnceAndKeepsItForLaterCalls(): void
+    {
+        self::control('DELETE', 'success');
+        $fetches = 0;
+        $client = new Client(
+            baseUrl: \conformanceServerUrl() . '/case/success',
+            cache: false,
+            mode: 'client',
+            publishableKey: static function () use (&$fetches): string {
+                $fetches++;
+
+                return "dtxp_{$fetches}";
+            },
+        );
+        self::assertSame(0, $fetches);
+        foreach (['a', 'b', 'c'] as $text) {
+            $client->analyze($text);
+        }
+
+        self::assertSame(1, $fetches);
+        self::assertSame(array_fill(0, 3, 'Bearer dtxp_1'), self::authorizationsSent('success'));
+    }
+
+    public function testRefusesAnApiKeyItsKeyFunctionReturnsWithoutSendingIt(): void
+    {
+        self::control('DELETE', 'success');
+        $client = new Client(
+            baseUrl: \conformanceServerUrl() . '/case/success',
+            mode: 'client',
+            publishableKey: static fn (): string => 'dtx_leaked_from_the_server',
+        );
+        $error = self::refusal(static fn () => $client->analyze('hi'));
+
+        self::assertSame('invalid_configuration', $error->errorCode);
+        self::assertStringNotContainsString('leaked', (string) $error);
+        self::assertSame([], self::authorizationsSent('success'));
+    }
+
+    public function testPassesOnWhatItsKeyFunctionThrowsAndAsksAgainNextTime(): void
+    {
+        $fail = true;
+        $client = new Client(
+            baseUrl: \conformanceServerUrl() . '/case/success',
+            mode: 'client',
+            publishableKey: static function () use (&$fail): string {
+                if ($fail) {
+                    throw new \RuntimeException('your server said no');
+                }
+
+                return 'dtxp_ok';
+            },
+        );
+        try {
+            $client->analyze('hi');
+            self::fail('expected an error');
+        } catch (\RuntimeException $error) {
+            self::assertSame('your server said no', $error->getMessage());
+            self::assertNotInstanceOf(DetoxifyException::class, $error);
+        }
+        $fail = false;
+        self::assertSame('original', $client->analyze('hi')->model);
+    }
+
+    public function testAFailedRefreshDoesNotLeaveTheExpiredKeyInUse(): void
+    {
+        self::control('DELETE', 'client_mode_fixed_key_expired');
+        $fetches = 0;
+        $client = new Client(
+            baseUrl: \conformanceServerUrl() . '/case/client_mode_fixed_key_expired',
+            mode: 'client',
+            publishableKey: static function () use (&$fetches): string {
+                if (++$fetches === 2) {
+                    throw new \RuntimeException('your server said no');
+                }
+
+                return "dtxp_{$fetches}";
+            },
+        );
+        try {
+            $client->analyze('hi');
+            self::fail('expected an error');
+        } catch (\RuntimeException $error) {
+            self::assertSame('your server said no', $error->getMessage());
+        }
+        self::refusal(static fn () => $client->analyze('hi'));
+
+        // The second call asked for a key of its own instead of sending the dead one again.
+        self::assertSame(4, $fetches);
+        self::assertSame(
+            ['Bearer dtxp_1', 'Bearer dtxp_3', 'Bearer dtxp_4'],
+            self::authorizationsSent('client_mode_fixed_key_expired'),
+        );
+    }
+
+    public function testRaisesAnExpiredFixedKeyAsAnAuthenticationException(): void
+    {
+        $client = new Client(
+            baseUrl: \conformanceServerUrl() . '/case/client_mode_fixed_key_expired',
+            mode: 'client',
+            publishableKey: 'dtxp_fixed',
+        );
+        $error = self::refusal(static fn () => $client->analyze('hi'));
+
+        self::assertInstanceOf(AuthenticationException::class, $error);
+        self::assertSame('publishable_key_expired', $error->errorCode);
+    }
+
+    public function testMintingIsNeverCachedAndPassesADeviceKeysThumbprintThrough(): void
+    {
+        self::control('DELETE', 'mint_publishable_key');
+        $client = new Client('dtx_k', \conformanceServerUrl() . '/case/mint_publishable_key');
+        $thumbprint = '0ZcOCORZNYy-DWpqq30jZyJGHTN0d2HglBV3uiguA4I';
+        $first = $client->createPublishableKey(deviceKey: $thumbprint);
+        $client->createPublishableKey(deviceKey: $thumbprint);
+
+        self::assertSame($thumbprint, $first->deviceKey);
+        $requests = json_decode(self::control('GET', 'mint_publishable_key'), true);
+        self::assertSame(
+            [['device_key' => $thumbprint], ['device_key' => $thumbprint]],
+            array_map(static fn (array $request) => json_decode($request['body'], true), $requests),
+        );
     }
 }

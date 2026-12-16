@@ -28,6 +28,7 @@ With CommonJS: `const { Detoxify } = require("detoxify-sh");`.
 
 ```js
 new Detoxify({
+  mode: "server", // or "client"; see In a browser or an app
   apiKey: "dtx_…", // default: process.env.DETOXIFY_API_KEY; null calls without a key
   baseUrl: "https://api.detoxify.sh", // the default
   timeoutMs: 30_000, // per attempt
@@ -38,10 +39,86 @@ new Detoxify({
 ```
 
 Get an API key from the [console](https://console.detoxify.sh/keys/). Without one, calls are
-anonymous and limited to a few a day. Keep the key on your server: this client is for server-side
-code, not for browsers.
+anonymous and limited to a few a day. Keep the key on your server. In a browser or an app, use a
+publishable key instead: see the next section.
 
 `analyze(text, { signal })` accepts an `AbortSignal`, which also cancels any wait before a retry.
+
+## In a browser or an app
+
+Your API key must never be in a page or an app, where anyone can read it. Your server mints a
+short-lived **publishable key** with it, and the page or app calls the API directly with that.
+What the publishable key uses counts against your account exactly as your own calls do.
+
+On your server:
+
+```js
+import { Detoxify } from "detoxify-sh";
+
+const detoxify = new Detoxify(); // reads DETOXIFY_API_KEY
+
+// In a route only your signed-in users can reach:
+const { key } = await detoxify.createPublishableKey({
+  expiresIn: 600, // seconds; default 3600, at most 86400
+  allowedOrigins: ["https://app.example.com"], // only pages of yours may use it
+  maxUnits: 200, // the most it may use
+  label: session.id, // shown beside its usage in the console; no personal data
+});
+
+response.send(key);
+```
+
+In the page or app:
+
+```js
+import { Detoxify } from "detoxify-sh";
+
+const detoxify = new Detoxify({
+  publishableKey: () => fetch("/detoxify-key").then((response) => response.text()),
+});
+
+const { scores } = await detoxify.analyze(comment);
+```
+
+Given a function, the client fetches a key when it first needs one and again when the API says
+the key has expired, then repeats the request. Given a string, an expired key is an
+`AuthenticationError` (`publishable_key_expired`).
+
+In client mode the client protects you from the mistake that matters. It never reads
+`DETOXIFY_API_KEY`, it refuses an API key wherever one is given to it (an error with code
+`invalid_configuration`, before anything is sent), and it cannot mint. In server mode it refuses a
+publishable key the same way.
+
+You do not have to ask for client mode: a client given a publishable key or a device key is in
+it, and so is any client in a browser or in React Native. Everywhere else the default is server
+mode. `mode: "server"` or `mode: "client"` says otherwise.
+
+What each lock does:
+
+- `expiresIn` always applies. Keep it short and let the client fetch a new key.
+- `allowedOrigins` stops other websites using the key: browsers say which page is calling and a
+  page cannot change that. A program can claim any origin, so it does not stop a determined
+  copier; the expiry and `maxUnits` limit what one gets.
+- `maxUnits` caps what one key can use.
+- `deviceKey` locks the key to one device, and does stop a copier:
+
+```js
+import { createDeviceKey, Detoxify } from "detoxify-sh";
+
+const device = await createDeviceKey(); // keep device.keyPair in IndexedDB to reuse it
+const key = await fetch(`/detoxify-key?device=${device.thumbprint}`).then((r) => r.text());
+// on your server: createPublishableKey({ deviceKey: thumbprintFromTheRequest })
+
+const detoxify = new Detoxify({ publishableKey: key, deviceKey: device });
+```
+
+The device's private key cannot be read out, even by your own page, and each request is signed
+with it (a `DPoP` header), so a copy of the publishable key is useless anywhere else. Device keys
+need Web Crypto: any current browser on an https page, or Node 20.
+
+A publishable key cannot be revoked alone. Deleting the API key that minted them stops all of
+them within five minutes. The console's Usage page lists each publishable key, what it used and
+how often it was refused.
 
 ## Long texts
 
@@ -80,8 +157,9 @@ Catch a subclass to handle one kind of problem:
 | Class                     | When                                                                    |
 | ------------------------- | ----------------------------------------------------------------------- |
 | `InvalidRequestError`     | The text is empty or too long (`invalid_request`, `payload_too_large`). |
-| `AuthenticationError`     | The API key was not accepted.                                           |
-| `QuotaExceededError`      | The free plan's month, or the anonymous day, is used up. See `helpUrl`. |
+| `AuthenticationError`     | The key was not accepted, or a publishable key has expired.             |
+| `PermissionDeniedError`   | A publishable key used from an origin or device it is not locked to.    |
+| `QuotaExceededError`      | The month, the anonymous day or a publishable key's units are used up.  |
 | `AccountSuspendedError`   | Unpaid usage must be paid first. See `helpUrl`.                         |
 | `RateLimitError`          | Too many requests in a short time.                                      |
 | `ServiceUnavailableError` | The service could not answer right now.                                 |

@@ -7,10 +7,15 @@ use std::marker::PhantomData;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue, USER_AGENT};
+use reqwest::header::{
+    ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, USER_AGENT,
+};
+use serde::de::DeserializeOwned;
 use serde_json::Value;
 
+use crate::device::DeviceKey;
 use crate::error::{ApiError, Error, ErrorDetail, NetworkError};
+use crate::keys::Mode;
 use crate::lru::LruMap;
 use crate::segments::{MAX_TEXT_LENGTH, segments_of};
 use crate::{AnalyzeResult, Detoxify};
@@ -86,7 +91,22 @@ pub enum BuildError {
     /// The HTTP client could not be created (its TLS setup failed).
     #[error("the HTTP client could not be created")]
     Http(#[source] reqwest::Error),
+    /// The settings do not fit the client's mode: an API key in client mode, a publishable key
+    /// in server mode, or one kind of key where the other goes. The key is not repeated.
+    #[error("{0}")]
+    InvalidConfiguration(String),
 }
+
+impl From<BuildError> for Error {
+    /// A client that could not be built, as the error a call would give: [`Error::Api`] with
+    /// the code `invalid_configuration` and no status.
+    fn from(error: BuildError) -> Self {
+        Error::configuration(error.to_string())
+    }
+}
+
+const API_KEY_PREFIX: &str = "dtx_";
+const PUBLISHABLE_KEY_PREFIX: &str = "dtxp_";
 
 pub(crate) type Clock = Arc<dyn Fn() -> Instant + Send + Sync>;
 
@@ -115,7 +135,13 @@ enum Key {
 /// ```
 #[must_use]
 pub struct Builder<C = Detoxify> {
+    mode: Option<Mode>,
     key: Key,
+    publishable_key: Option<String>,
+    device_key: Option<DeviceKey>,
+    pub(crate) key_fn: Option<crate::client::KeyFn>,
+    #[cfg(feature = "blocking")]
+    pub(crate) blocking_key_fn: Option<crate::blocking::KeyFn>,
     base_url: String,
     timeout: Duration,
     max_retries: u32,
@@ -131,7 +157,13 @@ pub struct Builder<C = Detoxify> {
 impl<C> Builder<C> {
     pub(crate) fn new() -> Self {
         Self {
+            mode: None,
             key: Key::FromEnvironment,
+            publishable_key: None,
+            device_key: None,
+            key_fn: None,
+            #[cfg(feature = "blocking")]
+            blocking_key_fn: None,
             base_url: DEFAULT_BASE_URL.to_string(),
             timeout: DEFAULT_TIMEOUT,
             max_retries: DEFAULT_MAX_RETRIES,
@@ -145,8 +177,36 @@ impl<C> Builder<C> {
         }
     }
 
-    /// Your API key (`dtx_…`). Without this, the `DETOXIFY_API_KEY` environment variable is
-    /// used, read when the client is built. An empty key is the same as none.
+    /// Where the client runs: [`Mode::Server`] or [`Mode::Client`], for an app on someone's
+    /// device. In client mode the credential is a publishable key
+    /// ([`publishable_key`](Self::publishable_key) or `publishable_key_fn`), and the client
+    /// refuses an API key instead of using one where it could leak.
+    ///
+    /// Without this, a client given a publishable key, a way to fetch one or a device key is
+    /// in client mode, and any other is in server mode. Saying the mode is for saying
+    /// otherwise: a publishable key given to [`Mode::Server`] is refused.
+    pub fn mode(mut self, mode: Mode) -> Self {
+        self.mode = Some(mode);
+        self
+    }
+
+    /// Client mode. A publishable key (`dtxp_…`) from your server. With no way to fetch
+    /// another (`publishable_key_fn`), its expiry is the call's error. Given together with
+    /// one, it is the key used until it expires.
+    pub fn publishable_key(mut self, key: impl Into<String>) -> Self {
+        self.publishable_key = Some(key.into());
+        self
+    }
+
+    /// Client mode. The device key the publishable key is locked to; each request is then
+    /// signed with it (a `DPoP` header).
+    pub fn device_key(mut self, device_key: DeviceKey) -> Self {
+        self.device_key = Some(device_key);
+        self
+    }
+
+    /// Server mode. Your API key (`dtx_…`). Without this, the `DETOXIFY_API_KEY` environment
+    /// variable is used, read when the client is built. An empty key is the same as none.
     pub fn api_key(mut self, key: impl Into<String>) -> Self {
         self.key = Key::Given(key.into());
         self
@@ -208,12 +268,69 @@ impl<C> Builder<C> {
             .ok()
             .filter(|url| matches!(url.scheme(), "http" | "https") && url.has_host())
             .ok_or_else(|| BuildError::InvalidBaseUrl(self.base_url.clone()))?;
-        let key = match &self.key {
-            Key::FromEnvironment => std::env::var("DETOXIFY_API_KEY").ok(),
-            Key::Given(key) => Some(key.clone()),
-            Key::Without => None,
-        }
-        .filter(|key| !key.is_empty());
+        let refused = |message: &str| Err(BuildError::InvalidConfiguration(message.to_string()));
+        #[cfg(feature = "blocking")]
+        let refreshable = self.key_fn.is_some() || self.blocking_key_fn.is_some();
+        #[cfg(not(feature = "blocking"))]
+        let refreshable = self.key_fn.is_some();
+        // Unsaid, the mode is what the credentials say: a publishable key, a way to fetch one
+        // or a device key is only ever given to an app.
+        let for_an_app = self.publishable_key.is_some() || self.device_key.is_some() || refreshable;
+        let mode = self.mode.unwrap_or(if for_an_app {
+            Mode::Client
+        } else {
+            Mode::Server
+        });
+        let mut publishable_key = None;
+        let key = match mode {
+            Mode::Client => {
+                if matches!(&self.key, Key::Given(key) if !key.is_empty()) {
+                    return refused(
+                        "An API key must not be used in client mode: anyone using the app could \
+                         read it. Mint a publishable key on your server (create_publishable_key) \
+                         and pass it as publishable_key.",
+                    );
+                }
+                if let Some(key) = &self.publishable_key {
+                    publishable_key = Some(Arc::new(Credential::new(key).map_err(|error| {
+                        BuildError::InvalidConfiguration(error.message().to_string())
+                    })?));
+                }
+                // The environment is not read at all: it may hold a server's variable.
+                None
+            }
+            Mode::Server => {
+                if for_an_app {
+                    return refused(
+                        "publishable_key, publishable_key_fn and device_key are for client mode: \
+                         leave the mode unset, or set mode(Mode::Client).",
+                    );
+                }
+                let key = match &self.key {
+                    Key::FromEnvironment => std::env::var("DETOXIFY_API_KEY").ok(),
+                    Key::Given(key) => Some(key.clone()),
+                    Key::Without => None,
+                }
+                .filter(|key| !key.is_empty());
+
+                if key
+                    .as_ref()
+                    .is_some_and(|key| key.starts_with(PUBLISHABLE_KEY_PREFIX))
+                {
+                    return refused(
+                        "A publishable key is for client mode: pass it as publishable_key.",
+                    );
+                }
+                key
+            }
+        };
+        let mint_url = reqwest::Url::parse(&format!("{base}/v1/publishable-keys"))
+            .map_err(|_| BuildError::InvalidBaseUrl(self.base_url.clone()))?;
+        // What a device proof names: the address without its query or fragment.
+        let mut proof_url = url.clone();
+
+        proof_url.set_query(None);
+        proof_url.set_fragment(None);
         let mut headers = HeaderMap::new();
 
         headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
@@ -233,9 +350,14 @@ impl<C> Builder<C> {
         let cache = (self.cache.max_size > 0)
             .then(|| Mutex::new(LruMap::new(self.cache.max_size, self.cache.max_age)));
         let settings = Settings {
+            mode,
             base_url: base.to_string(),
             url,
+            mint_url,
+            proof_url: proof_url.into(),
             has_key: key.is_some(),
+            publishable_key: Mutex::new(publishable_key),
+            device_key: self.device_key.clone(),
             timeout: self.timeout,
             max_retries: self.max_retries,
             split_long_texts: self.split_long_texts,
@@ -257,6 +379,7 @@ impl<C> fmt::Debug for Builder<C> {
         };
 
         f.debug_struct("Builder")
+            .field("mode", &self.mode)
             .field("api_key", &key)
             .field("base_url", &self.base_url)
             .field("timeout", &self.timeout)
@@ -273,9 +396,15 @@ const USER_AGENT_VALUE: &str = concat!("detoxify-sh-rust/", env!("CARGO_PKG_VERS
 
 /// A built client's settings, shared by its clones.
 pub(crate) struct Settings {
+    pub(crate) mode: Mode,
     pub(crate) base_url: String,
     pub(crate) url: reqwest::Url,
+    pub(crate) mint_url: reqwest::Url,
+    proof_url: String,
     pub(crate) has_key: bool,
+    /// Client mode: the publishable key in use. Each client's own fetch replaces it.
+    publishable_key: Mutex<Option<Arc<Credential>>>,
+    device_key: Option<DeviceKey>,
     pub(crate) timeout: Duration,
     pub(crate) max_retries: u32,
     split_long_texts: bool,
@@ -283,11 +412,50 @@ pub(crate) struct Settings {
     clock: Clock,
 }
 
+/// A publishable key, checked, and the header that carries it.
+pub(crate) struct Credential {
+    key: String,
+    header: HeaderValue,
+}
+
+impl Credential {
+    /// A publishable key as given or fetched, or the reason it cannot be one. The reasons are
+    /// fixed text, so the key is never in the error.
+    fn new(key: &str) -> Result<Self, Error> {
+        if key.is_empty() {
+            return Err(Error::configuration(
+                "The publishable key must not be empty (dtxp_…).",
+            ));
+        }
+        if key.starts_with(API_KEY_PREFIX) {
+            return Err(Error::configuration(
+                "That is an API key, not a publishable key. An API key must never reach an app or \
+                 a device: have your server mint a publishable key (create_publishable_key) and \
+                 send that.",
+            ));
+        }
+        let mut header = HeaderValue::from_str(&format!("Bearer {key}")).map_err(|_| {
+            Error::configuration(
+                "The publishable key holds characters that cannot be sent in a header.",
+            )
+        })?;
+
+        header.set_sensitive(true);
+
+        Ok(Self {
+            key: key.to_string(),
+            header,
+        })
+    }
+}
+
 /// What one attempt came to.
-pub(crate) enum Outcome {
-    Done(AnalyzeResult),
+pub(crate) enum Outcome<T> {
+    Done(T),
     Failed { error: Error, retry: bool },
 }
+
+const DPOP: HeaderName = HeaderName::from_static("dpop");
 
 impl Settings {
     /// The text as the requests it is sent in, in order: always at least one.
@@ -315,24 +483,90 @@ impl Settings {
         }
     }
 
+    /// The publishable key in use, if there is one yet.
+    pub(crate) fn publishable_key(&self) -> Option<Arc<Credential>> {
+        lock_key(&self.publishable_key).clone()
+    }
+
+    /// Takes a key the caller's function fetched into use, unless it is not one.
+    pub(crate) fn keep_publishable_key(&self, key: &str) -> Result<Arc<Credential>, Error> {
+        let credential = Arc::new(Credential::new(key)?);
+
+        *lock_key(&self.publishable_key) = Some(credential.clone());
+
+        Ok(credential)
+    }
+
+    /// Drops a key the API called expired, unless a call beside this one has replaced it
+    /// already.
+    pub(crate) fn forget_publishable_key(&self, stale: &Arc<Credential>) {
+        let mut current = lock_key(&self.publishable_key);
+
+        if current
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, stale))
+        {
+            *current = None;
+        }
+    }
+
+    /// The headers one attempt adds to those every request carries: the publishable key, and
+    /// with a device key a proof signed for this attempt alone.
+    pub(crate) fn headers(&self, credential: Option<&Credential>) -> Result<HeaderMap, Error> {
+        let mut headers = HeaderMap::new();
+        let Some(credential) = credential else {
+            return Ok(headers);
+        };
+
+        headers.insert(AUTHORIZATION, credential.header.clone());
+        if let Some(device_key) = &self.device_key {
+            let proof = device_key
+                .proof("POST", &self.proof_url, &credential.key)
+                .map_err(Error::callback)?;
+            let mut value = HeaderValue::from_str(&proof)
+                .expect("base64url and dots are all a header can hold");
+
+            value.set_sensitive(true);
+            headers.insert(DPOP, value);
+        }
+
+        Ok(headers)
+    }
+
+    /// Whether this client may mint, or why not.
+    pub(crate) fn may_mint(&self) -> Result<(), Error> {
+        if self.mode != Mode::Server {
+            return Err(Error::configuration(
+                "A client in client mode cannot mint publishable keys: do it on your server.",
+            ));
+        }
+        if !self.has_key {
+            return Err(Error::configuration(
+                "Minting a publishable key needs your API key.",
+            ));
+        }
+
+        Ok(())
+    }
+
     pub(crate) fn body(text: &str) -> Vec<u8> {
         serde_json::to_vec(&serde_json::json!({ "text": text }))
             .expect("a JSON object of one string always serializes")
     }
 
     /// What a response means.
-    pub(crate) fn interpret(
+    pub(crate) fn interpret<T: DeserializeOwned>(
         status: u16,
         retry_after: Option<&HeaderValue>,
         body: &[u8],
-    ) -> Outcome {
+    ) -> Outcome<T> {
         let retry_after = retry_after
             .and_then(|value| value.to_str().ok())
             .and_then(parse_retry_after);
         let json: Option<Value> = serde_json::from_slice(body).ok();
 
         if status == 200 {
-            // Fields beyond the model and the six scores are ignored.
+            // Fields beyond those the result has (the model and the six scores) are ignored.
             return match json.and_then(|json| serde_json::from_value(json).ok()) {
                 Some(result) => Outcome::Done(result),
                 None => Outcome::Failed {
@@ -359,7 +593,7 @@ impl Settings {
         }
     }
 
-    pub(crate) fn network(&self, error: reqwest::Error) -> Outcome {
+    pub(crate) fn network<T>(&self, error: reqwest::Error) -> Outcome<T> {
         Outcome::Failed {
             error: Error::Network(NetworkError::new(self.timeout, error.is_timeout(), error)),
             retry: true,
@@ -379,6 +613,7 @@ impl Settings {
 impl fmt::Debug for Settings {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Detoxify")
+            .field("mode", &self.mode)
             .field("base_url", &self.base_url)
             .field("has_api_key", &self.has_key)
             .field("timeout", &self.timeout)
@@ -399,6 +634,12 @@ fn lock<T>(cache: &Mutex<LruMap<String, T>>) -> MutexGuard<'_, LruMap<String, T>
         cache.clear_poison();
         map
     })
+}
+
+/// The key's lock. It guards one assignment, so a panic elsewhere while it was held cannot
+/// have left it half changed, and a poisoned lock is simply used.
+fn lock_key(key: &Mutex<Option<Arc<Credential>>>) -> MutexGuard<'_, Option<Arc<Credential>>> {
+    key.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn unexpected(status: u16, retry_after: Option<Duration>) -> Error {
@@ -669,7 +910,7 @@ mod tests {
 
     #[test]
     fn backoff_doubles_within_its_jitter_and_retry_after_is_capped() {
-        let busy = Settings::interpret(
+        let busy = Settings::interpret::<AnalyzeResult>(
             503,
             None,
             br#"{"error":{"code":"overloaded","message":"Busy."}}"#,
@@ -689,7 +930,7 @@ mod tests {
                 );
             }
         }
-        let asked = Settings::interpret(
+        let asked = Settings::interpret::<AnalyzeResult>(
             429,
             Some(&HeaderValue::from_static("3600")),
             br#"{"error":{"code":"rate_limited","message":"Slow."}}"#,
@@ -706,7 +947,7 @@ mod tests {
         let fine = br#"{"model":"original","request_id":"x","scores":{"toxicity":0.1,"severe_toxicity":0,"obscene":0,"threat":0,"insult":0,"identity_attack":0,"new":1}}"#;
 
         assert!(matches!(
-            Settings::interpret(200, None, fine),
+            Settings::interpret::<AnalyzeResult>(200, None, fine),
             Outcome::Done(_)
         ));
         for (status, body, code, retried) in [
@@ -743,7 +984,9 @@ mod tests {
                 true,
             ),
         ] {
-            let Outcome::Failed { error, retry } = Settings::interpret(status, None, body) else {
+            let Outcome::Failed { error, retry } =
+                Settings::interpret::<AnalyzeResult>(status, None, body)
+            else {
                 panic!("{status} is an error");
             };
 

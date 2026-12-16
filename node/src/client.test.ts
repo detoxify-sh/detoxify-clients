@@ -1,8 +1,16 @@
 import { readdirSync, readFileSync } from "node:fs";
 
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { Detoxify, DetoxifyError, NetworkError, VERSION } from "./index.js";
+import {
+  AuthenticationError,
+  createDeviceKey,
+  deviceKeyFrom,
+  Detoxify,
+  DetoxifyError,
+  NetworkError,
+  VERSION,
+} from "./index.js";
 
 const ok = () =>
   new Response(
@@ -222,6 +230,234 @@ describe("the cache", () => {
   it("refuses settings that make no sense when the client is made", () => {
     expect(() => new Detoxify({ cache: { maxSize: -1 } })).toThrow(RangeError);
     expect(() => new Detoxify({ cache: { maxAgeMs: 0 } })).toThrow(RangeError);
+  });
+});
+
+describe("client mode", () => {
+  const expired = () =>
+    new Response(
+      JSON.stringify({ error: { code: "publishable_key_expired", message: "Expired." } }),
+      { status: 401 },
+    );
+  const saved = process.env.DETOXIFY_API_KEY;
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    if (saved === undefined) delete process.env.DETOXIFY_API_KEY;
+    else process.env.DETOXIFY_API_KEY = saved;
+  });
+
+  const configuration = (make: () => unknown) => {
+    try {
+      make();
+    } catch (error) {
+      return error instanceof DetoxifyError ? error.code : error;
+    }
+
+    return "no error";
+  };
+
+  it("is the default in a browser, where an API key is refused and none is read", async () => {
+    process.env.DETOXIFY_API_KEY = "dtx_from_env";
+    vi.stubGlobal("window", {});
+    vi.stubGlobal("document", {});
+    const headers: Record<string, string>[] = [];
+    const fetch = async (_: unknown, init?: RequestInit) => {
+      headers.push(init!.headers as Record<string, string>);
+
+      return ok();
+    };
+
+    expect(new Detoxify({ fetch }).mode).toBe("client");
+    expect(configuration(() => new Detoxify({ apiKey: "dtx_secret", fetch }))).toBe(
+      "invalid_configuration",
+    );
+
+    await new Detoxify({ fetch, publishableKey: "dtxp_page" }).analyze("hi");
+    await new Detoxify({ fetch }).analyze("hello");
+    expect(headers[0]!.authorization).toBe("Bearer dtxp_page");
+    expect(headers[1]!.authorization).toBeUndefined();
+    // A page cannot usefully set it, and asking to would need the API's leave.
+    expect(headers[0]!["user-agent"]).toBeUndefined();
+  });
+
+  it("is server anywhere else, and can be asked for in a browser too", () => {
+    expect(new Detoxify().mode).toBe("server");
+    vi.stubGlobal("window", {});
+    vi.stubGlobal("document", {});
+    expect(new Detoxify({ mode: "server", apiKey: "dtx_k" }).mode).toBe("server");
+  });
+
+  it("is client without being asked given a publishable or device key, or in React Native", async () => {
+    process.env.DETOXIFY_API_KEY = "dtx_from_env";
+    expect(new Detoxify({ publishableKey: "dtxp_app" }).mode).toBe("client");
+    expect(new Detoxify({ publishableKey: async () => "dtxp_app" }).mode).toBe("client");
+    expect(new Detoxify({ deviceKey: await createDeviceKey() }).mode).toBe("client");
+    expect(configuration(() => new Detoxify({ mode: "server", publishableKey: "dtxp_app" }))).toBe(
+      "invalid_configuration",
+    );
+    vi.stubGlobal("navigator", { product: "ReactNative" });
+    expect(new Detoxify().mode).toBe("client");
+    expect(configuration(() => new Detoxify({ apiKey: "dtx_secret" }))).toBe(
+      "invalid_configuration",
+    );
+  });
+
+  it("refuses a mode it does not know", () => {
+    expect(configuration(() => new Detoxify({ mode: "browser" as never }))).toBe(
+      "invalid_configuration",
+    );
+  });
+
+  it("refuses an API key from the environment that is a publishable key", () => {
+    process.env.DETOXIFY_API_KEY = "dtxp_misplaced";
+    expect(configuration(() => new Detoxify())).toBe("invalid_configuration");
+  });
+
+  it("never puts a refused key in the error", () => {
+    for (const make of [
+      () => new Detoxify({ mode: "client", apiKey: "dtx_secret_value" }),
+      () => new Detoxify({ mode: "client", publishableKey: "dtx_secret_value" }),
+      () => new Detoxify({ apiKey: "dtxp_secret_value" }),
+    ]) {
+      const error = (() => {
+        try {
+          make();
+        } catch (thrown) {
+          return thrown;
+        }
+      })();
+
+      expect(String(error)).not.toContain("secret_value");
+    }
+  });
+
+  it("fetches a key once for calls made together, and keeps it for later ones", async () => {
+    let fetches = 0;
+    const seen: string[] = [];
+    const client = new Detoxify({
+      cache: false,
+      fetch: async (_: unknown, init?: RequestInit) => {
+        seen.push((init!.headers as Record<string, string>).authorization!);
+
+        return ok();
+      },
+      mode: "client",
+      publishableKey: async () => {
+        fetches += 1;
+        await new Promise((resolve) => setTimeout(resolve, 5));
+
+        return `dtxp_${fetches}`;
+      },
+    });
+
+    await Promise.all([client.analyze("a"), client.analyze("b"), client.analyze("c")]);
+    await client.analyze("d");
+
+    expect(fetches).toBe(1);
+    expect(seen).toEqual(Array.from({ length: 4 }, () => "Bearer dtxp_1"));
+  });
+
+  it("replaces an expired key once for calls that find it expired together", async () => {
+    let fetches = 0;
+    const client = new Detoxify({
+      cache: false,
+      fetch: async (_: unknown, init?: RequestInit) =>
+        (init!.headers as Record<string, string>).authorization === "Bearer dtxp_1"
+          ? expired()
+          : ok(),
+      mode: "client",
+      publishableKey: async () => `dtxp_${(fetches += 1)}`,
+    });
+
+    await Promise.all([client.analyze("a"), client.analyze("b"), client.analyze("c")]);
+
+    expect(fetches).toBe(2);
+  });
+
+  it("refuses an API key its key function returns, without sending it", async () => {
+    let calls = 0;
+    const client = new Detoxify({
+      fetch: async () => {
+        calls += 1;
+
+        return ok();
+      },
+      mode: "client",
+      publishableKey: () => "dtx_leaked_from_the_server",
+    });
+    const error = await client.analyze("hi").catch((thrown: unknown) => thrown);
+
+    expect((error as DetoxifyError).code).toBe("invalid_configuration");
+    expect(String(error)).not.toContain("leaked");
+    expect(calls).toBe(0);
+  });
+
+  it("passes on what its key function throws, and asks again next time", async () => {
+    let fail = true;
+    const client = new Detoxify({
+      fetch: async () => ok(),
+      mode: "client",
+      publishableKey: () => {
+        if (fail) throw new Error("your server said no");
+
+        return "dtxp_ok";
+      },
+    });
+
+    await expect(client.analyze("hi")).rejects.toThrow("your server said no");
+    fail = false;
+    await expect(client.analyze("hi")).resolves.toBeDefined();
+  });
+
+  it("raises an expired fixed key as an AuthenticationError", async () => {
+    const client = new Detoxify({
+      fetch: async () => expired(),
+      mode: "client",
+      publishableKey: "dtxp_fixed",
+    });
+
+    await expect(client.analyze("hi")).rejects.toBeInstanceOf(AuthenticationError);
+  });
+});
+
+describe("a device key", () => {
+  it("has a private key nothing can read, and a thumbprint that survives being stored", async () => {
+    const device = await createDeviceKey();
+    const restored = await deviceKeyFrom(device.keyPair);
+
+    expect(device.keyPair.privateKey.extractable).toBe(false);
+    expect(device.thumbprint).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect(restored.thumbprint).toBe(device.thumbprint);
+    expect(Object.keys(device.publicJwk).sort()).toEqual(["crv", "kty", "x", "y"]);
+    expect((await createDeviceKey()).thumbprint).not.toBe(device.thumbprint);
+  });
+
+  it("is refused if it is not a P-256 signing key", async () => {
+    const other = (await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-384" }, false, [
+      "sign",
+      "verify",
+    ])) as { privateKey: CryptoKey; publicKey: CryptoKey };
+
+    await expect(deviceKeyFrom(other)).rejects.toThrow(/P-256/);
+  });
+
+  it("is for client mode only, and signs nothing without a publishable key", async () => {
+    const device = await createDeviceKey();
+    const headers: Record<string, string>[] = [];
+
+    expect(() => new Detoxify({ apiKey: "dtx_k", deviceKey: device })).toThrow(/client mode/);
+
+    await new Detoxify({
+      deviceKey: device,
+      fetch: async (_: unknown, init?: RequestInit) => {
+        headers.push(init!.headers as Record<string, string>);
+
+        return ok();
+      },
+      mode: "client",
+    }).analyze("hi");
+    expect(headers[0]!.dpop).toBeUndefined();
   });
 });
 

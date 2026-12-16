@@ -22,6 +22,16 @@ const SCORES = {
 };
 const RESULT = { model: "original", scores: SCORES };
 const KEY = "dtx_cli_test_0123456789abcdef";
+const PUBLISHABLE = "dtxp_cli_test_0123456789abcdef";
+const MINTED = {
+  id: "pk_cli0001",
+  publishable_key: PUBLISHABLE,
+  expires_at: "2030-01-01T00:10:00.000Z",
+  allowed_origins: null,
+  device_key: null,
+  max_units: null,
+  label: null,
+};
 
 /** A stand-in for the API: answers with `answer(request, index)`, 200 and RESULT by default. */
 let answer;
@@ -31,11 +41,8 @@ const http = createServer((request, response) => {
 
   request.on("data", (chunk) => chunks.push(chunk));
   request.on("end", () => {
-    const seen = {
-      path: request.url,
-      headers: request.headers,
-      text: JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}").text,
-    };
+    const sent = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+    const seen = { path: request.url, headers: request.headers, text: sent.text, body: sent };
     const index = requests.push(seen) - 1;
     const { status = 200, headers = {}, body = RESULT, delayMs = 0 } = answer?.(seen, index) ?? {};
 
@@ -65,6 +72,12 @@ const overloaded = () => ({
   body: { error: { code: "overloaded", message: "Busy." } },
 });
 const DEAD = "http://127.0.0.1:1";
+const expired = () => ({
+  status: 401,
+  body: { error: { code: "publishable_key_expired", message: "Expired." } },
+});
+/** A key command that prints `key` and adds a line to `key-runs` each time it runs. */
+const printing = (key) => `echo run >> key-runs; echo ${key}`;
 
 for (const machine of machines) {
   const shell = machine.shells[0];
@@ -107,6 +120,87 @@ for (const machine of machines) {
           requests.map((request) => request.headers.authorization),
           [undefined, `Bearer ${KEY}`, "Bearer dtx_other", undefined],
         );
+      });
+
+      test("the mode and the publishable key", async () => {
+        const env = { DETOXIFY_MODE: "client", DETOXIFY_PUBLISHABLE_KEY: PUBLISHABLE };
+
+        await run(["one"], { env });
+        await run(["--publishable-key", "dtxp_other", "two"], { env });
+        await run(["--publishable-key=", "three"], { env });
+        await run(["--mode", "server", "four"], { env: { DETOXIFY_MODE: "client" } });
+        // Client mode does not read the API key's variable.
+        await run(["--mode=client", "five"], { env: { DETOXIFY_API_KEY: KEY } });
+
+        assert.deepEqual(
+          requests.map((request) => request.headers.authorization),
+          [`Bearer ${PUBLISHABLE}`, "Bearer dtxp_other", undefined, undefined, undefined],
+        );
+        assert.equal((await run(["--mode", "sideways", "x"])).status, 2);
+        assert.equal((await run(["x"], { env: { DETOXIFY_MODE: "browser" } })).status, 2);
+      });
+
+      test("a publishable key, or a command that prints one, means client mode", async () => {
+        // The API key's variable is then not read.
+        const env = { DETOXIFY_API_KEY: KEY };
+
+        await run(["--publishable-key", PUBLISHABLE, "one"], { env });
+        await run(["two"], { env: { ...env, DETOXIFY_PUBLISHABLE_KEY: PUBLISHABLE } });
+        await run(["--publishable-key-command", "echo dtxp_printed", "three"], { env });
+        await run(["four"], {
+          env: { ...env, DETOXIFY_PUBLISHABLE_KEY_COMMAND: "echo dtxp_printed" },
+        });
+        // With neither, it is server mode as before.
+        await run(["five"], { env });
+
+        assert.deepEqual(
+          requests.map((request) => request.headers.authorization),
+          [
+            `Bearer ${PUBLISHABLE}`,
+            `Bearer ${PUBLISHABLE}`,
+            "Bearer dtxp_printed",
+            "Bearer dtxp_printed",
+            `Bearer ${KEY}`,
+          ],
+        );
+      });
+
+      test("the key command, and which wins of it and a key", async () => {
+        const env = {
+          DETOXIFY_MODE: "client",
+          DETOXIFY_PUBLISHABLE_KEY_COMMAND: "echo dtxp_from_variable",
+        };
+
+        await run(["one"], { env });
+        await run(["--publishable-key-command", "echo dtxp_from_option", "two"], { env });
+        // An option overrides the other setting's variable too.
+        await run(["--publishable-key", "dtxp_given", "three"], { env });
+        await run(["--publishable-key-command", "echo dtxp_from_option", "four"], {
+          env: { DETOXIFY_MODE: "client", DETOXIFY_PUBLISHABLE_KEY: PUBLISHABLE },
+        });
+
+        assert.deepEqual(
+          requests.map((request) => request.headers.authorization),
+          [
+            "Bearer dtxp_from_variable",
+            "Bearer dtxp_from_option",
+            "Bearer dtxp_given",
+            "Bearer dtxp_from_option",
+          ],
+        );
+
+        // Given at the same level, nothing says which was meant.
+        const both = await run(
+          ["--publishable-key", "dtxp_given", "--publishable-key-command", "echo dtxp_x", "x"],
+          { env: { DETOXIFY_MODE: "client" } },
+        );
+
+        assert.equal(both.status, 2);
+        assert.equal(
+          (await run(["x"], { env: { ...env, DETOXIFY_PUBLISHABLE_KEY: PUBLISHABLE } })).status,
+          2,
+        );
+        assert.equal(requests.length, 4);
       });
 
       test("the format", async () => {
@@ -231,6 +325,13 @@ for (const machine of machines) {
         [["--json=yes", "x"], {}, "--json"],
         [["x", "--timeout"], {}, "--timeout"],
         [["-f", "no-such-file"], {}, "no-such-file"],
+        [["--label", "a session", "x"], {}, "--create-publishable-key"],
+        [["--allowed-origin", "https://app.example.com", "x"], {}, "--create-publishable-key"],
+        [["--create-publishable-key", "x"], { DETOXIFY_API_KEY: KEY }, "takes no text"],
+        [["--create-publishable-key", "--expires-in", "soon"], {}, "--expires-in"],
+        [["--create-publishable-key", "--max-units", "010"], {}, "--max-units"],
+        [["--create-publishable-key=now"], {}, "--create-publishable-key"],
+        [["--publishable-key", "dtxp_a\nb", "x"], { DETOXIFY_MODE: "client" }, "line break"],
       ]) {
         const ran = await run(args, { env });
 
@@ -355,25 +456,306 @@ for (const machine of machines) {
       assert.ok(unreadable.waits[0] >= 0.25 && unreadable.waits[0] <= 0.75);
     });
 
-    test("the key is never among curl's arguments", async () => {
+    test("no key is ever among curl's arguments", async () => {
       // A curl of our own in front of the real one, writing down what it was given.
-      const ran = await run(["hello"], {
-        env: { DETOXIFY_API_KEY: KEY },
-        before: [
-          "real=$(command -v curl)",
-          "mkdir -p bin",
-          `printf '#!/bin/sh\\nprintf "%%s\\\\n" "$@" >> "%s/curl-arguments"\\nexec "%s" "$@"\\n' "$PWD" "$real" > bin/curl`,
-          "chmod +x bin/curl",
-          'PATH="$PWD/bin:$PATH"; export PATH',
-        ].join("\n"),
+      const before = [
+        "real=$(command -v curl)",
+        "mkdir -p bin",
+        `printf '#!/bin/sh\\nprintf "%%s\\\\n" "$@" >> "%s/curl-arguments"\\nexec "%s" "$@"\\n' "$PWD" "$real" > bin/curl`,
+        "chmod +x bin/curl",
+        'PATH="$PWD/bin:$PATH"; export PATH',
+      ].join("\n");
+      const client = { DETOXIFY_MODE: "client" };
+
+      answer = (seen) => (seen.path === "/v1/publishable-keys" ? { body: MINTED } : {});
+      // An API key, when analyzing and when minting; a publishable key, given and fetched.
+      for (const [args, env, key] of [
+        [["hello"], { DETOXIFY_API_KEY: KEY }, KEY],
+        [["--create-publishable-key"], { DETOXIFY_API_KEY: KEY }, KEY],
+        [["hello"], { ...client, DETOXIFY_PUBLISHABLE_KEY: PUBLISHABLE }, PUBLISHABLE],
+        [["--publishable-key-command", `echo ${PUBLISHABLE}`, "hello"], client, PUBLISHABLE],
+      ]) {
+        requests.length = 0;
+        await machine.shell(`rm -f ${quote(`${machine.dir}/curl-arguments`)}`);
+        const ran = await run(args, { env, before });
+
+        assert.equal(ran.status, 0, ran.stderr);
+        assert.equal(requests[0].headers.authorization, `Bearer ${key}`);
+        const seen = (await machine.shell(`cat ${quote(`${machine.dir}/curl-arguments`)}`)).stdout;
+
+        assert.match(seen, /\/v1\//);
+        assert.ok(!seen.includes(key), seen);
+      }
+    });
+
+    describe("a setting that would expose or misplace a key", () => {
+      test("is refused as invalid_configuration, without the key, before anything is sent", async () => {
+        const client = { DETOXIFY_MODE: "client" };
+        const server = { DETOXIFY_MODE: "server" };
+
+        for (const [args, env] of [
+          [["-k", KEY, "x"], client],
+          [["-k", "not-even-a-key", "x"], client],
+          [["--publishable-key", KEY, "x"], client],
+          [["x"], { ...client, DETOXIFY_PUBLISHABLE_KEY: KEY }],
+          [["--publishable-key-command", `echo ${KEY}`, "x"], client],
+          [["--publishable-key-command", "true", "x"], client],
+          [["--publishable-key-command", "echo dtxp_one; echo dtxp_two", "x"], client],
+          [["--create-publishable-key"], { ...client, DETOXIFY_PUBLISHABLE_KEY: PUBLISHABLE }],
+          [["-k", PUBLISHABLE, "x"], {}],
+          [["x"], { DETOXIFY_API_KEY: PUBLISHABLE }],
+          // Told it is on a server, it refuses a publishable key however it is given.
+          [["--mode", "server", "--publishable-key", PUBLISHABLE, "x"], {}],
+          [["--mode", "server", "x"], { ...client, DETOXIFY_PUBLISHABLE_KEY: PUBLISHABLE }],
+          [["x"], { ...server, DETOXIFY_PUBLISHABLE_KEY: PUBLISHABLE }],
+          [["x"], { ...server, DETOXIFY_PUBLISHABLE_KEY_COMMAND: `echo ${PUBLISHABLE}` }],
+          // Not told, a publishable key makes it client mode, which refuses an API key
+          // and cannot mint.
+          [["-k", KEY, "--publishable-key", PUBLISHABLE, "x"], {}],
+          [["-k", KEY, "x"], { DETOXIFY_PUBLISHABLE_KEY_COMMAND: `echo ${PUBLISHABLE}` }],
+          [["--create-publishable-key"], { DETOXIFY_PUBLISHABLE_KEY: PUBLISHABLE }],
+          [["--create-publishable-key"], {}],
+        ]) {
+          const ran = await run(args, { env });
+          const said = `${args} ${JSON.stringify(env)}: ${ran.stderr}`;
+
+          assert.equal(ran.status, 10, said);
+          assert.equal(ran.stdout, "");
+          const { error } = JSON.parse(ran.stderr);
+
+          assert.deepEqual(
+            [error.kind, error.code, error.status],
+            ["Detoxify", "invalid_configuration", null],
+            said,
+          );
+          assert.ok(!ran.stderr.includes(KEY) && !ran.stderr.includes(PUBLISHABLE), said);
+        }
+        assert.equal(requests.length, 0);
       });
 
-      assert.equal(ran.status, 0, ran.stderr);
-      assert.equal(requests[0].headers.authorization, `Bearer ${KEY}`);
-      const seen = (await machine.shell(`cat ${quote(`${machine.dir}/curl-arguments`)}`)).stdout;
+      test("for reading, with --table", async () => {
+        const ran = await run(["--table", "--mode", "client", "-k", KEY, "x"]);
 
-      assert.match(seen, /v1\/analyze/);
-      assert.ok(!seen.includes(KEY), seen);
+        assert.equal(ran.status, 10);
+        assert.match(
+          ran.stderr,
+          /^detoxify\.sh: An API key must not .* \(invalid_configuration\)\n$/,
+        );
+      });
+    });
+
+    describe("the key command", () => {
+      const client = { DETOXIFY_MODE: "client" };
+      const runs = async () =>
+        Number(
+          (await machine.shell(`grep -c run ${quote(`${machine.dir}/key-runs`)} 2>/dev/null`))
+            .stdout,
+        );
+      const fresh = "rm -f key-runs";
+
+      test("runs once for a text sent in parts, and not at all for one in the cache", async () => {
+        const env = { ...client, DETOXIFY_CACHE_DIR: "fetched" };
+        const args = ["--publishable-key-command", printing(PUBLISHABLE)];
+
+        await run(args, { env, stdin: "word ".repeat(5000), before: fresh });
+        assert.equal(requests.length, 2);
+        assert.equal(await runs(), 1);
+
+        await run(args, { env, stdin: "word ".repeat(5000), before: fresh });
+        assert.equal(requests.length, 2);
+        assert.equal(await runs(), 0);
+      });
+
+      test("runs again when the key has expired, once for each part of the text", async () => {
+        // Each part's first request is refused as expired, and its second served.
+        answer = (_, index) => (index % 2 ? {} : expired());
+        const ran = await run(
+          [
+            "--no-cache",
+            "--publishable-key-command",
+            'echo run >> key-runs; echo "dtxp_$(grep -c run key-runs)"',
+          ],
+          { env: client, stdin: "word ".repeat(5000), before: fresh },
+        );
+
+        assert.equal(ran.status, 0, ran.stderr);
+        assert.deepEqual(ran.waits, []);
+        assert.deepEqual(
+          requests.map((request) => request.headers.authorization),
+          ["Bearer dtxp_1", "Bearer dtxp_2", "Bearer dtxp_2", "Bearer dtxp_3"],
+        );
+      });
+
+      test("has nothing on its standard input, and a carriage return is not part of the key", async () => {
+        const ran = await run(["--publishable-key-command", `cat; printf '${PUBLISHABLE}\\r\\n'`], {
+          env: client,
+          stdin: "the text",
+        });
+
+        assert.equal(ran.status, 0, ran.stderr);
+        assert.equal(requests[0].headers.authorization, `Bearer ${PUBLISHABLE}`);
+        assert.equal(requests[0].text, "the text");
+      });
+
+      test("its failure is the run's, with its status and its words", async () => {
+        const command = "echo 'no session' >&2; echo 'sign in first' >&2; exit 7";
+        const ran = await run(["--publishable-key-command", command, "x"], { env: client });
+
+        assert.equal(ran.status, 19);
+        assert.equal(ran.stdout, "");
+        assert.deepEqual(JSON.parse(ran.stderr), {
+          error: {
+            kind: "KeyCommand",
+            code: null,
+            status: null,
+            message: "The publishable key command failed with status 7: no session sign in first",
+            help_url: null,
+            retry_after: null,
+            details: null,
+          },
+        });
+
+        const table = await run(["--table", "x"], {
+          env: {
+            ...client,
+            DETOXIFY_PUBLISHABLE_KEY_COMMAND: 'echo "a \\"quoted\\" \\\\ word" >&2; exit 3',
+          },
+        });
+
+        assert.equal(table.status, 19);
+        assert.equal(
+          table.stderr,
+          'detoxify.sh: The publishable key command failed with status 3: a "quoted" \\ word\n',
+        );
+        assert.equal(requests.length, 0);
+      });
+
+      test("what it says on standard error is not shown when it succeeds", async () => {
+        const ran = await run(
+          ["--publishable-key-command", `echo fetching >&2; echo ${PUBLISHABLE}`, "x"],
+          { env: client },
+        );
+
+        assert.deepEqual([ran.status, ran.stderr], [0, ""]);
+      });
+    });
+
+    describe("minting a publishable key", () => {
+      const env = { DETOXIFY_API_KEY: KEY };
+
+      test("sends only the locks asked for, each written as JSON", async () => {
+        const label = 'tab\there "q" \\ café 😀\nsecond line \u0001';
+        const origins = ["https://app.example.com", 'https://"odd".example.com'];
+
+        answer = () => ({ body: MINTED });
+        await run(["--create-publishable-key"], { env });
+        await run(
+          [
+            "--create-publishable-key",
+            "--expires-in=600",
+            "--allowed-origin",
+            origins[0],
+            `--allowed-origin=${origins[1]}`,
+            "--device-key",
+            "0ZcOCORZNYy-DWpqq30jZyJGHTN0d2HglBV3uiguA4I",
+            "--max-units",
+            "200",
+            "--label",
+            label,
+          ],
+          { env },
+        );
+        await run(["--create-publishable-key", "--label", "", "--max-units", "0"], { env });
+
+        assert.deepEqual(
+          requests.map((request) => [request.path, request.headers.authorization]),
+          Array.from({ length: 3 }, () => ["/v1/publishable-keys", `Bearer ${KEY}`]),
+        );
+        assert.deepEqual(
+          requests.map((request) => request.body),
+          [
+            {},
+            {
+              expires_in: 600,
+              allowed_origins: origins,
+              device_key: "0ZcOCORZNYy-DWpqq30jZyJGHTN0d2HglBV3uiguA4I",
+              max_units: 200,
+              label,
+            },
+            { max_units: 0, label: "" },
+          ],
+        );
+      });
+
+      test("prints the key as JSON, or for reading, or not at all", async () => {
+        const full = {
+          ...MINTED,
+          allowed_origins: ["https://app.example.com", "https://*.example.com"],
+          device_key: "0ZcOCORZNYy-DWpqq30jZyJGHTN0d2HglBV3uiguA4I",
+          max_units: 200,
+          label: 'caf\u00e9 "42"',
+        };
+
+        answer = () => ({ body: { ...full, more: "than this script knows" } });
+        const json = await run(["--create-publishable-key"], { env });
+
+        assert.equal(json.status, 0, json.stderr);
+        assert.deepEqual(JSON.parse(json.stdout), {
+          id: full.id,
+          key: PUBLISHABLE,
+          expires_at: full.expires_at,
+          allowed_origins: full.allowed_origins,
+          device_key: full.device_key,
+          max_units: 200,
+          label: full.label,
+        });
+
+        const table = await run(["--create-publishable-key", "--table"], { env });
+
+        assert.equal(
+          table.stdout,
+          [
+            "id               pk_cli0001",
+            `key              ${PUBLISHABLE}`,
+            "expires_at       2030-01-01T00:10:00.000Z",
+            "allowed_origins  https://app.example.com https://*.example.com",
+            "device_key       0ZcOCORZNYy-DWpqq30jZyJGHTN0d2HglBV3uiguA4I",
+            "max_units        200",
+            'label            café "42"',
+            "",
+          ].join("\n"),
+        );
+
+        answer = () => ({ body: MINTED });
+        const bare = await run(["--create-publishable-key", "--table"], { env });
+
+        assert.match(bare.stdout, /^allowed_origins +-\ndevice_key +-\nmax_units +-\nlabel +-$/m);
+
+        const quiet = await run(["--create-publishable-key", "--quiet"], { env });
+
+        assert.deepEqual([quiet.status, quiet.stdout, quiet.stderr], [0, "", ""]);
+      });
+
+      test("is never kept: every mint is a request", async () => {
+        const kept = { ...env, DETOXIFY_CACHE_DIR: "minted" };
+
+        answer = () => ({ body: MINTED });
+        await run(["--create-publishable-key"], { env: kept });
+        await run(["--create-publishable-key"], { env: kept });
+
+        assert.equal(requests.length, 2);
+        const files = await machine.shell(`ls ${quote(`${machine.dir}/minted`)} 2>/dev/null`);
+
+        assert.equal(files.stdout, "");
+      });
+
+      test("does not wait for a text on standard input", async () => {
+        answer = () => ({ body: MINTED });
+        const ran = await run(["--create-publishable-key"], { env, stdin: "not a text" });
+
+        assert.equal(ran.status, 0, ran.stderr);
+        assert.deepEqual(requests[0].body, {});
+      });
     });
 
     describe("the cache", () => {

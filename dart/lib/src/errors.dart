@@ -21,8 +21,10 @@ final class ErrorDetail {
 /// client throws; catch a subclass for one kind of problem.
 ///
 /// [code] is the API's stable error code (a string, so a code newer than this client still
-/// arrives); `unexpected_response` when the answer was not the API's; null for a network
-/// problem. [message] is for people and may change: branch on [code] or the class, not on it.
+/// arrives); `unexpected_response` when the answer was not the API's; `invalid_configuration`
+/// when the client was set up in a way it refuses (an API key in client mode, say), which is
+/// found before anything is sent; null for a network problem. [message] is for people and may
+/// change: branch on [code] or the class, not on it.
 class DetoxifyException implements Exception {
   DetoxifyException(
     this.message, {
@@ -70,7 +72,8 @@ class InvalidRequestException extends DetoxifyException {
       super.retryAfter});
 }
 
-/// The API key was not accepted (`unauthorized`).
+/// The key was not accepted (`unauthorized`), or a publishable key has expired
+/// (`publishable_key_expired`): fetch a new one from your server.
 class AuthenticationException extends DetoxifyException {
   AuthenticationException(super.message,
       {required super.code,
@@ -80,8 +83,20 @@ class AuthenticationException extends DetoxifyException {
       super.retryAfter});
 }
 
-/// The allowance is used up: the free plan's month (`quota_exceeded`) or the day's calls without
-/// a key (`anonymous_quota_exceeded`). [helpUrl] says where to get more.
+/// The key is genuine and may not be used this way (`key_not_allowed`): a publishable key from
+/// an origin or device it is not locked to, or used for anything but analyzing.
+class PermissionDeniedException extends DetoxifyException {
+  PermissionDeniedException(super.message,
+      {required super.code,
+      required super.status,
+      super.details,
+      super.helpUrl,
+      super.retryAfter});
+}
+
+/// The allowance is used up: the free plan's month (`quota_exceeded`), the day's calls without
+/// a key (`anonymous_quota_exceeded`), or the units a publishable key was given
+/// (`publishable_key_exhausted`). [helpUrl] says where to get more, when there is somewhere.
 class QuotaExceededException extends DetoxifyException {
   QuotaExceededException(super.message,
       {required super.code,
@@ -139,6 +154,9 @@ const Map<String, _Make> _classes = {
   'invalid_request': InvalidRequestException.new,
   'payload_too_large': InvalidRequestException.new,
   'unauthorized': AuthenticationException.new,
+  'publishable_key_expired': AuthenticationException.new,
+  'key_not_allowed': PermissionDeniedException.new,
+  'publishable_key_exhausted': QuotaExceededException.new,
   'quota_exceeded': QuotaExceededException.new,
   'anonymous_quota_exceeded': QuotaExceededException.new,
   'account_suspended': AccountSuspendedException.new,
@@ -166,3 +184,7 @@ DetoxifyException exceptionFor(
         details: details,
         helpUrl: helpUrl,
         retryAfter: retryAfter);
+
+/// A mistake in how the client was set up, found before anything is sent.
+DetoxifyException configurationException(String message) =>
+    DetoxifyException(message, code: 'invalid_configuration', status: null);

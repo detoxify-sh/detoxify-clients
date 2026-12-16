@@ -1,18 +1,89 @@
 using System;
+using System.Threading;
+using System.Threading.Tasks;
 
 namespace DetoxifySh
 {
+    /// <summary>
+    /// Where a client runs, which decides the kind of key it will use.
+    /// </summary>
+    public enum DetoxifyMode
+    {
+        /// <summary>On your server, with your API key.</summary>
+        Server = 0,
+
+        /// <summary>
+        /// On a person's device (a MAUI, desktop or Blazor WebAssembly app), where an API key must
+        /// never be, with a publishable key your server minted.
+        /// </summary>
+        Client = 1,
+    }
+
     /// <summary>Settings for a <see cref="DetoxifyClient"/>. Bind them from configuration with <c>AddDetoxify</c>.</summary>
     public sealed class DetoxifyOptions
     {
         /// <summary>The API's production address.</summary>
         public const string DefaultBaseUrl = "https://api.detoxify.sh";
 
+        private string? _apiKey;
+        private bool _apiKeySet;
+
         /// <summary>
-        /// Your API key (<c>dtx_…</c>). Starts as the <c>DETOXIFY_API_KEY</c> environment variable;
-        /// set it to null to call without a key, with the small anonymous allowance.
+        /// <see cref="DetoxifyMode.Server"/> or <see cref="DetoxifyMode.Client"/>. Left unset (null),
+        /// it is <c>Client</c> when a <see cref="PublishableKey"/>, a
+        /// <see cref="PublishableKeyProvider"/> or a <see cref="DeviceKey"/> is given, and
+        /// <c>Server</c> otherwise. In client mode the client refuses an API key instead of using
+        /// one where it could be read, and calls with a publishable key. Set it to say otherwise:
+        /// <c>Client</c> for an app that calls with no key at all, or <c>Server</c> to have a
+        /// publishable key that strayed onto a server refused.
         /// </summary>
-        public string? ApiKey { get; set; } = Environment.GetEnvironmentVariable("DETOXIFY_API_KEY");
+        public DetoxifyMode? Mode { get; set; }
+
+        /// <summary>The mode these settings mean: the one set, else client mode exactly when a publishable key, a way to fetch one or a device key is given.</summary>
+        internal DetoxifyMode ResolvedMode =>
+            Mode ?? (!string.IsNullOrEmpty(PublishableKey) || PublishableKeyProvider is not null || DeviceKey is not null
+                ? DetoxifyMode.Client
+                : DetoxifyMode.Server);
+
+        /// <summary>
+        /// Server mode. Your API key (<c>dtx_…</c>). Until it is set it is the
+        /// <c>DETOXIFY_API_KEY</c> environment variable; set it to null to call without a key, with
+        /// the small anonymous allowance. In client mode the environment is never read, and a key
+        /// set here is refused.
+        /// </summary>
+        public string? ApiKey
+        {
+            // The environment is read here and not when the options are made, so that choosing
+            // client mode afterwards (by name, or by giving a publishable key) means the variable
+            // is never looked at.
+            get => _apiKeySet ? _apiKey : ResolvedMode == DetoxifyMode.Client ? null : Environment.GetEnvironmentVariable("DETOXIFY_API_KEY");
+            set
+            {
+                _apiKey = value;
+                _apiKeySet = true;
+            }
+        }
+
+        /// <summary>
+        /// Client mode. A publishable key (<c>dtxp_…</c>) your server minted. Alone, it cannot be
+        /// replaced when it expires; with a <see cref="PublishableKeyProvider"/> too, it is the key
+        /// used first. With neither, calls are anonymous.
+        /// </summary>
+        public string? PublishableKey { get; set; }
+
+        /// <summary>
+        /// Client mode. How to get a publishable key: usually a request to a route on your own
+        /// server that calls <see cref="IDetoxifyClient.CreatePublishableKeyAsync"/>. Called before
+        /// the first request that needs a key, and again when the API says the key has expired.
+        /// Calls made together share one fetch.
+        /// </summary>
+        public Func<CancellationToken, Task<string>>? PublishableKeyProvider { get; set; }
+
+        /// <summary>
+        /// Client mode. The device key the publishable key is locked to; each request is then
+        /// signed with it. The client does not dispose it.
+        /// </summary>
+        public DeviceKey? DeviceKey { get; set; }
 
         /// <summary>Defaults to <see cref="DefaultBaseUrl"/>.</summary>
         public string BaseUrl { get; set; } = DefaultBaseUrl;

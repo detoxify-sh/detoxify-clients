@@ -5,8 +5,9 @@ import Foundation
 ///
 /// Branch on `kind` for one kind of problem, or on `code`. `code` is the API's stable error
 /// code, a string so that a code newer than this client still arrives (as `.other`);
-/// `unexpected_response` when the answer was not the API's; nil for a network problem.
-/// `message` is for people and may change.
+/// `unexpected_response` when the answer was not the API's; `invalid_configuration` when the
+/// client was set up in a way it refuses (an API key in client mode, say), which is found
+/// before anything is sent; nil for a network problem. `message` is for people and may change.
 ///
 /// One struct with a `kind`, rather than a type per kind, because that is how Swift code
 /// matches errors: `catch let error as DetoxifyError where error.kind == .quotaExceeded`.
@@ -14,10 +15,16 @@ public struct DetoxifyError: Error, Sendable, CustomStringConvertible {
     public enum Kind: Sendable, Hashable, CaseIterable {
         /// The text is empty or too long (`invalid_request`, `payload_too_large`).
         case invalidRequest
-        /// The API key was not accepted (`unauthorized`).
+        /// The key was not accepted (`unauthorized`), or a publishable key has expired
+        /// (`publishable_key_expired`): fetch a new one from your server.
         case authentication
-        /// The free plan's month (`quota_exceeded`) or the day's calls without a key
-        /// (`anonymous_quota_exceeded`) are used up. `helpURL` says where to get more.
+        /// The key is genuine and may not be used this way (`key_not_allowed`): a publishable
+        /// key from an origin or device it is not locked to, or used for anything but analyzing.
+        case permissionDenied
+        /// The free plan's month (`quota_exceeded`), the day's calls without a key
+        /// (`anonymous_quota_exceeded`) or the units a publishable key was given
+        /// (`publishable_key_exhausted`) are used up. `helpURL` says where to get more, when
+        /// there is somewhere.
         case quotaExceeded
         /// Unpaid usage must be paid first (`account_suspended`). See `helpURL`.
         case accountSuspended
@@ -28,7 +35,8 @@ public struct DetoxifyError: Error, Sendable, CustomStringConvertible {
         case serviceUnavailable
         /// The API could not be reached, or did not answer in time. Retried automatically first.
         case network
-        /// Anything else: a code this client does not know, or `unexpected_response`.
+        /// Anything else: a code this client does not know, `unexpected_response`, or
+        /// `invalid_configuration`.
         case other
     }
 
@@ -44,8 +52,9 @@ public struct DetoxifyError: Error, Sendable, CustomStringConvertible {
     }
 
     public let kind: Kind
-    /// The API's error code; `unexpected_response` if the answer was not the API's; nil for a
-    /// network problem.
+    /// The API's error code; `unexpected_response` if the answer was not the API's;
+    /// `invalid_configuration` if the client was set up in a way it refuses; nil for a network
+    /// problem.
     public let code: String?
     /// The HTTP status, or nil if no response arrived.
     public let status: Int?
@@ -84,8 +93,10 @@ public struct DetoxifyError: Error, Sendable, CustomStringConvertible {
     static func kind(for code: String) -> Kind {
         switch code {
         case "invalid_request", "payload_too_large": .invalidRequest
-        case "unauthorized": .authentication
-        case "quota_exceeded", "anonymous_quota_exceeded": .quotaExceeded
+        case "unauthorized", "publishable_key_expired": .authentication
+        case "key_not_allowed": .permissionDenied
+        case "quota_exceeded", "anonymous_quota_exceeded", "publishable_key_exhausted":
+            .quotaExceeded
         case "account_suspended": .accountSuspended
         case "rate_limited": .rateLimit
         case "internal_error", "analysis_failed", "overloaded", "auth_unavailable",
@@ -93,6 +104,12 @@ public struct DetoxifyError: Error, Sendable, CustomStringConvertible {
             .serviceUnavailable
         default: .other
         }
+    }
+
+    /// A mistake in how the client was set up, found before anything is sent. `message` is
+    /// our own words only: a refused key is never part of it.
+    static func configuration(_ message: String) -> DetoxifyError {
+        DetoxifyError(kind: .other, code: "invalid_configuration", status: nil, message: message)
     }
 
     // Built only from what the API answered and our own words. The request (and so the key)

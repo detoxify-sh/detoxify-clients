@@ -24,18 +24,33 @@ interface Case {
   name: string;
   connect?: "refused";
   env?: Record<string, string>;
-  client: { apiKey?: string; maxRetries?: number; timeoutMs?: number; splitLongTexts?: boolean };
-  method?: "analyze" | "analyzeSegments";
-  text: string;
+  requires?: string[];
+  client: {
+    apiKey?: string;
+    maxRetries?: number;
+    timeoutMs?: number;
+    splitLongTexts?: boolean;
+    mode?: "client" | "server";
+    publishableKey?: string;
+    publishableKeys?: string[];
+    deviceKey?: boolean;
+  };
+  method?: "analyze" | "analyzeSegments" | "createPublishableKey";
+  params?: detoxify.CreatePublishableKeyOptions;
+  text?: string;
   repeat?: { unit: string; times: number }[];
   expect: {
     result?: unknown;
     results?: unknown[];
+    publishableKey?: unknown;
+    keyFetches?: number;
+    authorizations?: string[];
+    deviceProofs?: number;
     segments?: number[];
     error?: Expected;
     attempts: number | null;
     delays?: (number | "backoff")[];
-    request?: { authorization?: string | null };
+    request?: { authorization?: string | null; body?: unknown };
   };
 }
 
@@ -44,6 +59,7 @@ interface Recorded {
   path: string;
   headers: Record<string, string | undefined>;
   body: string;
+  deviceProof?: { valid: boolean; problem: string | null; thumbprint: string; jti: string };
 }
 
 const { apiKey, userAgent, maxTextLength, cases } = CASES as {
@@ -55,7 +71,7 @@ const { apiKey, userAgent, maxTextLength, cases } = CASES as {
 
 /** A case's text: its `text`, then each of its `repeat` runs. */
 const textOf = (entry: Case) =>
-  entry.text + (entry.repeat ?? []).map((run) => run.unit.repeat(run.times)).join("");
+  (entry.text ?? "") + (entry.repeat ?? []).map((run) => run.unit.repeat(run.times)).join("");
 
 async function closedPort(): Promise<number> {
   const server = createServer();
@@ -91,25 +107,42 @@ describe("conformance", () => {
     else delete process.env.DETOXIFY_API_KEY;
 
     const delays: number[] = [];
-    const client = new detoxify.Detoxify({
-      apiKey: entry.client.apiKey,
-      baseUrl:
-        entry.connect === "refused"
-          ? `http://127.0.0.1:${await closedPort()}`
-          : `${server.url}/case/${entry.name}`,
-      maxRetries: entry.client.maxRetries,
-      timeoutMs: entry.client.timeoutMs,
-      splitLongTexts: entry.client.splitLongTexts,
-      sleep: async (milliseconds) => {
-        delays.push(milliseconds / 1000);
-      },
-    });
+    const keys = entry.client.publishableKeys;
+    let keyFetches = 0;
+    const deviceKey = entry.client.deviceKey ? await detoxify.createDeviceKey() : undefined;
     const text = textOf(entry);
-    const outcome = await (
-      entry.method === "analyzeSegments" ? client.analyzeSegments(text) : client.analyze(text)
-    ).then(
+    // Making the client is part of the case: a setup the client refuses is its outcome.
+    const outcome = await (async () => {
+      const client = new detoxify.Detoxify({
+        mode: entry.client.mode,
+        apiKey: entry.client.apiKey,
+        publishableKey: keys
+          ? async () => keys[Math.min(keyFetches++, keys.length - 1)]!
+          : entry.client.publishableKey,
+        deviceKey,
+        baseUrl:
+          entry.connect === "refused"
+            ? `http://127.0.0.1:${await closedPort()}`
+            : `${server.url}/case/${entry.name}`,
+        maxRetries: entry.client.maxRetries,
+        timeoutMs: entry.client.timeoutMs,
+        splitLongTexts: entry.client.splitLongTexts,
+        sleep: async (milliseconds) => {
+          delays.push(milliseconds / 1000);
+        },
+      });
+
+      return entry.method === "createPublishableKey"
+        ? client.createPublishableKey(entry.params)
+        : entry.method === "analyzeSegments"
+          ? client.analyzeSegments(text)
+          : client.analyze(text);
+    })().then(
       (result) => ({ result }),
       (error: unknown) => ({ error }),
+    );
+    const secrets = [apiKey, entry.client.publishableKey, ...(keys ?? [])].filter(
+      (secret): secret is string => secret !== undefined,
     );
 
     // Each part of the outcome is reduced to what the case states, then compared whole.
@@ -132,14 +165,19 @@ describe("conformance", () => {
               helpUrl: error.helpUrl,
               details: error.details,
               retryAfter: error.retryAfter,
-              leaksKey: String(error).includes(apiKey) || JSON.stringify(error).includes(apiKey),
+              leaksKey: secrets.some(
+                (secret) =>
+                  String(error).includes(secret) || JSON.stringify(error).includes(secret),
+              ),
             },
           }
         : outcome,
     ).toEqual(
       expectedError
         ? { error: { ...expectedError, isA: true, leaksKey: false } }
-        : { result: entry.expect.results ?? entry.expect.result },
+        : {
+            result: entry.expect.results ?? entry.expect.publishableKey ?? entry.expect.result,
+          },
     );
 
     const planned = entry.expect.delays ?? [];
@@ -167,15 +205,58 @@ describe("conformance", () => {
           ? entry.expect.request.authorization
           : authorization,
     });
+    if (entry.expect.keyFetches !== undefined) expect(keyFetches).toBe(entry.expect.keyFetches);
+    if (entry.expect.authorizations) {
+      expect(requests.map((request) => request.headers.authorization)).toEqual(
+        entry.expect.authorizations,
+      );
+    }
+
+    if (entry.expect.deviceProofs === undefined) {
+      expect(requests.filter((request) => request.headers.dpop !== undefined)).toEqual([]);
+    } else {
+      expect(requests.map((request) => request.deviceProof)).toEqual(
+        Array.from({ length: entry.expect.deviceProofs }, () => ({
+          valid: true,
+          problem: null,
+          thumbprint: deviceKey!.thumbprint,
+          jti: expect.any(String),
+        })),
+      );
+      expect(new Set(requests.map((request) => request.deviceProof!.jti)).size).toBe(
+        entry.expect.deviceProofs,
+      );
+    }
+
+    const shape = (request: Recorded) => ({
+      method: request.method,
+      path: request.path,
+      json: /^application\/json/.test(request.headers["content-type"] ?? ""),
+      userAgent: new RegExp(userAgent).test(request.headers["user-agent"] ?? ""),
+    });
+
+    if (entry.method === "createPublishableKey") {
+      expect(requests.map(shape)).toEqual(
+        requests.map(() => ({
+          method: "POST",
+          path: "/v1/publishable-keys",
+          json: true,
+          userAgent: true,
+        })),
+      );
+      for (const request of requests) {
+        expect(JSON.parse(request.body)).toEqual(entry.expect.request?.body ?? {});
+      }
+
+      return;
+    }
+
     const sent = requests.map((request) => (JSON.parse(request.body) as { text: string }).text);
 
     expect(
       requests.map((request, index) => ({
+        ...shape(request),
         text: sent[index],
-        method: request.method,
-        path: request.path,
-        json: /^application\/json/.test(request.headers["content-type"] ?? ""),
-        userAgent: new RegExp(userAgent).test(request.headers["user-agent"] ?? ""),
         keys: Object.keys(JSON.parse(request.body) as object),
       })),
     ).toEqual(

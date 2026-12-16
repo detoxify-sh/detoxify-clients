@@ -12,8 +12,8 @@ class TestClient < Minitest::Test
   def test_nil_means_no_key_even_with_one_in_the_environment
     saved = ENV.fetch("DETOXIFY_API_KEY", nil)
     ENV["DETOXIFY_API_KEY"] = "dtx_from_env"
-    assert_nil DetoxifySh::Client.new(api_key: nil).send(:headers)["authorization"]
-    assert_equal "Bearer dtx_from_env", DetoxifySh::Client.new.send(:headers)["authorization"]
+    assert_nil DetoxifySh::Client.new(api_key: nil).send(:credential)
+    assert_equal "dtx_from_env", DetoxifySh::Client.new.send(:credential)
   ensure
     saved.nil? ? ENV.delete("DETOXIFY_API_KEY") : ENV["DETOXIFY_API_KEY"] = saved
   end
@@ -62,7 +62,7 @@ class TestClient < Minitest::Test
   def recording(*outcomes, **options)
     client = DetoxifySh::Client.new(api_key: nil, **options)
     texts = []
-    client.define_singleton_method(:attempt) do |body|
+    client.define_singleton_method(:attempt) do |_path, body, _key, _read|
       texts << JSON.parse(body)["text"]
       outcomes[[texts.size - 1, outcomes.size - 1].min]
     end
@@ -137,5 +137,240 @@ class TestClient < Minitest::Test
     ))
     assert_predicate result.model, :frozen?
     assert_predicate result.scores, :frozen?
+  end
+
+  # Client mode.
+
+  EXPIRED = [
+    DetoxifySh::AuthenticationError.new("Expired.", code: "publishable_key_expired", status: 401), false
+  ].freeze
+
+  # A client in client mode whose attempts are answered by the block, which is given the key
+  # each was sent with.
+  def keyed(publishable_key, **options, &answer)
+    client = DetoxifySh::Client.new(mode: :client, publishable_key: publishable_key, cache: false, **options)
+    client.define_singleton_method(:attempt) { |_path, _body, key, _read| answer.call(key) }
+    client
+  end
+
+  def configuration
+    yield
+    "no error"
+  rescue DetoxifySh::DetoxifyError => e
+    assert_nil e.status
+    e.code
+  end
+
+  def with_environment_key(value)
+    saved = ENV.fetch("DETOXIFY_API_KEY", nil)
+    ENV["DETOXIFY_API_KEY"] = value
+    yield
+  ensure
+    saved.nil? ? ENV.delete("DETOXIFY_API_KEY") : ENV["DETOXIFY_API_KEY"] = saved
+  end
+
+  def test_the_mode_is_server_unless_asked_for
+    assert_equal :server, DetoxifySh::Client.new(api_key: nil).mode
+    assert_equal :client, DetoxifySh::Client.new(mode: :client).mode
+    assert_equal :client, DetoxifySh::Client.new(mode: "client").mode
+  end
+
+  def test_refuses_a_mode_it_does_not_know
+    assert_equal "invalid_configuration", configuration { DetoxifySh::Client.new(mode: :browser) }
+    assert_equal "invalid_configuration", configuration { DetoxifySh::Client.new(mode: 1) }
+  end
+
+  def test_a_publishable_key_means_client_mode
+    with_environment_key("dtx_from_env") do
+      by_string = DetoxifySh::Client.new(publishable_key: "dtxp_app")
+      by_callable = DetoxifySh::Client.new(publishable_key: -> { "dtxp_fetched" })
+      assert_equal %i[client client], [by_string.mode, by_callable.mode]
+      assert_equal "dtxp_app", by_string.send(:credential)
+      assert_equal "dtxp_fetched", by_callable.send(:credential)
+    end
+    # So an API key beside it is refused, as anywhere in client mode.
+    assert_equal "invalid_configuration",
+                 configuration { DetoxifySh::Client.new(api_key: "dtx_k", publishable_key: "dtxp_k") }
+  end
+
+  def test_client_mode_never_reads_the_environment
+    with_environment_key("dtx_from_env") do
+      assert_nil DetoxifySh::Client.new(mode: :client).send(:credential)
+      assert_equal "dtxp_app",
+                   DetoxifySh::Client.new(mode: :client, publishable_key: "dtxp_app").send(:credential)
+    end
+  end
+
+  def test_client_mode_refuses_an_api_key_wherever_it_is_given
+    assert_equal "invalid_configuration", configuration { DetoxifySh::Client.new(mode: :client, api_key: "dtx_k") }
+    assert_equal "invalid_configuration",
+                 configuration { DetoxifySh::Client.new(mode: :client, publishable_key: "dtx_k") }
+    assert_equal "invalid_configuration", configuration { DetoxifySh::Client.new(mode: :client, publishable_key: 42) }
+  end
+
+  def test_server_mode_refuses_a_publishable_key_wherever_it_is_given
+    assert_equal "invalid_configuration", configuration { DetoxifySh::Client.new(api_key: "dtxp_k") }
+    assert_equal "invalid_configuration",
+                 configuration { DetoxifySh::Client.new(mode: :server, api_key: "dtx_k", publishable_key: "dtxp_k") }
+    assert_equal "invalid_configuration",
+                 configuration { DetoxifySh::Client.new(mode: :server, publishable_key: -> { "dtxp_k" }) }
+    with_environment_key("dtxp_misplaced") do
+      assert_equal "invalid_configuration", configuration { DetoxifySh::Client.new }
+    end
+  end
+
+  def test_never_puts_a_refused_key_in_the_error
+    [
+      -> { DetoxifySh::Client.new(mode: :client, api_key: "dtx_secret_value") },
+      -> { DetoxifySh::Client.new(mode: :client, publishable_key: "dtx_secret_value") },
+      -> { DetoxifySh::Client.new(api_key: "dtxp_secret_value") }
+    ].each do |make|
+      error = assert_raises(DetoxifySh::DetoxifyError, &make)
+      refute_includes error.full_message, "secret_value"
+      refute_includes error.inspect, "secret_value"
+    end
+  end
+
+  def test_the_client_never_shows_its_publishable_key
+    refute_includes DetoxifySh::Client.new(mode: :client, publishable_key: "dtxp_secret").inspect, "dtxp_secret"
+  end
+
+  def test_minting_is_for_server_mode_with_an_api_key
+    assert_equal "invalid_configuration",
+                 configuration { DetoxifySh::Client.new(mode: :client).create_publishable_key }
+    assert_equal "invalid_configuration",
+                 configuration { DetoxifySh::Client.new(api_key: nil).create_publishable_key }
+  end
+
+  def test_minting_sends_only_what_is_given_and_is_never_cached
+    client = DetoxifySh::Client.new(api_key: "dtx_k")
+    sent = []
+    client.define_singleton_method(:attempt) do |path, body, key, read|
+      sent << [path, JSON.parse(body), key]
+      read.call({ "id" => "pk_1", "publishable_key" => "dtxp_1", "expires_at" => "2030-01-01T00:00:00.000Z" })
+    end
+
+    minted = client.create_publishable_key(device_key: "thumbprint", max_units: 5)
+    client.create_publishable_key
+
+    assert_equal [
+      ["/v1/publishable-keys", { "device_key" => "thumbprint", "max_units" => 5 }, "dtx_k"],
+      ["/v1/publishable-keys", {}, "dtx_k"]
+    ], sent
+    assert_equal ["pk_1", "dtxp_1", "2030-01-01T00:00:00.000Z"], [minted.id, minted.key, minted.expires_at]
+    assert_equal [nil, nil, nil, nil], [minted.allowed_origins, minted.device_key, minted.max_units, minted.label]
+    assert_predicate minted, :frozen?
+  end
+
+  def test_fetches_a_key_once_for_calls_made_together_and_keeps_it_for_later_ones
+    fetches = 0
+    seen = Queue.new
+    source = lambda do
+      fetches += 1
+      sleep 0.05
+      "dtxp_#{fetches}"
+    end
+    client = keyed(source) do |key|
+      seen << key
+      RESULT
+    end
+
+    %w[a b c].map { |text| Thread.new { client.analyze(text) } }.each(&:join)
+    client.analyze("d")
+
+    assert_equal 1, fetches
+    assert_equal ["dtxp_1"] * 4, Array.new(seen.size) { seen.pop }
+  end
+
+  def test_replaces_an_expired_key_once_for_calls_that_find_it_expired_together
+    fetches = 0
+    # The first key is refused only once all three calls have sent it, so each finds it expired.
+    sent_first = Queue.new
+    release = Queue.new
+    source = lambda do
+      fetches += 1
+      sleep 0.05 if fetches > 1
+      "dtxp_#{fetches}"
+    end
+    client = keyed(source) do |key|
+      next RESULT unless key == "dtxp_1"
+
+      sent_first << true
+      release.pop
+      EXPIRED
+    end
+
+    threads = %w[a b c].map { |text| Thread.new { client.analyze(text) } }
+    3.times { sent_first.pop }
+    3.times { release << true }
+    threads.each(&:join)
+
+    assert_equal 2, fetches
+  end
+
+  def test_replaces_an_expired_key_at_once_without_a_wait_or_a_retry
+    keys = %w[dtxp_1 dtxp_2]
+    delays = []
+    seen = []
+    client = keyed(-> { keys.shift }, max_retries: 0, sleep: ->(seconds) { delays << seconds }) do |key|
+      seen << key
+      key == "dtxp_1" ? EXPIRED : RESULT
+    end
+
+    assert_same RESULT, client.analyze("hi")
+    assert_equal %w[dtxp_1 dtxp_2], seen
+    assert_empty delays
+  end
+
+  def test_refuses_an_api_key_its_key_source_returns_without_sending_it
+    calls = 0
+    client = keyed(-> { "dtx_leaked_from_the_server" }) do
+      calls += 1
+      RESULT
+    end
+
+    error = assert_raises(DetoxifySh::DetoxifyError) { client.analyze("hi") }
+    assert_equal "invalid_configuration", error.code
+    refute_includes error.full_message, "leaked"
+    assert_equal 0, calls
+  end
+
+  def test_passes_on_what_its_key_source_raises_and_asks_again_next_time
+    failing = true
+    source = lambda do
+      raise IOError, "your server said no" if failing
+
+      "dtxp_ok"
+    end
+    client = keyed(source) { RESULT }
+
+    error = assert_raises(IOError) { client.analyze("hi") }
+    assert_equal "your server said no", error.message
+    failing = false
+    assert_same RESULT, client.analyze("hi")
+  end
+
+  def test_raises_an_expired_fixed_key_as_an_authentication_error
+    attempts = 0
+    client = keyed("dtxp_fixed") do
+      attempts += 1
+      EXPIRED
+    end
+
+    assert_raises(DetoxifySh::AuthenticationError) { client.analyze("hi") }
+    assert_equal 1, attempts
+  end
+
+  def test_any_object_that_answers_call_can_fetch_the_key
+    source = Object.new
+    def source.call = "dtxp_from_an_object"
+    seen = []
+    client = keyed(source) do |key|
+      seen << key
+      RESULT
+    end
+
+    client.analyze("hi")
+    assert_equal ["dtxp_from_an_object"], seen
   end
 end

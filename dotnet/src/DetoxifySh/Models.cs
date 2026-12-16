@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 
 namespace DetoxifySh
 {
@@ -91,5 +92,68 @@ namespace DetoxifySh
 
         /// <summary>What is wrong with it.</summary>
         public string Message { get; }
+    }
+
+    /// <summary>What a publishable key is locked to. Each is optional; the API applies its defaults to the rest.</summary>
+    public sealed class PublishableKeyOptions
+    {
+        /// <summary>How long until the key expires, from a minute to a day, sent as whole seconds. Default an hour.</summary>
+        public TimeSpan? ExpiresIn { get; set; }
+
+        /// <summary>
+        /// Origins the key may be used from, such as <c>https://app.example.com</c> or
+        /// <c>https://*.example.com</c>. Browsers enforce this; a program can send any origin, so
+        /// also keep the key short-lived or capped.
+        /// </summary>
+        public IReadOnlyList<string>? AllowedOrigins { get; set; }
+
+        /// <summary>Locks the key to one device: the <see cref="DetoxifySh.DeviceKey.Thumbprint"/> of the device key it made.</summary>
+        public string? DeviceKey { get; set; }
+
+        /// <summary>The most units the key may use in its life.</summary>
+        public long? MaxUnits { get; set; }
+
+        /// <summary>Your own name for whoever the key is for, shown beside its usage. No personal data.</summary>
+        public string? Label { get; set; }
+    }
+
+    /// <summary>A publishable key, as <see cref="IDetoxifyClient.CreatePublishableKeyAsync"/> returns it.</summary>
+    public sealed class PublishableKey
+    {
+        /// <summary>Creates a publishable key.</summary>
+        public PublishableKey(string id, string key, string expiresAt, IReadOnlyList<string>? allowedOrigins = null, string? deviceKey = null, long? maxUnits = null, string? label = null)
+        {
+            Id = id;
+            Key = key;
+            ExpiresAt = expiresAt;
+            AllowedOrigins = allowedOrigins;
+            DeviceKey = deviceKey;
+            MaxUnits = maxUnits;
+            Label = label;
+        }
+
+        /// <summary>The key's id, which its usage is listed under. Not a credential.</summary>
+        public string Id { get; }
+
+        /// <summary>The key itself (<c>dtxp_…</c>): what you send to the browser or device.</summary>
+        public string Key { get; }
+
+        /// <summary>When it stops working, ISO 8601, as the API wrote it.</summary>
+        public string ExpiresAt { get; }
+
+        /// <summary>The origins it may be used from, or null for any.</summary>
+        public IReadOnlyList<string>? AllowedOrigins { get; }
+
+        /// <summary>The thumbprint of the device key it is locked to, or null.</summary>
+        public string? DeviceKey { get; }
+
+        /// <summary>The most units it may use, or null for no cap of its own.</summary>
+        public long? MaxUnits { get; }
+
+        /// <summary>The label it was given, or null.</summary>
+        public string? Label { get; }
+
+        /// <summary>Names the key by its id only: the key itself is a credential, and this ends up in logs.</summary>
+        public override string ToString() => $"PublishableKey {{ Id = {Id}, ExpiresAt = {ExpiresAt} }}";
     }
 }

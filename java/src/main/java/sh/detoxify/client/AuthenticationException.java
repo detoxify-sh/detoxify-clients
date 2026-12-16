@@ -2,7 +2,10 @@ package sh.detoxify.client;
 
 import java.util.List;
 
-/** The API key was not accepted ({@code unauthorized}). */
+/**
+ * The key was not accepted ({@code unauthorized}), or a publishable key has expired ({@code
+ * publishable_key_expired}): fetch a new one from your server.
+ */
 public class AuthenticationException extends DetoxifyException {
   private static final long serialVersionUID = 1L;
 

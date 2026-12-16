@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import threading
+import time
 from email.utils import format_datetime
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -209,3 +211,338 @@ def test_the_async_client_can_turn_the_cache_off() -> None:
 
     asyncio.run(run())
     assert texts == ["hi", "hi"]
+
+
+# Client mode.
+
+
+def expired() -> httpx.Response:
+    return httpx.Response(401, json={"error": {"code": "publishable_key_expired", "message": "Expired."}})
+
+
+def authorizations(handle: object = None) -> tuple[httpx.MockTransport, list[str | None]]:
+    """A transport answering ``ok()`` (or what ``handle`` says for a key), and the keys it was sent."""
+    seen: list[str | None] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        seen.append(request.headers.get("authorization"))
+        return handle(seen[-1]) if callable(handle) else ok()
+
+    return httpx.MockTransport(respond), seen
+
+
+def configuration(make: object) -> detoxify_sh.DetoxifyError:
+    assert callable(make)
+    with pytest.raises(detoxify_sh.DetoxifyError) as raised:
+        make()
+    assert type(raised.value) is detoxify_sh.DetoxifyError
+    assert raised.value.code == "invalid_configuration"
+    assert raised.value.status is None
+    return raised.value
+
+
+def test_is_server_mode_unless_asked() -> None:
+    assert detoxify_sh.Detoxify().mode == "server"
+    assert detoxify_sh.Detoxify(mode="client").mode == "client"
+    assert detoxify_sh.AsyncDetoxify(mode="client").mode == "client"
+
+
+def test_a_publishable_key_means_client_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DETOXIFY_API_KEY", "dtx_from_env")
+    mock, seen = authorizations()
+    http = httpx.Client(transport=mock)
+    by_string = detoxify_sh.Detoxify(publishable_key="dtxp_app", cache=False, http_client=http)
+    by_function = detoxify_sh.Detoxify(publishable_key=lambda: "dtxp_fetched", cache=False, http_client=http)
+    assert (by_string.mode, by_function.mode) == ("client", "client")
+    assert detoxify_sh.AsyncDetoxify(publishable_key="dtxp_app").mode == "client"
+    by_string.analyze("hi")
+    by_function.analyze("hi")
+    assert seen == ["Bearer dtxp_app", "Bearer dtxp_fetched"]
+    # So an API key beside it is refused, as anywhere in client mode.
+    configuration(lambda: detoxify_sh.Detoxify("dtx_k", publishable_key="dtxp_k"))
+
+
+def test_refuses_a_mode_it_does_not_know() -> None:
+    configuration(lambda: detoxify_sh.Detoxify(mode="browser"))  # type: ignore[arg-type]
+
+
+def test_client_mode_never_reads_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DETOXIFY_API_KEY", "dtx_from_env")
+    mock, seen = authorizations()
+    http = httpx.Client(transport=mock)
+    detoxify_sh.Detoxify(mode="client", http_client=http).analyze("hi")
+    detoxify_sh.Detoxify(mode="client", publishable_key="dtxp_app", http_client=http).analyze("hi")
+    assert seen == [None, "Bearer dtxp_app"]
+
+
+def test_refuses_an_api_key_from_the_environment_that_is_a_publishable_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DETOXIFY_API_KEY", "dtxp_misplaced")
+    configuration(lambda: detoxify_sh.Detoxify())
+
+
+def test_refuses_a_publishable_key_or_a_key_function_in_server_mode() -> None:
+    configuration(lambda: detoxify_sh.Detoxify("dtx_k", mode="server", publishable_key="dtxp_k"))
+    configuration(lambda: detoxify_sh.Detoxify(None, mode="server", publishable_key=lambda: "dtxp_k"))
+    configuration(lambda: detoxify_sh.AsyncDetoxify(None, mode="server", publishable_key="dtxp_k"))
+
+
+def test_never_puts_a_refused_key_in_the_error() -> None:
+    for make in (
+        lambda: detoxify_sh.Detoxify("dtx_secret_value", mode="client"),
+        lambda: detoxify_sh.Detoxify(mode="client", publishable_key="dtx_secret_value"),
+        lambda: detoxify_sh.Detoxify("dtxp_secret_value"),
+        lambda: detoxify_sh.AsyncDetoxify("dtx_secret_value", mode="client"),
+    ):
+        error = configuration(make)
+        assert "secret_value" not in str(error) and "secret_value" not in repr(error)
+
+
+def test_fetches_a_key_once_for_threads_that_call_together_and_keeps_it() -> None:
+    fetches: list[int] = []
+
+    def fetch_key() -> str:
+        fetches.append(1)
+        time.sleep(0.05)
+        return f"dtxp_{len(fetches)}"
+
+    mock, seen = authorizations()
+    client = detoxify_sh.Detoxify(
+        mode="client", publishable_key=fetch_key, cache=False, http_client=httpx.Client(transport=mock)
+    )
+    threads = [threading.Thread(target=client.analyze, args=(text,)) for text in "abc"]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    client.analyze("d")
+    assert len(fetches) == 1
+    assert seen == ["Bearer dtxp_1"] * 4
+
+
+def test_replaces_an_expired_key_once_for_threads_that_find_it_expired_together() -> None:
+    fetches: list[int] = []
+    # Every thread has been refused the first key before any asks for another.
+    refused = threading.Barrier(3)
+
+    def fetch_key() -> str:
+        fetches.append(1)
+        return f"dtxp_{len(fetches)}"
+
+    def handle(authorization: str | None) -> httpx.Response:
+        if authorization == "Bearer dtxp_1":
+            refused.wait(timeout=5)
+            return expired()
+        return ok()
+
+    mock, seen = authorizations(handle)
+    client = detoxify_sh.Detoxify(
+        mode="client", publishable_key=fetch_key, cache=False, http_client=httpx.Client(transport=mock)
+    )
+    threads = [threading.Thread(target=client.analyze, args=(text,)) for text in "abc"]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert len(fetches) == 2
+    assert sorted(filter(None, seen)) == ["Bearer dtxp_1"] * 3 + ["Bearer dtxp_2"] * 3
+
+
+def test_refuses_an_api_key_its_key_function_returns_without_sending_it() -> None:
+    mock, seen = authorizations()
+    client = detoxify_sh.Detoxify(
+        mode="client", publishable_key=lambda: "dtx_leaked_from_the_server", http_client=httpx.Client(transport=mock)
+    )
+    error = configuration(lambda: client.analyze("hi"))
+    assert "leaked" not in str(error)
+    assert seen == []
+
+
+def test_passes_on_what_its_key_function_raises_and_asks_again_next_time() -> None:
+    failure = RuntimeError("your server said no")
+    fail = [True]
+
+    def fetch_key() -> str:
+        if fail[0]:
+            raise failure
+        return "dtxp_ok"
+
+    mock, seen = authorizations()
+    client = detoxify_sh.Detoxify(mode="client", publishable_key=fetch_key, http_client=httpx.Client(transport=mock))
+    with pytest.raises(RuntimeError) as raised:
+        client.analyze("hi")
+    assert raised.value is failure
+    fail[0] = False
+    client.analyze("hi")
+    assert seen == ["Bearer dtxp_ok"]
+
+
+def test_raises_an_expired_fixed_key_as_an_authentication_error() -> None:
+    mock, seen = authorizations(lambda _: expired())
+    client = detoxify_sh.Detoxify(mode="client", publishable_key="dtxp_fixed", http_client=httpx.Client(transport=mock))
+    with pytest.raises(detoxify_sh.AuthenticationError) as raised:
+        client.analyze("hi")
+    assert raised.value.code == "publishable_key_expired"
+    assert seen == ["Bearer dtxp_fixed"]
+
+
+def test_replaces_an_expired_key_for_each_segment_of_a_long_text() -> None:
+    fetches: list[int] = []
+
+    def fetch_key() -> str:
+        fetches.append(1)
+        return f"dtxp_{len(fetches)}"
+
+    # Each key is good for one request, so both segments find theirs expired.
+    used: set[str | None] = set()
+
+    def handle(authorization: str | None) -> httpx.Response:
+        if authorization in used or authorization == "Bearer dtxp_1":
+            used.add(authorization)
+            return expired()
+        used.add(authorization)
+        return ok()
+
+    mock, seen = authorizations(handle)
+    client = detoxify_sh.Detoxify(mode="client", publishable_key=fetch_key, http_client=httpx.Client(transport=mock))
+    text = "a" * detoxify_sh.MAX_TEXT_LENGTH + " " + "b" * 10
+    assert len(client.analyze_segments(text)) == 2
+    assert seen == ["Bearer dtxp_1", "Bearer dtxp_2", "Bearer dtxp_2", "Bearer dtxp_3"]
+
+
+def test_the_async_client_shares_one_fetch_between_calls_in_flight_together() -> None:
+    fetches: list[int] = []
+
+    async def fetch_key() -> str:
+        fetches.append(1)
+        await asyncio.sleep(0.01)
+        return f"dtxp_{len(fetches)}"
+
+    mock, seen = authorizations(lambda key: expired() if key == "Bearer dtxp_1" else ok())
+
+    async def run() -> None:
+        async with detoxify_sh.AsyncDetoxify(
+            mode="client", publishable_key=fetch_key, cache=False, http_client=httpx.AsyncClient(transport=mock)
+        ) as client:
+            await asyncio.gather(client.analyze("a"), client.analyze("b"), client.analyze("c"))
+            await client.analyze("d")
+
+    asyncio.run(run())
+    # One fetch before the first requests, and one more when all three were refused together.
+    assert len(fetches) == 2
+    assert seen == ["Bearer dtxp_1"] * 3 + ["Bearer dtxp_2"] * 4
+
+
+def test_the_async_client_takes_a_plain_function_too_and_refuses_an_api_key_from_it() -> None:
+    mock, seen = authorizations()
+
+    async def run() -> None:
+        http = httpx.AsyncClient(transport=mock)
+        await detoxify_sh.AsyncDetoxify(mode="client", publishable_key=lambda: "dtxp_plain", http_client=http).analyze(
+            "hi"
+        )
+
+        async def leaked() -> str:
+            return "dtx_leaked_from_the_server"
+
+        client = detoxify_sh.AsyncDetoxify(mode="client", publishable_key=leaked, http_client=http)
+        with pytest.raises(detoxify_sh.DetoxifyError) as raised:
+            await client.analyze("hi")
+        assert raised.value.code == "invalid_configuration"
+        assert "leaked" not in str(raised.value)
+
+    asyncio.run(run())
+    assert seen == ["Bearer dtxp_plain"]
+
+
+def test_the_async_client_passes_on_what_its_key_function_raises_and_asks_again() -> None:
+    failure = RuntimeError("your server said no")
+    fail = [True]
+
+    async def fetch_key() -> str:
+        if fail[0]:
+            raise failure
+        return "dtxp_ok"
+
+    mock, seen = authorizations()
+
+    async def run() -> None:
+        client = detoxify_sh.AsyncDetoxify(
+            mode="client", publishable_key=fetch_key, http_client=httpx.AsyncClient(transport=mock)
+        )
+        with pytest.raises(RuntimeError) as raised:
+            await client.analyze("hi")
+        assert raised.value is failure
+        fail[0] = False
+        await client.analyze("hi")
+
+    asyncio.run(run())
+    assert seen == ["Bearer dtxp_ok"]
+
+
+# Minting.
+
+
+def minted() -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={
+            "id": "pk_1",
+            "publishable_key": "dtxp_minted",
+            "expires_at": "2030-01-01T00:10:00.000Z",
+            "allowed_origins": ["https://app.example.com"],
+            "device_key": None,
+            "max_units": 200,
+            "label": None,
+        },
+    )
+
+
+def test_mints_a_frozen_key_and_never_caches_it() -> None:
+    seen: list[httpx.Request] = []
+    client = detoxify_sh.Detoxify("dtx_k", http_client=httpx.Client(transport=transport(minted(), seen=seen)))
+    key = client.create_publishable_key(expires_in=600, allowed_origins=("https://app.example.com",), max_units=200)
+    assert key == detoxify_sh.PublishableKey(
+        id="pk_1",
+        key="dtxp_minted",
+        expires_at="2030-01-01T00:10:00.000Z",
+        allowed_origins=("https://app.example.com",),
+        device_key=None,
+        max_units=200,
+        label=None,
+    )
+    with pytest.raises(AttributeError):
+        key.key = "other"  # type: ignore[misc]
+    client.create_publishable_key(expires_in=600, allowed_origins=["https://app.example.com"], max_units=200)
+    assert [str(request.url) for request in seen] == ["https://api.detoxify.sh/v1/publishable-keys"] * 2
+    assert json.loads(seen[0].content) == {
+        "expires_in": 600,
+        "allowed_origins": ["https://app.example.com"],
+        "max_units": 200,
+    }
+
+
+def test_passes_a_device_keys_thumbprint_through_when_minting() -> None:
+    seen: list[httpx.Request] = []
+    client = detoxify_sh.Detoxify("dtx_k", http_client=httpx.Client(transport=transport(minted(), seen=seen)))
+    client.create_publishable_key(device_key="0ZcOCORZNYy-DWpqq30jZyJGHTN0d2HglBV3uiguA4I")
+    assert json.loads(seen[0].content) == {"device_key": "0ZcOCORZNYy-DWpqq30jZyJGHTN0d2HglBV3uiguA4I"}
+
+
+def test_refuses_one_str_where_the_origins_go() -> None:
+    seen: list[httpx.Request] = []
+    client = detoxify_sh.Detoxify("dtx_k", http_client=httpx.Client(transport=transport(minted(), seen=seen)))
+    with pytest.raises(TypeError):
+        client.create_publishable_key(allowed_origins="https://app.example.com")
+    assert seen == []
+
+
+def test_cannot_mint_in_client_mode_or_without_an_api_key() -> None:
+    seen: list[httpx.Request] = []
+    http = httpx.Client(transport=transport(minted(), seen=seen))
+    configuration(
+        lambda: detoxify_sh.Detoxify(mode="client", publishable_key="dtxp_k", http_client=http).create_publishable_key()
+    )
+    configuration(lambda: detoxify_sh.Detoxify(None, http_client=http).create_publishable_key())
+    assert seen == []

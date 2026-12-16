@@ -9,8 +9,9 @@ namespace DetoxifySh
     /// </summary>
     /// <remarks>
     /// <see cref="Code"/> is the API's stable error code (a string, so a code newer than this
-    /// client still arrives); <c>"unexpected_response"</c> when the answer was not the API's; null
-    /// for a network problem. The message is for people and may change: branch on the code or the
+    /// client still arrives); <c>"unexpected_response"</c> when the answer was not the API's;
+    /// <c>"invalid_configuration"</c> when the client was set up in a way it refuses (an API key in
+    /// client mode, say), which is found before anything is sent; null for a network problem. The message is for people and may change: branch on the code or the
     /// type, not on it.
     /// </remarks>
     public class DetoxifyException : Exception
@@ -47,6 +48,10 @@ namespace DetoxifySh
 
         /// <summary>Seconds the API asked us to wait before trying again, if it said.</summary>
         public int? RetryAfter { get; }
+
+        /// <summary>A mistake in how the client was set up, found before anything is sent.</summary>
+        internal static DetoxifyException Configuration(string message) =>
+            new DetoxifyException(message, "invalid_configuration", null);
     }
 
     /// <summary>The request was not valid (<c>invalid_request</c>), or the text too long (<c>payload_too_large</c>).</summary>
@@ -57,7 +62,10 @@ namespace DetoxifySh
             : base(message, code, status, details, helpUrl, retryAfter, innerException) { }
     }
 
-    /// <summary>The API key was not accepted (<c>unauthorized</c>).</summary>
+    /// <summary>
+    /// The key was not accepted (<c>unauthorized</c>), or a publishable key has expired
+    /// (<c>publishable_key_expired</c>): fetch a new one from your server.
+    /// </summary>
     public class AuthenticationException : DetoxifyException
     {
         /// <summary>Creates the exception.</summary>
@@ -65,7 +73,23 @@ namespace DetoxifySh
             : base(message, code, status, details, helpUrl, retryAfter, innerException) { }
     }
 
-    /// <summary>The allowance is used up: the free plan's month, or the day's calls without a key. See <see cref="DetoxifyException.HelpUrl"/>.</summary>
+    /// <summary>
+    /// The key is genuine and may not be used this way (<c>key_not_allowed</c>): a publishable key
+    /// from an origin or device it is not locked to, or used for anything but analyzing.
+    /// </summary>
+    public class PermissionDeniedException : DetoxifyException
+    {
+        /// <summary>Creates the exception.</summary>
+        public PermissionDeniedException(string message, string? code, int? status, IReadOnlyList<ErrorDetail>? details = null, string? helpUrl = null, int? retryAfter = null, Exception? innerException = null)
+            : base(message, code, status, details, helpUrl, retryAfter, innerException) { }
+    }
+
+    /// <summary>
+    /// The allowance is used up: the free plan's month (<c>quota_exceeded</c>), the day's calls
+    /// without a key (<c>anonymous_quota_exceeded</c>), or the units a publishable key was given
+    /// (<c>publishable_key_exhausted</c>). <see cref="DetoxifyException.HelpUrl"/> says where to get
+    /// more, when there is somewhere.
+    /// </summary>
     public class QuotaExceededException : DetoxifyException
     {
         /// <summary>Creates the exception.</summary>

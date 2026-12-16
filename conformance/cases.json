@@ -8,7 +8,7 @@
     "expect.attempts: how many requests the server recorded (null: not checked). expect.request: checked on the first request; null means absent.",
     "Every request: POST <base>/v1/analyze, content-type application/json, body parsing to exactly {text}, user-agent matching userAgent.",
     "Every error: class ('Error' is 'Exception' in Java, .NET and Dart; Go, Rust and Swift map a class to their own form, and the shell to an exit status, see their runners), code, status, helpUrl, details and retryAfter as listed, message when listed,",
-    "and its string form never contains apiKey.",
+    "and its string form never contains apiKey, nor any publishable key the case uses.",
     "Long texts. maxTextLength is the longest text the API takes, in UTF-16 code units; every client carries the number and counts in those units, whatever its strings are made of.",
     "A case's text is its text followed by each run in repeat (unit, times over), when it has one. method is analyze (the default) or analyzeSegments, whose list is compared with expect.results.",
     "client.splitLongTexts false turns splitting off (the default is on). A text no longer than maxTextLength is always one request.",
@@ -17,7 +17,19 @@
     "Segments made only of those four whitespace characters are dropped; if none is left, the text is sent whole. Segments are sent one after another, each as its own call (its own retries and its own cache entry);",
     "the first error is raised and nothing more is sent. analyze returns the first segment's model and, for each score, the highest among the segments.",
     "expect.segments, when listed: the k-th request's text has that many UTF-16 code units, and the requests' texts joined are the start of the case's text. When not listed, every request's text is the case's text.",
-    "A segment the client has cached is not sent again, so a case's segments all differ."
+    "A segment the client has cached is not sent again, so a case's segments all differ.",
+    "Publishable keys. client.mode is 'server' or 'client'. A case without one means server mode, and its runner says so to the client, unless the case gives a publishable key (client.publishableKey or client.publishableKeys): then the runner leaves the mode unsaid, and the client must take it to be client mode. (Left to itself with no key of either kind, a client is in server mode except where it can only be on someone else's device: the Node.js client in a browser or React Native, Swift on iOS, tvOS, watchOS and visionOS, Java on Android, Dart under Flutter. An explicit mode always wins. No case can show that; each such client's own tests do.) In client mode the credential is client.publishableKey, a string; or client.publishableKeys, for which the runner gives the client a function that returns them in order (the last repeating) and counts its calls (expect.keyFetches).",
+    "The function is asked for a key before the first request that needs one, and again, once for each request's worth of text (each segment), when the API answers publishable_key_expired; the request is then sent again at once with the new key, without a wait and without using up a retry. Calls in flight together share one fetch, where the language has calls in flight together. What the function raises is the call's error, unchanged; a key it returns that starts 'dtx_' is invalid_configuration and is not sent.",
+    "expect.authorizations, when listed, is each request's Authorization header in order.",
+    "An error of code invalid_configuration (class DetoxifyError, status null) is a mistake in how the client was set up, found before anything is sent: an API key (anything starting 'dtx_') given to a client in client mode, as apiKey or as the publishable key; a publishable key (starting 'dtxp_') given as apiKey; a publishable key or a way to fetch one given in server mode; minting in client mode or with no API key.",
+    "It may be raised when the client is made or when the method is called: a runner counts both as the case's outcome. In client mode DETOXIFY_API_KEY is never read.",
+    "method createPublishableKey has params in place of text: expiresIn (seconds), allowedOrigins, deviceKey, maxUnits, label, each optional. The request is POST <base>/v1/publishable-keys, content-type application/json, with the API key, and a body parsing to exactly expect.request.body: each param given, under the API's name (expires_in, allowed_origins, device_key, max_units, label), and nothing else.",
+    "Its result is compared with expect.publishableKey: id, key (the API's publishable_key), expiresAt (the API's string, unchanged), allowedOrigins, deviceKey, maxUnits and label, null where the API said null. A 200 without a string id, publishable_key and expires_at is unexpected_response. It is retried like analyze and never cached.",
+    "requires: what a case needs of a client beyond the common surface; a runner whose client lacks one skips the case. 'deviceProof': the client can sign DPoP proofs (RFC 9449) for a device-locked publishable key.",
+    "client.deviceKey true: the runner makes a P-256 device key the way an app would (the client's own helper where it has one) and gives it to the client. Every request then carries a DPoP header: a JWS signed ES256 (the signature as r then s, 64 bytes, not DER),",
+    "with header {typ: 'dpop+jwt', alg: 'ES256', jwk: the public key as {kty, crv, x, y}} and payload {jti: unique to the request, htm: the method, htu: the request's URL without query or fragment, iat: now in seconds, ath: base64url of the SHA-256 of the publishable key as sent}.",
+    "The server checks each proof and records the outcome as deviceProof on the request it lists: {valid, problem, thumbprint, jti}. expect.deviceProofs is how many requests there were; each must have a valid proof, all with one thumbprint (the RFC 7638 SHA-256 thumbprint of the device key, which is what an app sends its server as deviceKey), and each a jti of its own.",
+    "Without a device key no DPoP header is sent."
   ],
   "apiKey": "dtx_conformance_0123456789abcdef",
   "userAgent": "^detoxify-sh-(node|python|ruby|php|java|dotnet|go|rust|elixir|swift|dart|shell)/\\d+\\.\\d+\\.\\d+(-[0-9A-Za-z.]+)? \\(.+\\)$",
@@ -730,6 +742,105 @@
         },
         "attempts": 3,
         "delays": ["backoff", "backoff"]
+      }
+    },
+    {
+      "name": "error_publishable_key_expired",
+      "description": "publishable_key_expired (401) raises AuthenticationError, without retrying: a client with nowhere to fetch another key from has nothing to retry with.",
+      "client": {
+        "apiKey": "dtx_conformance_0123456789abcdef",
+        "maxRetries": 2
+      },
+      "text": "hello",
+      "responses": [
+        {
+          "status": 401,
+          "body": {
+            "error": {
+              "code": "publishable_key_expired",
+              "message": "Message for publishable_key_expired."
+            }
+          }
+        }
+      ],
+      "expect": {
+        "error": {
+          "class": "AuthenticationError",
+          "code": "publishable_key_expired",
+          "status": 401,
+          "message": "Message for publishable_key_expired.",
+          "helpUrl": null,
+          "details": null,
+          "retryAfter": null
+        },
+        "attempts": 1,
+        "delays": []
+      }
+    },
+    {
+      "name": "error_key_not_allowed",
+      "description": "key_not_allowed (403) raises PermissionDeniedError, without retrying.",
+      "client": {
+        "apiKey": "dtx_conformance_0123456789abcdef",
+        "maxRetries": 2
+      },
+      "text": "hello",
+      "responses": [
+        {
+          "status": 403,
+          "body": {
+            "error": {
+              "code": "key_not_allowed",
+              "message": "Message for key_not_allowed."
+            }
+          }
+        }
+      ],
+      "expect": {
+        "error": {
+          "class": "PermissionDeniedError",
+          "code": "key_not_allowed",
+          "status": 403,
+          "message": "Message for key_not_allowed.",
+          "helpUrl": null,
+          "details": null,
+          "retryAfter": null
+        },
+        "attempts": 1,
+        "delays": []
+      }
+    },
+    {
+      "name": "error_publishable_key_exhausted",
+      "description": "publishable_key_exhausted (429) raises QuotaExceededError, without retrying.",
+      "client": {
+        "apiKey": "dtx_conformance_0123456789abcdef",
+        "maxRetries": 2
+      },
+      "text": "hello",
+      "responses": [
+        {
+          "status": 429,
+          "body": {
+            "error": {
+              "code": "publishable_key_exhausted",
+              "message": "Message for publishable_key_exhausted."
+            }
+          }
+        }
+      ],
+      "expect": {
+        "error": {
+          "class": "QuotaExceededError",
+          "code": "publishable_key_exhausted",
+          "status": 429,
+          "message": "Message for publishable_key_exhausted.",
+          "helpUrl": null,
+          "details": null,
+          "retryAfter": null
+        },
+        "attempts": 1,
+        "delays": []
       }
     },
     {
@@ -1566,6 +1677,835 @@
         ],
         "attempts": 1
       }
+    },
+    {
+      "name": "client_mode_key",
+      "description": "In client mode the publishable key is the credential.",
+      "client": {
+        "mode": "client",
+        "publishableKey": "dtxp_conformance_first_0123456789abcdef"
+      },
+      "text": "hello",
+      "responses": [
+        {
+          "status": 200,
+          "body": {
+            "model": "original",
+            "scores": {
+              "toxicity": 0.0007,
+              "severe_toxicity": 0.0001,
+              "obscene": 0.0002,
+              "threat": 0.00014,
+              "insult": 0.00018,
+              "identity_attack": 0.00014
+            }
+          }
+        }
+      ],
+      "expect": {
+        "result": {
+          "model": "original",
+          "scores": {
+            "toxicity": 0.0007,
+            "severe_toxicity": 0.0001,
+            "obscene": 0.0002,
+            "threat": 0.00014,
+            "insult": 0.00018,
+            "identity_attack": 0.00014
+          }
+        },
+        "attempts": 1,
+        "request": {
+          "authorization": "Bearer dtxp_conformance_first_0123456789abcdef"
+        }
+      }
+    },
+    {
+      "name": "publishable_key_means_client_mode",
+      "description": "A client given a publishable key and no mode is in client mode: the key is the credential and DETOXIFY_API_KEY is not read.",
+      "client": {
+        "publishableKey": "dtxp_conformance_first_0123456789abcdef"
+      },
+      "env": {
+        "DETOXIFY_API_KEY": "dtx_conformance_0123456789abcdef"
+      },
+      "text": "hello",
+      "responses": [
+        {
+          "status": 200,
+          "body": {
+            "model": "original",
+            "scores": {
+              "toxicity": 0.0007,
+              "severe_toxicity": 0.0001,
+              "obscene": 0.0002,
+              "threat": 0.00014,
+              "insult": 0.00018,
+              "identity_attack": 0.00014
+            }
+          }
+        }
+      ],
+      "expect": {
+        "result": {
+          "model": "original",
+          "scores": {
+            "toxicity": 0.0007,
+            "severe_toxicity": 0.0001,
+            "obscene": 0.0002,
+            "threat": 0.00014,
+            "insult": 0.00018,
+            "identity_attack": 0.00014
+          }
+        },
+        "attempts": 1,
+        "request": {
+          "authorization": "Bearer dtxp_conformance_first_0123456789abcdef"
+        }
+      }
+    },
+    {
+      "name": "told_server_mode_refuses_publishable_key",
+      "description": "A publishable key given to a client that was told it is in server mode is refused before anything is sent.",
+      "client": {
+        "mode": "server",
+        "publishableKey": "dtxp_conformance_first_0123456789abcdef"
+      },
+      "text": "hello",
+      "responses": [
+        {
+          "status": 200,
+          "body": {
+            "model": "original",
+            "scores": {
+              "toxicity": 0.0007,
+              "severe_toxicity": 0.0001,
+              "obscene": 0.0002,
+              "threat": 0.00014,
+              "insult": 0.00018,
+              "identity_attack": 0.00014
+            }
+          }
+        }
+      ],
+      "expect": {
+        "error": {
+          "class": "DetoxifyError",
+          "code": "invalid_configuration",
+          "status": null,
+          "helpUrl": null,
+          "details": null,
+          "retryAfter": null
+        },
+        "attempts": 0,
+        "delays": []
+      }
+    },
+    {
+      "name": "client_mode_ignores_environment",
+      "description": "In client mode DETOXIFY_API_KEY is never read: with no publishable key the call is anonymous.",
+      "client": {
+        "mode": "client"
+      },
+      "env": {
+        "DETOXIFY_API_KEY": "dtx_conformance_0123456789abcdef"
+      },
+      "text": "hello",
+      "responses": [
+        {
+          "status": 200,
+          "body": {
+            "model": "original",
+            "scores": {
+              "toxicity": 0.0007,
+              "severe_toxicity": 0.0001,
+              "obscene": 0.0002,
+              "threat": 0.00014,
+              "insult": 0.00018,
+              "identity_attack": 0.00014
+            }
+          }
+        }
+      ],
+      "expect": {
+        "result": {
+          "model": "original",
+          "scores": {
+            "toxicity": 0.0007,
+            "severe_toxicity": 0.0001,
+            "obscene": 0.0002,
+            "threat": 0.00014,
+            "insult": 0.00018,
+            "identity_attack": 0.00014
+          }
+        },
+        "attempts": 1,
+        "request": {
+          "authorization": null
+        }
+      }
+    },
+    {
+      "name": "client_mode_refuses_api_key",
+      "description": "In client mode an API key is refused before anything is sent, so one shipped to a browser or device by mistake is noticed at once.",
+      "client": {
+        "mode": "client",
+        "apiKey": "dtx_conformance_0123456789abcdef"
+      },
+      "text": "hello",
+      "responses": [
+        {
+          "status": 200,
+          "body": {
+            "model": "original",
+            "scores": {
+              "toxicity": 0.0007,
+              "severe_toxicity": 0.0001,
+              "obscene": 0.0002,
+              "threat": 0.00014,
+              "insult": 0.00018,
+              "identity_attack": 0.00014
+            }
+          }
+        }
+      ],
+      "expect": {
+        "error": {
+          "class": "DetoxifyError",
+          "code": "invalid_configuration",
+          "status": null,
+          "helpUrl": null,
+          "details": null,
+          "retryAfter": null
+        },
+        "attempts": 0,
+        "delays": []
+      }
+    },
+    {
+      "name": "client_mode_refuses_api_key_as_publishable",
+      "description": "Nor is an API key accepted where the publishable key goes.",
+      "client": {
+        "mode": "client",
+        "publishableKey": "dtx_conformance_0123456789abcdef"
+      },
+      "text": "hello",
+      "responses": [
+        {
+          "status": 200,
+          "body": {
+            "model": "original",
+            "scores": {
+              "toxicity": 0.0007,
+              "severe_toxicity": 0.0001,
+              "obscene": 0.0002,
+              "threat": 0.00014,
+              "insult": 0.00018,
+              "identity_attack": 0.00014
+            }
+          }
+        }
+      ],
+      "expect": {
+        "error": {
+          "class": "DetoxifyError",
+          "code": "invalid_configuration",
+          "status": null,
+          "helpUrl": null,
+          "details": null,
+          "retryAfter": null
+        },
+        "attempts": 0,
+        "delays": []
+      }
+    },
+    {
+      "name": "server_mode_refuses_publishable_key",
+      "description": "In server mode a publishable key is refused as the API key, and the publishableKey option is refused: a mix-up fails loudly.",
+      "client": {
+        "apiKey": "dtxp_conformance_first_0123456789abcdef"
+      },
+      "text": "hello",
+      "responses": [
+        {
+          "status": 200,
+          "body": {
+            "model": "original",
+            "scores": {
+              "toxicity": 0.0007,
+              "severe_toxicity": 0.0001,
+              "obscene": 0.0002,
+              "threat": 0.00014,
+              "insult": 0.00018,
+              "identity_attack": 0.00014
+            }
+          }
+        }
+      ],
+      "expect": {
+        "error": {
+          "class": "DetoxifyError",
+          "code": "invalid_configuration",
+          "status": null,
+          "helpUrl": null,
+          "details": null,
+          "retryAfter": null
+        },
+        "attempts": 0,
+        "delays": []
+      }
+    },
+    {
+      "name": "client_mode_refreshes_expired_key",
+      "description": "Given a way to fetch publishable keys, an expired one is replaced and the call made again at once, with no wait.",
+      "client": {
+        "mode": "client",
+        "publishableKeys": [
+          "dtxp_conformance_first_0123456789abcdef",
+          "dtxp_conformance_second_0123456789abcdef"
+        ]
+      },
+      "text": "hello",
+      "responses": [
+        {
+          "status": 401,
+          "body": {
+            "error": {
+              "code": "publishable_key_expired",
+              "message": "Message for publishable_key_expired."
+            }
+          }
+        },
+        {
+          "status": 200,
+          "body": {
+            "model": "original",
+            "scores": {
+              "toxicity": 0.0007,
+              "severe_toxicity": 0.0001,
+              "obscene": 0.0002,
+              "threat": 0.00014,
+              "insult": 0.00018,
+              "identity_attack": 0.00014
+            }
+          }
+        }
+      ],
+      "expect": {
+        "result": {
+          "model": "original",
+          "scores": {
+            "toxicity": 0.0007,
+            "severe_toxicity": 0.0001,
+            "obscene": 0.0002,
+            "threat": 0.00014,
+            "insult": 0.00018,
+            "identity_attack": 0.00014
+          }
+        },
+        "attempts": 2,
+        "delays": [],
+        "keyFetches": 2,
+        "authorizations": [
+          "Bearer dtxp_conformance_first_0123456789abcdef",
+          "Bearer dtxp_conformance_second_0123456789abcdef"
+        ]
+      }
+    },
+    {
+      "name": "client_mode_refreshes_once",
+      "description": "A new key that is refused as expired too is the call's error: one refresh for each call, not a loop.",
+      "client": {
+        "mode": "client",
+        "publishableKeys": [
+          "dtxp_conformance_first_0123456789abcdef",
+          "dtxp_conformance_second_0123456789abcdef",
+          "dtxp_conformance_third_0123456789abcdef"
+        ],
+        "maxRetries": 2
+      },
+      "text": "hello",
+      "responses": [
+        {
+          "status": 401,
+          "body": {
+            "error": {
+              "code": "publishable_key_expired",
+              "message": "Message for publishable_key_expired."
+            }
+          }
+        }
+      ],
+      "expect": {
+        "error": {
+          "class": "AuthenticationError",
+          "code": "publishable_key_expired",
+          "status": 401,
+          "message": "Message for publishable_key_expired.",
+          "helpUrl": null,
+          "details": null,
+          "retryAfter": null
+        },
+        "attempts": 2,
+        "delays": [],
+        "keyFetches": 2,
+        "authorizations": [
+          "Bearer dtxp_conformance_first_0123456789abcdef",
+          "Bearer dtxp_conformance_second_0123456789abcdef"
+        ]
+      }
+    },
+    {
+      "name": "client_mode_fixed_key_expired",
+      "description": "A publishable key given as a plain string cannot be replaced: its expiry is the call's error.",
+      "client": {
+        "mode": "client",
+        "publishableKey": "dtxp_conformance_first_0123456789abcdef",
+        "maxRetries": 2
+      },
+      "text": "hello",
+      "responses": [
+        {
+          "status": 401,
+          "body": {
+            "error": {
+              "code": "publishable_key_expired",
+              "message": "Message for publishable_key_expired."
+            }
+          }
+        }
+      ],
+      "expect": {
+        "error": {
+          "class": "AuthenticationError",
+          "code": "publishable_key_expired",
+          "status": 401,
+          "message": "Message for publishable_key_expired.",
+          "helpUrl": null,
+          "details": null,
+          "retryAfter": null
+        },
+        "attempts": 1,
+        "delays": []
+      }
+    },
+    {
+      "name": "client_mode_refresh_then_retry",
+      "description": "A refresh does not use up a retry: after it, a busy API is still retried as usual.",
+      "client": {
+        "mode": "client",
+        "publishableKeys": [
+          "dtxp_conformance_first_0123456789abcdef",
+          "dtxp_conformance_second_0123456789abcdef"
+        ],
+        "maxRetries": 1
+      },
+      "text": "hello",
+      "responses": [
+        {
+          "status": 401,
+          "body": {
+            "error": {
+              "code": "publishable_key_expired",
+              "message": "Message for publishable_key_expired."
+            }
+          }
+        },
+        {
+          "status": 503,
+          "body": {
+            "error": {
+              "code": "overloaded",
+              "message": "Busy."
+            }
+          }
+        },
+        {
+          "status": 200,
+          "body": {
+            "model": "original",
+            "scores": {
+              "toxicity": 0.0007,
+              "severe_toxicity": 0.0001,
+              "obscene": 0.0002,
+              "threat": 0.00014,
+              "insult": 0.00018,
+              "identity_attack": 0.00014
+            }
+          }
+        }
+      ],
+      "expect": {
+        "result": {
+          "model": "original",
+          "scores": {
+            "toxicity": 0.0007,
+            "severe_toxicity": 0.0001,
+            "obscene": 0.0002,
+            "threat": 0.00014,
+            "insult": 0.00018,
+            "identity_attack": 0.00014
+          }
+        },
+        "attempts": 3,
+        "delays": ["backoff"],
+        "keyFetches": 2,
+        "authorizations": [
+          "Bearer dtxp_conformance_first_0123456789abcdef",
+          "Bearer dtxp_conformance_second_0123456789abcdef",
+          "Bearer dtxp_conformance_second_0123456789abcdef"
+        ]
+      }
+    },
+    {
+      "name": "client_mode_device_proof",
+      "description": "A client given a device key signs a new DPoP proof for every request, including a retry.",
+      "requires": ["deviceProof"],
+      "client": {
+        "mode": "client",
+        "publishableKey": "dtxp_conformance_first_0123456789abcdef",
+        "deviceKey": true,
+        "maxRetries": 1
+      },
+      "text": "hello",
+      "responses": [
+        {
+          "status": 503,
+          "body": {
+            "error": {
+              "code": "overloaded",
+              "message": "Busy."
+            }
+          }
+        },
+        {
+          "status": 200,
+          "body": {
+            "model": "original",
+            "scores": {
+              "toxicity": 0.0007,
+              "severe_toxicity": 0.0001,
+              "obscene": 0.0002,
+              "threat": 0.00014,
+              "insult": 0.00018,
+              "identity_attack": 0.00014
+            }
+          }
+        }
+      ],
+      "expect": {
+        "result": {
+          "model": "original",
+          "scores": {
+            "toxicity": 0.0007,
+            "severe_toxicity": 0.0001,
+            "obscene": 0.0002,
+            "threat": 0.00014,
+            "insult": 0.00018,
+            "identity_attack": 0.00014
+          }
+        },
+        "attempts": 2,
+        "delays": ["backoff"],
+        "deviceProofs": 2,
+        "request": {
+          "authorization": "Bearer dtxp_conformance_first_0123456789abcdef"
+        }
+      }
+    },
+    {
+      "name": "client_mode_cannot_mint",
+      "description": "A client in client mode has no API key and cannot mint.",
+      "client": {
+        "mode": "client",
+        "publishableKey": "dtxp_conformance_first_0123456789abcdef"
+      },
+      "method": "createPublishableKey",
+      "params": {},
+      "responses": [
+        {
+          "status": 200,
+          "body": {
+            "id": "pk_conformance0002",
+            "publishable_key": "dtxp_conformance_second_0123456789abcdef",
+            "expires_at": "2030-01-01T01:00:00.000Z",
+            "allowed_origins": null,
+            "device_key": null,
+            "max_units": null,
+            "label": null
+          }
+        }
+      ],
+      "expect": {
+        "error": {
+          "class": "DetoxifyError",
+          "code": "invalid_configuration",
+          "status": null,
+          "helpUrl": null,
+          "details": null,
+          "retryAfter": null
+        },
+        "attempts": 0,
+        "delays": []
+      }
+    },
+    {
+      "name": "mint_publishable_key",
+      "description": "createPublishableKey sends each lock under the API's name, with the API key, and returns the key.",
+      "client": {
+        "apiKey": "dtx_conformance_0123456789abcdef"
+      },
+      "method": "createPublishableKey",
+      "params": {
+        "expiresIn": 600,
+        "allowedOrigins": ["https://app.example.test", "https://*.example.test"],
+        "deviceKey": "0ZcOCORZNYy-DWpqq30jZyJGHTN0d2HglBV3uiguA4I",
+        "maxUnits": 500,
+        "label": "session 42"
+      },
+      "responses": [
+        {
+          "status": 200,
+          "body": {
+            "id": "pk_conformance0001",
+            "publishable_key": "dtxp_conformance_first_0123456789abcdef",
+            "expires_at": "2030-01-01T00:10:00.000Z",
+            "allowed_origins": ["https://app.example.test", "https://*.example.test"],
+            "device_key": "0ZcOCORZNYy-DWpqq30jZyJGHTN0d2HglBV3uiguA4I",
+            "max_units": 500,
+            "label": "session 42"
+          }
+        }
+      ],
+      "expect": {
+        "publishableKey": {
+          "id": "pk_conformance0001",
+          "key": "dtxp_conformance_first_0123456789abcdef",
+          "expiresAt": "2030-01-01T00:10:00.000Z",
+          "allowedOrigins": ["https://app.example.test", "https://*.example.test"],
+          "deviceKey": "0ZcOCORZNYy-DWpqq30jZyJGHTN0d2HglBV3uiguA4I",
+          "maxUnits": 500,
+          "label": "session 42"
+        },
+        "attempts": 1,
+        "request": {
+          "authorization": "Bearer dtx_conformance_0123456789abcdef",
+          "body": {
+            "expires_in": 600,
+            "allowed_origins": ["https://app.example.test", "https://*.example.test"],
+            "device_key": "0ZcOCORZNYy-DWpqq30jZyJGHTN0d2HglBV3uiguA4I",
+            "max_units": 500,
+            "label": "session 42"
+          }
+        }
+      }
+    },
+    {
+      "name": "mint_publishable_key_defaults",
+      "description": "With no locks asked for, the body is an empty object, and what the API left unset comes back as null.",
+      "client": {
+        "apiKey": "dtx_conformance_0123456789abcdef"
+      },
+      "method": "createPublishableKey",
+      "params": {},
+      "responses": [
+        {
+          "status": 200,
+          "body": {
+            "id": "pk_conformance0002",
+            "publishable_key": "dtxp_conformance_second_0123456789abcdef",
+            "expires_at": "2030-01-01T01:00:00.000Z",
+            "allowed_origins": null,
+            "device_key": null,
+            "max_units": null,
+            "label": null
+          }
+        }
+      ],
+      "expect": {
+        "publishableKey": {
+          "id": "pk_conformance0002",
+          "key": "dtxp_conformance_second_0123456789abcdef",
+          "expiresAt": "2030-01-01T01:00:00.000Z",
+          "allowedOrigins": null,
+          "deviceKey": null,
+          "maxUnits": null,
+          "label": null
+        },
+        "attempts": 1,
+        "request": {
+          "authorization": "Bearer dtx_conformance_0123456789abcdef",
+          "body": {}
+        }
+      }
+    },
+    {
+      "name": "mint_needs_api_key",
+      "description": "Minting with no API key is refused before anything is sent.",
+      "client": {},
+      "method": "createPublishableKey",
+      "params": {},
+      "responses": [
+        {
+          "status": 200,
+          "body": {
+            "id": "pk_conformance0002",
+            "publishable_key": "dtxp_conformance_second_0123456789abcdef",
+            "expires_at": "2030-01-01T01:00:00.000Z",
+            "allowed_origins": null,
+            "device_key": null,
+            "max_units": null,
+            "label": null
+          }
+        }
+      ],
+      "expect": {
+        "error": {
+          "class": "DetoxifyError",
+          "code": "invalid_configuration",
+          "status": null,
+          "helpUrl": null,
+          "details": null,
+          "retryAfter": null
+        },
+        "attempts": 0,
+        "delays": []
+      }
+    },
+    {
+      "name": "mint_retries",
+      "description": "Minting is retried like any call.",
+      "client": {
+        "apiKey": "dtx_conformance_0123456789abcdef"
+      },
+      "method": "createPublishableKey",
+      "params": {
+        "expiresIn": 60
+      },
+      "responses": [
+        {
+          "status": 503,
+          "body": {
+            "error": {
+              "code": "overloaded",
+              "message": "Busy."
+            }
+          }
+        },
+        {
+          "status": 200,
+          "body": {
+            "id": "pk_conformance0002",
+            "publishable_key": "dtxp_conformance_second_0123456789abcdef",
+            "expires_at": "2030-01-01T01:00:00.000Z",
+            "allowed_origins": null,
+            "device_key": null,
+            "max_units": null,
+            "label": null
+          }
+        }
+      ],
+      "expect": {
+        "publishableKey": {
+          "id": "pk_conformance0002",
+          "key": "dtxp_conformance_second_0123456789abcdef",
+          "expiresAt": "2030-01-01T01:00:00.000Z",
+          "allowedOrigins": null,
+          "deviceKey": null,
+          "maxUnits": null,
+          "label": null
+        },
+        "attempts": 2,
+        "delays": ["backoff"],
+        "request": {
+          "authorization": "Bearer dtx_conformance_0123456789abcdef",
+          "body": {
+            "expires_in": 60
+          }
+        }
+      }
+    },
+    {
+      "name": "mint_refused",
+      "description": "A refusal to mint is raised as its class.",
+      "client": {
+        "apiKey": "dtx_conformance_0123456789abcdef"
+      },
+      "method": "createPublishableKey",
+      "params": {
+        "expiresIn": 5
+      },
+      "responses": [
+        {
+          "status": 400,
+          "body": {
+            "error": {
+              "code": "invalid_request",
+              "message": "Bad.",
+              "details": [
+                {
+                  "path": "expires_in",
+                  "message": "Too small: expected number to be >=60"
+                }
+              ]
+            }
+          }
+        }
+      ],
+      "expect": {
+        "error": {
+          "class": "InvalidRequestError",
+          "code": "invalid_request",
+          "status": 400,
+          "message": "Bad.",
+          "helpUrl": null,
+          "details": [
+            {
+              "path": "expires_in",
+              "message": "Too small: expected number to be >=60"
+            }
+          ],
+          "retryAfter": null
+        },
+        "attempts": 1,
+        "delays": [],
+        "request": {
+          "authorization": "Bearer dtx_conformance_0123456789abcdef",
+          "body": {
+            "expires_in": 5
+          }
+        }
+      }
+    },
+    {
+      "name": "malformed_mint",
+      "description": "A 200 to a mint without the contract's shape is unexpected_response, not retried.",
+      "client": {
+        "apiKey": "dtx_conformance_0123456789abcdef"
+      },
+      "method": "createPublishableKey",
+      "params": {},
+      "responses": [
+        {
+          "status": 200,
+          "body": {
+            "id": "pk_x"
+          }
+        }
+      ],
+      "expect": {
+        "error": {
+          "class": "DetoxifyError",
+          "code": "unexpected_response",
+          "status": 200,
+          "helpUrl": null,
+          "details": null,
+          "retryAfter": null
+        },
+        "attempts": 1,
+        "delays": []
+      }
     }
-  ]
+  ],
+  "publishableKey": "dtxp_conformance_first_0123456789abcdef"
 }

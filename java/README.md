@@ -1,7 +1,8 @@
 # detoxify-client
 
 The Java client for the [Detoxify API](https://detoxify.sh): toxicity scores for any text, from one
-call. Java 11 and later, blocking and `CompletableFuture`, no dependencies.
+call. Java 11 and later, and Android 8.0 (API 26) and later; blocking and `CompletableFuture`; no
+dependencies.
 
 Maven:
 
@@ -9,11 +10,11 @@ Maven:
 <dependency>
   <groupId>sh.detoxify</groupId>
   <artifactId>detoxify-client</artifactId>
-  <version>1.0.4</version>
+  <version>1.1.0</version>
 </dependency>
 ```
 
-Gradle: `implementation("sh.detoxify:detoxify-client:1.0.4")`.
+Gradle: `implementation("sh.detoxify:detoxify-client:1.1.0")`.
 
 ```java
 import sh.detoxify.client.AnalyzeResult;
@@ -41,14 +42,138 @@ Detoxify detoxify = Detoxify.builder()
     .baseUrl("https://api.detoxify.sh") // the default
     .timeout(Duration.ofSeconds(30)) // per attempt
     .maxRetries(2)
-    .httpClient(myHttpClient) // optional: a java.net.http.HttpClient of your own
+    .httpClient(myHttpClient) // optional: a java.net.http.HttpClient of your own (not on Android)
     .cache(CacheOptions.of(1000, Duration.ofHours(6))) // the default; CacheOptions.disabled() turns it off
     .splitLongTexts(true) // the default; see Long texts
     .build();
 ```
 
 Get an API key from the [console](https://console.detoxify.sh/keys/). Without one, calls are
-anonymous and limited to a few a day. A client is thread-safe: make one and share it.
+anonymous and limited to a few a day. Keep the key on your server. In an app that runs on
+someone else's device, use a publishable key instead: see the next section. A client is
+thread-safe: make one and share it.
+
+## In an app
+
+Your API key must never be in an app you hand to other people (a desktop app, a mobile app, a
+page), where anyone can read it out. Your server mints a short-lived **publishable key** with it,
+and the app calls the API directly with that. What the publishable key uses counts against your
+account exactly as your own calls do.
+
+On your server:
+
+```java
+Detoxify detoxify = Detoxify.create(); // reads DETOXIFY_API_KEY
+
+// In a route only your signed-in users can reach:
+PublishableKey minted = detoxify.createPublishableKey(
+    PublishableKeyOptions.builder()
+        .expiresIn(Duration.ofMinutes(10)) // default an hour, at most a day
+        .allowedOrigins("https://app.example.com") // only pages of yours may use it
+        .maxUnits(200) // the most it may use
+        .label(session.getId()) // shown beside its usage in the console; no personal data
+        .build());
+
+return minted.getKey(); // dtxp_…: send this to the app
+```
+
+Every option is optional, and `createPublishableKey()` takes the API's defaults. The result also
+has `getId()`, `getExpiresAt()` (the API's ISO 8601 string), `getAllowedOrigins()`,
+`getDeviceKey()`, `getMaxUnits()` and `getLabel()`, each null where the key has no such lock.
+`createPublishableKeyAsync(options)` returns a `CompletableFuture<PublishableKey>`.
+
+In the app:
+
+```java
+Detoxify detoxify = Detoxify.builder()
+    // Called with this device's key; it may block. Your server mints a key locked to it:
+    // PublishableKeyOptions.builder().deviceKey(thumbprintFromTheRequest)
+    .publishableKey(device -> myServer.fetchDetoxifyKey(device.thumbprint()))
+    .build();
+
+AnalyzeResult result = detoxify.analyze(comment);
+```
+
+The same in Kotlin:
+
+```kotlin
+val detoxify = Detoxify.builder()
+    .publishableKey { device: DeviceKey -> myServer.fetchDetoxifyKey(device.thumbprint()) }
+    .build()
+
+val scores = detoxify.analyze(comment).scores
+```
+
+That is all an app needs. The client makes a device key, hands it to your function, and signs
+every request with it, so a copy of the publishable key is useless on any other device.
+
+Given a function, the client fetches a key when it first needs one and again when the API says
+the key has expired, then repeats the request. Calls made at the same time share one fetch. The
+function runs on a background thread, and what it throws is what the call throws. Given a
+string (`.publishableKey("dtxp_…")`), an expired key is an `AuthenticationException`
+(`publishable_key_expired`).
+
+You do not have to ask for client mode. A client given a publishable key or a device key is in
+it, and **on Android every client is**, whatever it is given. Anywhere else the default is server
+mode. `.mode(Mode.SERVER)` or `.mode(Mode.CLIENT)` says otherwise.
+
+In client mode the client protects you from the mistake that matters. It never reads
+`DETOXIFY_API_KEY`, it refuses an API key wherever one is given to it (a `DetoxifyException` with
+the code `invalid_configuration`, before anything is sent), and it cannot mint. In server mode it
+refuses a publishable key the same way.
+
+On Android, call `analyze` off the main thread, or use `analyzeAsync`, which never uses the
+network on the thread that calls it. The app needs the `INTERNET` permission. If it is shrunk
+with R8, the rules it needs come with the library.
+
+What each lock does:
+
+- `expiresIn` always applies. Keep it short and let the client fetch a new key.
+- `allowedOrigins` stops other websites using the key: browsers say which page is calling and a
+  page cannot change that. A program can claim any origin, so it does not stop a determined
+  copier, and an app that is not a web page sends no origin at all: lock its keys to a device
+  instead.
+- `maxUnits` caps what one key can use.
+- `deviceKey` locks the key to one device, and does stop a copier. Giving `publishableKey` a
+  function that takes the device key, as above, is all it needs.
+
+The device key the client makes lives in memory, so each launch of the app has a new one. To keep
+one, hold a P-256 key pair in a key store and give it to the client. On Android, in the Keystore:
+
+```kotlin
+val pair = KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_EC, "AndroidKeyStore").run {
+    initialize(
+        KeyGenParameterSpec.Builder("detoxify-device", KeyProperties.PURPOSE_SIGN)
+            .setAlgorithmParameterSpec(ECGenParameterSpec("secp256r1"))
+            .setDigests(KeyProperties.DIGEST_SHA256)
+            .build()
+    )
+    generateKeyPair()
+}
+
+val detoxify = Detoxify.builder()
+    .deviceKey(DeviceKey.of(pair))
+    .publishableKey { device: DeviceKey -> myServer.fetchDetoxifyKey(device.thumbprint()) }
+    .build()
+```
+
+Elsewhere, from any `java.security.KeyStore`:
+
+```java
+DeviceKey device = DeviceKey.of(
+    (PrivateKey) keyStore.getKey("detoxify-device", password),
+    (ECPublicKey) keyStore.getCertificate("detoxify-device").getPublicKey());
+```
+
+A device key is an EC P-256 key pair. Each request is signed with its private key (a `DPoP`
+header), so a copy of the publishable key is useless anywhere else. `DeviceKey.of` only ever asks
+the private key to sign (`SHA256withECDSA`), so a key that cannot be exported from its key store
+works. A function that takes no device key (`.publishableKey(() -> …)`) or a string
+(`.publishableKey("dtxp_…")`) sends no proof unless you also give `.deviceKey(…)`.
+
+A publishable key cannot be revoked alone. Deleting the API key that minted them stops all of
+them within five minutes. The console's Usage page lists each publishable key, what it used and
+how often it was refused.
 
 ## Long texts
 
@@ -80,7 +205,8 @@ sent whole and the API refuses it with an `InvalidRequestException`.
 Everything the client throws is an unchecked `DetoxifyException` (from `analyzeAsync`, the
 future fails with one). It has:
 
-- `getCode()`: the API's stable error code;
+- `getCode()`: the API's stable error code (`invalid_configuration` for a client set up in a way
+  it refuses, found before anything is sent);
 - `getStatus()`: the HTTP status;
 - `getMessage()`: for people, and it may change;
 - `getDetails()`: per-field problems, on `invalid_request`;
@@ -89,15 +215,16 @@ future fails with one). It has:
 
 Catch a subclass to handle one kind of problem:
 
-| Class                         | When                                                                         |
-| ----------------------------- | ---------------------------------------------------------------------------- |
-| `InvalidRequestException`     | The text is empty or too long (`invalid_request`, `payload_too_large`).      |
-| `AuthenticationException`     | The API key was not accepted.                                                |
-| `QuotaExceededException`      | The free plan's month, or the anonymous day, is used up. See `getHelpUrl()`. |
-| `AccountSuspendedException`   | Unpaid usage must be paid first. See `getHelpUrl()`.                         |
-| `RateLimitException`          | Too many requests in a short time.                                           |
-| `ServiceUnavailableException` | The service could not answer right now.                                      |
-| `NetworkException`            | The API could not be reached, or did not answer in time.                     |
+| Class                         | When                                                                    |
+| ----------------------------- | ----------------------------------------------------------------------- |
+| `InvalidRequestException`     | The text is empty or too long (`invalid_request`, `payload_too_large`). |
+| `AuthenticationException`     | The key was not accepted, or a publishable key has expired.             |
+| `PermissionDeniedException`   | A publishable key used from an origin or device it is not locked to.    |
+| `QuotaExceededException`      | The month, the anonymous day or a publishable key's units are used up.  |
+| `AccountSuspendedException`   | Unpaid usage must be paid first. See `getHelpUrl()`.                    |
+| `RateLimitException`          | Too many requests in a short time.                                      |
+| `ServiceUnavailableException` | The service could not answer right now.                                 |
+| `NetworkException`            | The API could not be reached, or did not answer in time.                |
 
 ```java
 try {

@@ -8,10 +8,13 @@ require "socket"
 class TestConformance < Minitest::Test
   API_KEY = CASES.fetch("apiKey")
   USER_AGENT = Regexp.new(CASES.fetch("userAgent"))
+  # What this client has of the things a case may require. It signs no device proofs: Ruby
+  # runs on servers, which mint keys locked to a device but are not that device.
+  HAS = [].freeze
 
   # A case's text: its `text`, then each of its `repeat` runs.
   def text_of(entry)
-    entry["text"] + entry.fetch("repeat", []).map { |run| run["unit"] * run["times"] }.join
+    entry.fetch("text", "") + entry.fetch("repeat", []).map { |run| run["unit"] * run["times"] }.join
   end
 
   # A text's length as the API counts it, in UTF-16 code units.
@@ -48,7 +51,8 @@ class TestConformance < Minitest::Test
     saved.nil? ? ENV.delete("DETOXIFY_API_KEY") : ENV["DETOXIFY_API_KEY"] = saved
   end
 
-  def client_for(entry, delays)
+  # The client, and for a case with publishableKeys the count of how often it asked for one.
+  def client_for(entry, delays, fetches)
     options = entry.fetch("client")
     chosen = {
       base_url: entry["connect"] == "refused" ? "http://127.0.0.1:#{closed_port}" : "#{SERVER_URL}/case/#{entry['name']}",
@@ -58,10 +62,50 @@ class TestConformance < Minitest::Test
     chosen[:max_retries] = options["maxRetries"] if options.key?("maxRetries")
     chosen[:timeout] = options["timeoutMs"] / 1000.0 if options.key?("timeoutMs")
     chosen[:split_long_texts] = options["splitLongTexts"] if options.key?("splitLongTexts")
+    chosen[:mode] = options["mode"].to_sym if options.key?("mode")
+    chosen[:publishable_key] = options["publishableKey"] if options.key?("publishableKey")
+    if options.key?("publishableKeys")
+      keys = options["publishableKeys"]
+      chosen[:publishable_key] = lambda do
+        fetches << true
+        keys[[fetches.size - 1, keys.size - 1].min]
+      end
+    end
     DetoxifySh::Client.new(**chosen)
   end
 
-  def check_error(expected, error)
+  # Every key a case uses: none may appear in an error.
+  def secrets_of(entry)
+    options = entry.fetch("client")
+    [API_KEY, options["publishableKey"], *options.fetch("publishableKeys", [])].compact
+  end
+
+  def call(client, entry)
+    case entry["method"]
+    when "createPublishableKey" then client.create_publishable_key(**params_of(entry))
+    when "analyzeSegments" then client.analyze_segments(text_of(entry))
+    else client.analyze(text_of(entry))
+    end
+  end
+
+  PARAMS = {
+    "expiresIn" => :expires_in, "allowedOrigins" => :allowed_origins, "deviceKey" => :device_key,
+    "maxUnits" => :max_units, "label" => :label
+  }.freeze
+
+  def params_of(entry)
+    entry.fetch("params").to_h { |name, value| [PARAMS.fetch(name), value] }
+  end
+
+  def plain_key(key)
+    {
+      "id" => key.id, "key" => key.key, "expiresAt" => key.expires_at,
+      "allowedOrigins" => key.allowed_origins, "deviceKey" => key.device_key,
+      "maxUnits" => key.max_units, "label" => key.label
+    }
+  end
+
+  def check_error(expected, error, secrets)
     assert_kind_of DetoxifySh.const_get(expected["class"]), error
     assert_equal "DetoxifySh::#{expected['class']}", error.class.name
     assert_equal(
@@ -73,9 +117,11 @@ class TestConformance < Minitest::Test
       }
     )
     assert_equal expected["message"], error.message if expected.key?("message")
-    refute_includes error.message, API_KEY
-    refute_includes error.inspect, API_KEY
-    refute_includes error.full_message, API_KEY
+    secrets.each do |secret|
+      refute_includes error.message, secret
+      refute_includes error.inspect, secret
+      refute_includes error.full_message, secret
+    end
   end
 
   def check_delays(planned, delays)
@@ -94,35 +140,57 @@ class TestConformance < Minitest::Test
     expected = entry.fetch("expect")
     requests = JSON.parse(http("GET", "/_requests/#{entry['name']}").body)
     assert_equal expected["attempts"], requests.length unless expected["attempts"].nil?
-    text = text_of(entry)
-    sent = requests.map do |request|
+    minting = entry["method"] == "createPublishableKey"
+    requests.each do |request|
       assert_equal "POST", request["method"]
-      assert_equal "/v1/analyze", request["path"]
+      assert_equal minting ? "/v1/publishable-keys" : "/v1/analyze", request["path"]
       assert_match(%r{\Aapplication/json}, request["headers"]["content-type"])
       assert_match USER_AGENT, request["headers"]["user-agent"]
-      body = JSON.parse(request["body"])
-      assert_equal ["text"], body.keys
-      # Compared with ==, not assert_equal, whose message would print both long texts.
-      assert body["text"] == text, "a request's text is not the case's" unless expected.key?("segments")
-      body["text"]
+      # This client signs no device proofs, so it must never send one.
+      assert_nil request["headers"]["dpop"]
     end
-    if expected.key?("segments")
-      assert_equal expected["segments"], sent.map { |segment| units(segment) }
-      assert text.start_with?(sent.join), "the segments joined are not the start of the text"
+    if expected.key?("authorizations")
+      assert_equal expected["authorizations"], requests.map { |request| request["headers"]["authorization"] }
     end
+    minting ? check_mint_bodies(expected, requests) : check_texts(entry, requests)
     return unless expected.fetch("request", {}).key?("authorization")
 
     want = expected["request"]["authorization"]
     want.nil? ? assert_nil(requests[0]["headers"]["authorization"]) : assert_equal(want, requests[0]["headers"]["authorization"])
   end
 
+  def check_mint_bodies(expected, requests)
+    want = expected.fetch("request", {}).fetch("body", {})
+    requests.each { |request| assert_equal want, JSON.parse(request["body"]) }
+  end
+
+  def check_texts(entry, requests)
+    expected = entry.fetch("expect")
+    text = text_of(entry)
+    sent = requests.map do |request|
+      body = JSON.parse(request["body"])
+      assert_equal ["text"], body.keys
+      # Compared with ==, not assert_equal, whose message would print both long texts.
+      assert body["text"] == text, "a request's text is not the case's" unless expected.key?("segments")
+      body["text"]
+    end
+    return unless expected.key?("segments")
+
+    assert_equal expected["segments"], sent.map { |segment| units(segment) }
+    assert text.start_with?(sent.join), "the segments joined are not the start of the text"
+  end
+
   CASES.fetch("cases").each do |entry|
     define_method("test_#{entry['name']}") do
+      lacking = entry.fetch("requires", []) - HAS
+      skip "needs #{lacking.join(', ')}" unless lacking.empty?
+
       http("DELETE", "/_requests/#{entry['name']}")
       delays = []
+      fetches = []
+      # Making the client is part of the case: a setup the client refuses is its outcome.
       outcome = with_environment(entry) do
-        client = client_for(entry, delays)
-        entry["method"] == "analyzeSegments" ? client.analyze_segments(text_of(entry)) : client.analyze(text_of(entry))
+        call(client_for(entry, delays, fetches), entry)
       rescue DetoxifySh::DetoxifyError => e
         e
       end
@@ -131,12 +199,16 @@ class TestConformance < Minitest::Test
       if expected.key?("results")
         assert_kind_of Array, outcome
         assert_equal expected["results"], outcome.map { |result| plain(result) }
+      elsif expected.key?("publishableKey")
+        assert_kind_of DetoxifySh::PublishableKey, outcome
+        assert_equal expected["publishableKey"], plain_key(outcome)
       elsif expected.key?("result")
         assert_kind_of DetoxifySh::AnalyzeResult, outcome
         assert_equal expected["result"], plain(outcome)
       else
-        check_error(expected["error"], outcome)
+        check_error(expected["error"], outcome, secrets_of(entry))
       end
+      assert_equal expected["keyFetches"], fetches.size if expected.key?("keyFetches")
       check_delays(expected.fetch("delays", []), delays)
       check_requests(entry)
     end

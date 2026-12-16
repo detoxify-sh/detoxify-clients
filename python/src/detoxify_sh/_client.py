@@ -1,20 +1,22 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import math
 import os
 import platform
 import random
+import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
-from typing import Any, Awaitable, Callable, Union
+from typing import Any, Awaitable, Callable, Iterable, Literal, TypeVar
 
 import httpx
 
-from ._errors import DetoxifyError, ErrorDetail, NetworkError, error_class_for
+from ._errors import DetoxifyError, ErrorDetail, NetworkError, configuration_error, error_class_for
 from ._lru import CacheOptions, LRUCache
 from ._segments import segments_of
 from ._version import __version__
@@ -22,6 +24,14 @@ from ._version import __version__
 DEFAULT_BASE_URL = "https://api.detoxify.sh"
 
 SCORE_FIELDS = ("toxicity", "severe_toxicity", "obscene", "threat", "insult", "identity_attack")
+
+#: Where the client runs. ``"server"``: on your server, with your API key. ``"client"``: in an
+#: app on someone else's machine, where an API key must never be, with a publishable key your
+#: server minted. A client given a publishable key is in client mode without being told.
+Mode = Literal["server", "client"]
+
+_API_KEY_PREFIX = "dtx_"
+_PUBLISHABLE_KEY_PREFIX = "dtxp_"
 
 # Codes that may succeed if the same call is made again.
 _RETRIED_CODES = frozenset(
@@ -58,6 +68,22 @@ class AnalyzeResult:
     scores: Scores
 
 
+@dataclass(frozen=True)
+class PublishableKey:
+    """A publishable key, as ``create_publishable_key`` returns it."""
+
+    #: The key's id, which its usage is listed under. Not a credential.
+    id: str
+    #: The key itself (``dtxp_…``): what you send to the browser or device.
+    key: str
+    #: When it stops working, ISO 8601, as the API wrote it.
+    expires_at: str
+    allowed_origins: tuple[str, ...] | None
+    device_key: str | None
+    max_units: int | None
+    label: str | None
+
+
 class _FromEnvironment:
     def __repr__(self) -> str:
         return "<DETOXIFY_API_KEY>"
@@ -66,22 +92,63 @@ class _FromEnvironment:
 #: The default for ``api_key``: read ``DETOXIFY_API_KEY``.
 FROM_ENVIRONMENT: Any = _FromEnvironment()
 
-_Outcome = Union[AnalyzeResult, "tuple[DetoxifyError, bool]"]
+_T = TypeVar("_T")
+
+
+@dataclass(frozen=True)
+class _Failure:
+    """An attempt that did not succeed: its error, and whether trying again may help."""
+
+    error: DetoxifyError
+    retried: bool
 
 
 class _Base:
     def __init__(
         self,
         api_key: str | None,
+        mode: str | None,
+        publishable_key: object,
         base_url: str,
         timeout: float,
         max_retries: int,
         cache: CacheOptions | bool | None,
         split_long_texts: bool,
     ) -> None:
-        if api_key is FROM_ENVIRONMENT:
-            api_key = os.environ.get("DETOXIFY_API_KEY") or None
-        self._api_key = api_key or None
+        if mode is None:
+            # A publishable key, or a way to fetch one, says where the client runs.
+            mode = "server" if publishable_key is None else "client"
+        if mode not in ("server", "client"):
+            raise configuration_error('mode must be "server" or "client".')
+        #: ``"server"`` or ``"client"``.
+        self.mode: Mode = "client" if mode == "client" else "server"
+        self._api_key: str | None = None
+        # Client mode: the key in use, and how to get another.
+        self._publishable_key: str | None = None
+        self._provider: Callable[[], Any] | None = None
+
+        if self.mode == "client":
+            # The environment is not read at all: an app may run where a server's variable is set.
+            if api_key is not FROM_ENVIRONMENT and api_key:
+                raise configuration_error(
+                    "An API key must not be used in client mode: anyone using the app could read it. "
+                    "Mint a publishable key on your server (create_publishable_key) and pass it as "
+                    "publishable_key."
+                )
+            if callable(publishable_key):
+                self._provider = publishable_key
+            elif publishable_key is not None:
+                self._publishable_key = _checked_publishable_key(publishable_key)
+        else:
+            if api_key is FROM_ENVIRONMENT:
+                api_key = os.environ.get("DETOXIFY_API_KEY") or None
+            self._api_key = api_key or None
+            if self._api_key is not None and self._api_key.startswith(_PUBLISHABLE_KEY_PREFIX):
+                raise configuration_error(
+                    "A publishable key is for client mode: pass it as publishable_key."
+                )
+            if publishable_key is not None:
+                raise configuration_error('publishable_key is for client mode, not mode="server".')
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
         self.max_retries = max_retries
@@ -100,19 +167,59 @@ class _Base:
 
         return segments_of(text) if self.split_long_texts else [text]
 
-    def _request(self, text: str) -> tuple[str, dict[str, str], bytes]:
+    def _headers(self, credential: str | None) -> dict[str, str]:
         headers = {
             "accept": "application/json",
             "content-type": "application/json",
             "user-agent": f"detoxify-sh-python/{__version__} (python/{platform.python_version()})",
         }
-        if self._api_key:
-            headers["authorization"] = f"Bearer {self._api_key}"
+        if credential:
+            headers["authorization"] = f"Bearer {credential}"
 
+        return headers
+
+    def _mint_request(
+        self,
+        expires_in: int | None,
+        allowed_origins: Iterable[str] | None,
+        device_key: str | None,
+        max_units: int | None,
+        label: str | None,
+    ) -> bytes:
+        """The body of a request to mint, or the reason this client cannot make one."""
+        if self.mode != "server":
+            raise configuration_error(
+                "A client in client mode cannot mint publishable keys: do it on your server."
+            )
+        if not self._api_key:
+            raise configuration_error("Minting a publishable key needs your API key.")
+        if isinstance(allowed_origins, str):
+            # A str is iterable, and would be sent as a list of its characters.
+            raise TypeError("allowed_origins takes a list of origins, not one str.")
+        body: dict[str, Any] = {}
+        if expires_in is not None:
+            body["expires_in"] = expires_in
+        if allowed_origins is not None:
+            body["allowed_origins"] = list(allowed_origins)
+        if device_key is not None:
+            body["device_key"] = device_key
+        if max_units is not None:
+            body["max_units"] = max_units
+        if label is not None:
+            body["label"] = label
+
+        return _encode(body)
+
+    def _refreshes(self, error: DetoxifyError, credential: str | None, refreshed: bool) -> bool:
+        """Whether this failure is an expired key to replace, not an error to raise or wait out.
+
+        Once for each call, so a server handing out dead keys ends in its error, not in a loop.
+        """
         return (
-            f"{self.base_url}/v1/analyze",
-            headers,
-            json.dumps({"text": text}, ensure_ascii=False).encode("utf-8"),
+            error.code == "publishable_key_expired"
+            and self._provider is not None
+            and bool(credential)
+            and not refreshed
         )
 
     def _delay(self, error: DetoxifyError, retry: int) -> float:
@@ -156,12 +263,22 @@ class Detoxify(_Base):
     cut between sentences where it can be. Each segment is a request of its own, and is
     charged as one. With ``split_long_texts=False`` a long text is sent whole and the API
     refuses it (``InvalidRequestError``).
+
+    In an app on someone else's machine, never use your API key. Your server mints a
+    short-lived publishable key (``create_publishable_key``), and the app uses that:
+    ``Detoxify(publishable_key=fetch_key)``, where ``fetch_key`` is a function that gets one
+    from your server. It is called before the first request and again when the API says the
+    key has expired. A client given a publishable key is in client mode without being told
+    (``mode`` exists to say otherwise): ``DETOXIFY_API_KEY`` is never read and an API key is
+    refused.
     """
 
     def __init__(
         self,
         api_key: str | None = FROM_ENVIRONMENT,
         *,
+        mode: Mode | None = None,
+        publishable_key: str | Callable[[], str] | None = None,
         base_url: str = DEFAULT_BASE_URL,
         timeout: float = 30.0,
         max_retries: int = 2,
@@ -170,10 +287,38 @@ class Detoxify(_Base):
         http_client: httpx.Client | None = None,
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
-        super().__init__(api_key, base_url, timeout, max_retries, cache, split_long_texts)
+        super().__init__(api_key, mode, publishable_key, base_url, timeout, max_retries, cache, split_long_texts)
         self._http = http_client or httpx.Client()
         self._owns_http = http_client is None
         self._sleep = sleep
+        # Held while a key is fetched, so threads that need one together share one fetch.
+        self._key_lock = threading.Lock()
+
+    def create_publishable_key(
+        self,
+        *,
+        expires_in: int | None = None,
+        allowed_origins: Iterable[str] | None = None,
+        device_key: str | None = None,
+        max_units: int | None = None,
+        label: str | None = None,
+    ) -> PublishableKey:
+        """Server mode. Mints a publishable key for a browser or device to call the API with.
+
+        Your API key then never leaves your server: send the result's ``key`` to the client.
+        Its calls count against your account exactly as your own do. Minting is free.
+
+        ``expires_in`` is seconds until the key expires, 60 to 86400 (default 3600).
+        ``allowed_origins`` are the origins it may be used from, such as
+        ``https://app.example.com`` or ``https://*.example.com``; browsers enforce this, and a
+        program can send any origin, so also keep the key short-lived or capped.
+        ``device_key`` locks it to one device: the thumbprint of the device key the app made.
+        ``max_units`` is the most units it may use in its life. ``label`` is your own name for
+        whoever the key is for, shown beside its usage; no personal data.
+        """
+        body = self._mint_request(expires_in, allowed_origins, device_key, max_units, label)
+
+        return self._call("/v1/publishable-keys", body, _read_publishable_key)
 
     def analyze(self, text: str) -> AnalyzeResult:
         """Scores one piece of text. Raises ``DetoxifyError`` (or one of its subclasses).
@@ -196,30 +341,73 @@ class Detoxify(_Base):
 
     def _analyze_one(self, text: str) -> AnalyzeResult:
         """One request's worth of text: from the cache, or from the API with retries."""
-        url, headers, body = self._request(text)
         cached = self._cache.get(text) if self._cache is not None else None
         if cached is not None:
             return cached
+        result = self._call("/v1/analyze", _encode({"text": text}), _read_result)
+        if self._cache is not None:
+            self._cache.set(text, result)
+
+        return result
+
+    def _call(self, path: str, body: bytes, read: Callable[[Any], _T | None]) -> _T:
+        """One call to the API: its attempts, the waits between them, and one change of key."""
+        url = f"{self.base_url}{path}"
+        refreshed = False
         retry = 0
 
         while True:
+            credential = self._credential()
+            outcome: _T | _Failure
             try:
-                response = self._http.post(url, headers=headers, content=body, timeout=self.timeout)
-                outcome = _interpret(response.status_code, response.headers.get("retry-after"), response.content)
+                response = self._http.post(
+                    url, headers=self._headers(credential), content=body, timeout=self.timeout
+                )
+                outcome = _interpret(
+                    response.status_code, response.headers.get("retry-after"), response.content, read
+                )
             except httpx.TransportError as cause:
                 failure = self._network_error(cause)
                 failure.__cause__ = cause
-                outcome = (failure, True)
+                outcome = _Failure(failure, True)
 
-            if isinstance(outcome, AnalyzeResult):
-                if self._cache is not None:
-                    self._cache.set(text, outcome)
+            if not isinstance(outcome, _Failure):
                 return outcome
-            error, retried = outcome
-            if not retried or retry >= self.max_retries:
+            error = outcome.error
+            if self._refreshes(error, credential, refreshed):
+                # Not a failure to wait out: get another key and send the request again at once.
+                refreshed = True
+                self._fetch_key(stale=credential)
+                continue
+            if not outcome.retried or retry >= self.max_retries:
                 raise error
             self._sleep(self._delay(error, retry))
             retry += 1
+
+    def _credential(self) -> str | None:
+        """The key to send: the API key, or the publishable key, fetched if there is none yet."""
+        if self.mode == "server":
+            return self._api_key
+        key = self._publishable_key
+        if key is not None or self._provider is None:
+            return key
+
+        return self._fetch_key(stale=None)
+
+    def _fetch_key(self, stale: str | None) -> str:
+        """A key from the provider, to replace ``stale`` if it is still the one in use.
+
+        A thread that waited here while another fetched takes that thread's key. A fetch that
+        fails leaves no key, so the next call asks again.
+        """
+        assert self._provider is not None
+        with self._key_lock:
+            if stale is not None and self._publishable_key == stale:
+                self._publishable_key = None
+            if self._publishable_key is None:
+                self._publishable_key = _checked_publishable_key(self._provider())
+
+            return self._publishable_key
 
     def close(self) -> None:
         if self._owns_http:
@@ -233,12 +421,17 @@ class Detoxify(_Base):
 
 
 class AsyncDetoxify(_Base):
-    """The Detoxify API, for asyncio. The same as ``Detoxify``, with ``await analyze(...)``."""
+    """The Detoxify API, for asyncio. The same as ``Detoxify``, with ``await analyze(...)``.
+
+    In client mode the function given as ``publishable_key`` may be a coroutine function.
+    """
 
     def __init__(
         self,
         api_key: str | None = FROM_ENVIRONMENT,
         *,
+        mode: Mode | None = None,
+        publishable_key: str | Callable[[], str | Awaitable[str]] | None = None,
         base_url: str = DEFAULT_BASE_URL,
         timeout: float = 30.0,
         max_retries: int = 2,
@@ -247,10 +440,26 @@ class AsyncDetoxify(_Base):
         http_client: httpx.AsyncClient | None = None,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
-        super().__init__(api_key, base_url, timeout, max_retries, cache, split_long_texts)
+        super().__init__(api_key, mode, publishable_key, base_url, timeout, max_retries, cache, split_long_texts)
         self._http = http_client or httpx.AsyncClient()
         self._owns_http = http_client is None
         self._sleep = sleep
+        # Held while a key is fetched, so calls that need one together share one fetch.
+        self._key_lock = asyncio.Lock()
+
+    async def create_publishable_key(
+        self,
+        *,
+        expires_in: int | None = None,
+        allowed_origins: Iterable[str] | None = None,
+        device_key: str | None = None,
+        max_units: int | None = None,
+        label: str | None = None,
+    ) -> PublishableKey:
+        """Server mode. Mints a publishable key, as ``Detoxify.create_publishable_key`` does."""
+        body = self._mint_request(expires_in, allowed_origins, device_key, max_units, label)
+
+        return await self._call("/v1/publishable-keys", body, _read_publishable_key)
 
     async def analyze(self, text: str) -> AnalyzeResult:
         """Scores one piece of text. Raises ``DetoxifyError`` (or one of its subclasses).
@@ -274,30 +483,76 @@ class AsyncDetoxify(_Base):
 
     async def _analyze_one(self, text: str) -> AnalyzeResult:
         """One request's worth of text: from the cache, or from the API with retries."""
-        url, headers, body = self._request(text)
         cached = self._cache.get(text) if self._cache is not None else None
         if cached is not None:
             return cached
+        result = await self._call("/v1/analyze", _encode({"text": text}), _read_result)
+        if self._cache is not None:
+            self._cache.set(text, result)
+
+        return result
+
+    async def _call(self, path: str, body: bytes, read: Callable[[Any], _T | None]) -> _T:
+        """One call to the API: its attempts, the waits between them, and one change of key."""
+        url = f"{self.base_url}{path}"
+        refreshed = False
         retry = 0
 
         while True:
+            credential = await self._credential()
+            outcome: _T | _Failure
             try:
-                response = await self._http.post(url, headers=headers, content=body, timeout=self.timeout)
-                outcome = _interpret(response.status_code, response.headers.get("retry-after"), response.content)
+                response = await self._http.post(
+                    url, headers=self._headers(credential), content=body, timeout=self.timeout
+                )
+                outcome = _interpret(
+                    response.status_code, response.headers.get("retry-after"), response.content, read
+                )
             except httpx.TransportError as cause:
                 failure = self._network_error(cause)
                 failure.__cause__ = cause
-                outcome = (failure, True)
+                outcome = _Failure(failure, True)
 
-            if isinstance(outcome, AnalyzeResult):
-                if self._cache is not None:
-                    self._cache.set(text, outcome)
+            if not isinstance(outcome, _Failure):
                 return outcome
-            error, retried = outcome
-            if not retried or retry >= self.max_retries:
+            error = outcome.error
+            if self._refreshes(error, credential, refreshed):
+                # Not a failure to wait out: get another key and send the request again at once.
+                refreshed = True
+                await self._fetch_key(stale=credential)
+                continue
+            if not outcome.retried or retry >= self.max_retries:
                 raise error
             await self._sleep(self._delay(error, retry))
             retry += 1
+
+    async def _credential(self) -> str | None:
+        """The key to send: the API key, or the publishable key, fetched if there is none yet."""
+        if self.mode == "server":
+            return self._api_key
+        key = self._publishable_key
+        if key is not None or self._provider is None:
+            return key
+
+        return await self._fetch_key(stale=None)
+
+    async def _fetch_key(self, stale: str | None) -> str:
+        """A key from the provider, to replace ``stale`` if it is still the one in use.
+
+        A call that waited here while another fetched takes that call's key. A fetch that
+        fails leaves no key, so the next call asks again.
+        """
+        assert self._provider is not None
+        async with self._key_lock:
+            if stale is not None and self._publishable_key == stale:
+                self._publishable_key = None
+            if self._publishable_key is None:
+                key = self._provider()
+                if inspect.isawaitable(key):
+                    key = await key
+                self._publishable_key = _checked_publishable_key(key)
+
+            return self._publishable_key
 
     async def aclose(self) -> None:
         if self._owns_http:
@@ -323,7 +578,27 @@ def _worst_of(results: list[AnalyzeResult]) -> AnalyzeResult:
     )
 
 
-def _interpret(status: int, retry_after_header: str | None, content: bytes) -> _Outcome:
+def _encode(body: dict[str, Any]) -> bytes:
+    return json.dumps(body, ensure_ascii=False).encode("utf-8")
+
+
+def _checked_publishable_key(key: object) -> str:
+    """A publishable key as given or fetched, or the reason it cannot be one."""
+    if not isinstance(key, str) or not key:
+        raise configuration_error("The publishable key must be a str (dtxp_…).")
+    if key.startswith(_API_KEY_PREFIX):
+        # The key itself is left out of the message: errors end up in logs.
+        raise configuration_error(
+            "That is an API key, not a publishable key. An API key must never reach a browser or "
+            "device: have your server mint a publishable key (create_publishable_key) and send that."
+        )
+
+    return key
+
+
+def _interpret(
+    status: int, retry_after_header: str | None, content: bytes, read: Callable[[Any], _T | None]
+) -> _T | _Failure:
     """What one response means: the result, or the error and whether to retry it."""
     retry_after = _parse_retry_after(retry_after_header)
     try:
@@ -332,18 +607,18 @@ def _interpret(status: int, retry_after_header: str | None, content: bytes) -> _
         data = None
 
     if status == 200:
-        result = _read_result(data)
-        return result if result else (_unexpected(status, retry_after), False)
+        result = read(data)
+        return result if result is not None else _Failure(_unexpected(status, retry_after), False)
 
     error = data.get("error") if isinstance(data, dict) else None
     if not (isinstance(error, dict) and isinstance(error.get("code"), str) and isinstance(error.get("message"), str)):
-        return (_unexpected(status, retry_after), 502 <= status <= 504)
+        return _Failure(_unexpected(status, retry_after), 502 <= status <= 504)
 
     code: str = error["code"]
     details = error.get("details")
     help_url = error.get("help_url")
 
-    return (
+    return _Failure(
         error_class_for(code)(
             error["message"],
             code=code,
@@ -376,6 +651,28 @@ def _read_result(data: Any) -> AnalyzeResult | None:
         values[field] = float(value)
 
     return AnalyzeResult(model=data["model"], scores=Scores(**values))
+
+
+def _read_publishable_key(data: Any) -> PublishableKey | None:
+    if not isinstance(data, dict):
+        return None
+    id, key, expires_at = data.get("id"), data.get("publishable_key"), data.get("expires_at")
+    if not (isinstance(id, str) and isinstance(key, str) and isinstance(expires_at, str)):
+        return None
+    origins, device_key = data.get("allowed_origins"), data.get("device_key")
+    max_units, label = data.get("max_units"), data.get("label")
+
+    return PublishableKey(
+        id=id,
+        key=key,
+        expires_at=expires_at,
+        allowed_origins=tuple(origin for origin in origins if isinstance(origin, str))
+        if isinstance(origins, list)
+        else None,
+        device_key=device_key if isinstance(device_key, str) else None,
+        max_units=max_units if isinstance(max_units, int) and not isinstance(max_units, bool) else None,
+        label=label if isinstance(label, str) else None,
+    )
 
 
 def _unexpected(status: int, retry_after: int | None) -> DetoxifyError:

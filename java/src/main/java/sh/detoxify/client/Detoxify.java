@@ -2,11 +2,8 @@ package sh.detoxify.client;
 
 import java.io.IOException;
 import java.net.URI;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
-import java.net.http.HttpTimeoutException;
 import java.nio.charset.StandardCharsets;
+import java.security.GeneralSecurityException;
 import java.time.Duration;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
@@ -15,14 +12,18 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
+import java.util.function.Supplier;
 
 /**
  * The Detoxify API.
@@ -44,11 +45,24 @@ import java.util.function.Function;
  * <p>A text longer than {@link #MAX_TEXT_LENGTH} is sent as several requests (see {@link
  * Builder#splitLongTexts(boolean)} and {@link #analyzeSegments(String)}).
  *
+ * <p>In an app on someone else's device, never use your API key. Your server mints a
+ * short-lived publishable key ({@link #createPublishableKey(PublishableKeyOptions)}) locked to
+ * the device, and the app uses that:
+ *
+ * <pre>{@code
+ * Detoxify detoxify = Detoxify.builder()
+ *     .publishableKey(device -> myServer.fetchDetoxifyKey(device.thumbprint()))
+ *     .build();
+ * }</pre>
+ *
+ * <p>Given a publishable key, or on Android, a client is in {@link Mode#CLIENT} without being
+ * told: it never reads {@code DETOXIFY_API_KEY} and refuses an API key.
+ *
  * <p>A client is safe to share between threads; make one and reuse it.
  */
 public final class Detoxify {
   /** This library's version, sent in its User-Agent: the one in the repository's VERSION. */
-  public static final String VERSION = "1.0.4";
+  public static final String VERSION = "1.1.0";
 
   public static final String DEFAULT_BASE_URL = "https://api.detoxify.sh";
 
@@ -70,6 +84,15 @@ public final class Detoxify {
     "toxicity", "severe_toxicity", "obscene", "threat", "insult", "identity_attack"
   };
 
+  /** The runtime, for the User-Agent. Android's java.version says nothing ("0"). */
+  private static final String RUNTIME =
+      onAndroid(System::getProperty)
+          ? "android; art/" + System.getProperty("java.vm.version")
+          : "java/" + System.getProperty("java.version");
+
+  private static final String API_KEY_PREFIX = "dtx_";
+  private static final String PUBLISHABLE_KEY_PREFIX = "dtxp_";
+
   /** The longest wait a Retry-After can ask for; a longer one is waited this long. */
   private static final int MAX_RETRY_AFTER_SECONDS = 60;
 
@@ -78,30 +101,144 @@ public final class Detoxify {
     CompletableFuture<Void> after(Duration delay);
   }
 
-  private static final Waiter REAL_TIME =
-      delay ->
-          CompletableFuture.runAsync(
-              () -> {},
-              CompletableFuture.delayedExecutor(delay.toMillis(), TimeUnit.MILLISECONDS));
+  /** Made when a call first has to wait: most clients never retry. */
+  private static final class Timer {
+    static final ScheduledExecutorService INSTANCE = daemonTimer();
+  }
 
+  private static ScheduledExecutorService daemonTimer() {
+    ScheduledThreadPoolExecutor timer =
+        new ScheduledThreadPoolExecutor(
+            1,
+            work -> {
+              Thread thread = new Thread(work, "detoxify-retry");
+
+              thread.setDaemon(true);
+              return thread;
+            });
+
+    // Its one thread goes away when there is nothing to wait for.
+    timer.setKeepAliveTime(10, TimeUnit.SECONDS);
+    timer.allowCoreThreadTimeOut(true);
+    return timer;
+  }
+
+  // Not CompletableFuture.delayedExecutor, nor failedFuture below: Android before 12 has
+  // neither.
+  private static final Waiter REAL_TIME =
+      delay -> {
+        CompletableFuture<Void> done = new CompletableFuture<>();
+
+        Timer.INSTANCE.schedule(() -> done.complete(null), delay.toNanos(), TimeUnit.NANOSECONDS);
+        return done;
+      };
+
+  private static <T> CompletableFuture<T> failed(Throwable failure) {
+    CompletableFuture<T> future = new CompletableFuture<>();
+
+    future.completeExceptionally(failure);
+    return future;
+  }
+
+  /**
+   * Whether this is Android, the one place client mode is chosen without being asked for: an
+   * app there is on someone else's device.
+   */
+  static boolean onAndroid(Function<String, String> property) {
+    return "Android Runtime".equals(property.apply("java.runtime.name"))
+        || "The Android Project".equals(property.apply("java.vm.vendor"));
+  }
+
+  private final Mode mode;
   private final String apiKey;
+  /** Client mode: how to get a publishable key, or null when there is one key or none. */
+  private final Supplier<String> provider;
+  /** Client mode: the device key each request is signed with, or null. */
+  private final DeviceKey deviceKey;
+  /** Guards the two fields below. Never held while the provider runs. */
+  private final Object keyLock = new Object();
+  /** Client mode: the publishable key in use, or null. */
+  private String publishableKey;
+  /** The fetch of a publishable key that is under way, which calls made meanwhile share. */
+  private CompletableFuture<String> fetchingKey;
   private final String baseUrl;
   private final Duration timeout;
   private final int maxRetries;
-  private final HttpClient http;
+  private final Transport transport;
   private final Waiter waiter;
   private final boolean splitLongTexts;
   /** Null when the client keeps no results. */
   private final LruCache<String, AnalyzeResult> cache;
 
   private Detoxify(Builder builder) {
-    String key = builder.apiKeySet ? builder.apiKey : builder.environment.apply("DETOXIFY_API_KEY");
+    if (builder.modeSet && builder.mode == null) {
+      throw configurationError("mode must be Mode.SERVER or Mode.CLIENT.");
+    }
+    boolean forDevice =
+        builder.publishableKey != null
+            || builder.publishableKeyProvider != null
+            || builder.deviceKeyProvider != null
+            || builder.deviceKey != null;
 
-    this.apiKey = key == null || key.isEmpty() ? null : key;
+    // Not asked for, it is client mode where nothing else makes sense: with a publishable key,
+    // which only client mode takes, and on Android, where an API key could be read out of the
+    // app.
+    this.mode =
+        builder.modeSet
+            ? builder.mode
+            : forDevice || onAndroid(builder.property) ? Mode.CLIENT : Mode.SERVER;
+
+    if (mode == Mode.CLIENT) {
+      // The environment is not read at all: a variable meant for a server must not end up as
+      // the credential of an app.
+      if (builder.apiKey != null && !builder.apiKey.isEmpty()) {
+        throw configurationError(
+            "An API key must not be used in client mode: anyone with the app could read it. Mint a"
+                + " publishable key on your server (createPublishableKey) and pass it as"
+                + " publishableKey.");
+      }
+      this.apiKey = null;
+      this.publishableKey =
+          builder.publishableKey == null ? null : checkedPublishableKey(builder.publishableKey);
+      if (builder.deviceKeyProvider != null) {
+        // A function that takes the device key is asking for the device lock: without a key
+        // of the app's own, one is made here, in memory.
+        DeviceKey device = builder.deviceKey != null ? builder.deviceKey : DeviceKey.generate();
+        Function<DeviceKey, String> fetch = builder.deviceKeyProvider;
+
+        this.deviceKey = device;
+        this.provider = () -> fetch.apply(device);
+      } else {
+        this.deviceKey = builder.deviceKey;
+        this.provider = builder.publishableKeyProvider;
+      }
+    } else {
+      String key =
+          builder.apiKeySet ? builder.apiKey : builder.environment.apply("DETOXIFY_API_KEY");
+
+      this.apiKey = key == null || key.isEmpty() ? null : key;
+      if (apiKey != null && apiKey.startsWith(PUBLISHABLE_KEY_PREFIX)) {
+        throw configurationError(
+            "A publishable key is for client mode: pass it as publishableKey with"
+                + " mode(Mode.CLIENT).");
+      }
+      if (forDevice) {
+        throw configurationError(
+            "publishableKey and deviceKey are for client mode: set mode(Mode.CLIENT).");
+      }
+      this.provider = null;
+      this.publishableKey = null;
+      this.deviceKey = null;
+    }
     this.baseUrl = builder.baseUrl.replaceAll("/+$", "");
     this.timeout = builder.timeout;
     this.maxRetries = builder.maxRetries;
-    this.http = builder.httpClient != null ? builder.httpClient : HttpClient.newHttpClient();
+    this.transport =
+        builder.transport != null
+            ? builder.transport
+            : builder.httpClient != null
+                ? new JdkTransport(builder.httpClient)
+                : Transport.forThisRuntime();
     this.waiter = builder.waiter;
     this.splitLongTexts = builder.splitLongTexts;
     this.cache = builder.cache.getMaxSize() == 0 ? null : new LruCache<>(builder.cache);
@@ -120,9 +257,60 @@ public final class Detoxify {
     return baseUrl;
   }
 
+  /** Whether this client holds an API key ({@link Mode#SERVER}) or a publishable key. */
+  public Mode getMode() {
+    return mode;
+  }
+
   @Override
   public String toString() {
     return "Detoxify{baseUrl=" + baseUrl + "}";
+  }
+
+  /**
+   * Server mode. Mints a publishable key with the API's defaults: see {@link
+   * #createPublishableKey(PublishableKeyOptions)}.
+   *
+   * @throws DetoxifyException or one of its subclasses
+   */
+  public PublishableKey createPublishableKey() {
+    return createPublishableKey(PublishableKeyOptions.defaults());
+  }
+
+  /**
+   * Server mode. Mints a publishable key for an app to call the API with, so your API key
+   * never leaves your server. Send its {@link PublishableKey#getKey()} to the app. Its calls
+   * count against your account exactly as your own do. Minting is free.
+   *
+   * <p>Retried like {@link #analyze(String)}, and never answered from the cache.
+   *
+   * @throws DetoxifyException or one of its subclasses; with the code {@code
+   *     invalid_configuration}, before anything is sent, from a client in client mode or one
+   *     with no API key
+   */
+  public PublishableKey createPublishableKey(PublishableKeyOptions options) {
+    return await(createPublishableKeyAsync(options));
+  }
+
+  /**
+   * Mints a publishable key, without blocking, as {@link
+   * #createPublishableKey(PublishableKeyOptions)} does. The future fails with a {@link
+   * DetoxifyException} (or one of its subclasses).
+   */
+  public CompletableFuture<PublishableKey> createPublishableKeyAsync(PublishableKeyOptions options) {
+    if (mode != Mode.SERVER) {
+      return failed(
+          configurationError(
+              "A client in client mode cannot mint publishable keys: do it on your server."));
+    }
+    if (apiKey == null) {
+      return failed(
+          configurationError("Minting a publishable key needs your API key."));
+    }
+    return call(
+        "/v1/publishable-keys",
+        (options == null ? PublishableKeyOptions.defaults() : options).toJson(),
+        Detoxify::readPublishableKey);
   }
 
   /**
@@ -232,20 +420,8 @@ public final class Detoxify {
       AnalyzeResult cached = cache.get(text);
       if (cached != null) return CompletableFuture.completedFuture(cached);
     }
-    HttpRequest.Builder request =
-        HttpRequest.newBuilder(URI.create(baseUrl + "/v1/analyze"))
-            .timeout(timeout)
-            .header("accept", "application/json")
-            .header("content-type", "application/json")
-            .header(
-                "user-agent",
-                "detoxify-sh-java/" + VERSION + " (java/" + System.getProperty("java.version") + ")")
-            .POST(
-                HttpRequest.BodyPublishers.ofString(
-                    "{\"text\":" + Json.quote(text) + "}", StandardCharsets.UTF_8));
-
-    if (apiKey != null) request.header("authorization", "Bearer " + apiKey);
-    CompletableFuture<AnalyzeResult> result = attempt(request.build(), 0);
+    CompletableFuture<AnalyzeResult> result =
+        call("/v1/analyze", "{\"text\":" + Json.quote(text) + "}", Detoxify::readResult);
     if (cache == null) return result;
     return result.thenApply(
         analyzed -> {
@@ -254,21 +430,142 @@ public final class Detoxify {
         });
   }
 
-  private CompletableFuture<AnalyzeResult> attempt(HttpRequest request, int retry) {
-    return http.sendAsync(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8))
-        .handle(
-            (response, failure) ->
-                failure == null ? interpret(response) : Outcome.failed(networkError(failure), true))
+  /** One call to the API: its attempts, the waits between them, and one change of key. */
+  private <T> CompletableFuture<T> call(String path, String body, Function<Object, T> read) {
+    return attempt(URI.create(baseUrl + path), body, read, 0, false);
+  }
+
+  private <T> CompletableFuture<T> attempt(
+      URI url, String body, Function<Object, T> read, int retry, boolean refreshed) {
+    return credential()
         .thenCompose(
-            outcome -> {
-              if (outcome.result != null) return CompletableFuture.completedFuture(outcome.result);
-              if (!outcome.retry || retry >= maxRetries) {
-                return CompletableFuture.<AnalyzeResult>failedFuture(outcome.error);
-              }
-              return waiter
-                  .after(delay(outcome.error, retry))
-                  .thenCompose(ignored -> attempt(request, retry + 1));
-            });
+            credential ->
+                transport
+                    .post(url, headers(url, credential), body, timeout)
+                    .handle(
+                        (response, failure) ->
+                            failure == null
+                                ? interpret(response, read)
+                                : Outcome.<T>failed(networkError(failure), true))
+                    .thenCompose(
+                        outcome -> {
+                          if (outcome.result != null) {
+                            return CompletableFuture.completedFuture(outcome.result);
+                          }
+                          // An expired publishable key is not a failure to wait out: get
+                          // another and send the request again at once. Once for each call, so
+                          // a server handing out dead keys ends in its error, not in a loop.
+                          if ("publishable_key_expired".equals(outcome.error.getCode())
+                              && provider != null
+                              && credential != null
+                              && !refreshed) {
+                            return replaceKey(credential)
+                                .thenCompose(ignored -> attempt(url, body, read, retry, true));
+                          }
+                          if (!outcome.retry || retry >= maxRetries) {
+                            return Detoxify.<T>failed(outcome.error);
+                          }
+                          return waiter
+                              .after(delay(outcome.error, retry))
+                              .thenCompose(
+                                  ignored -> attempt(url, body, read, retry + 1, refreshed));
+                        }));
+  }
+
+  /** One attempt's headers. Made anew each time: a device's proof is good for one request. */
+  private Map<String, String> headers(URI url, String credential) {
+    Map<String, String> headers = new LinkedHashMap<>();
+
+    headers.put("accept", "application/json");
+    headers.put("content-type", "application/json");
+    headers.put(
+        "user-agent",
+        "detoxify-sh-java/" + VERSION + " (" + RUNTIME + ")");
+    if (credential != null) headers.put("authorization", "Bearer " + credential);
+    if (credential != null && deviceKey != null) {
+      try {
+        headers.put("dpop", deviceKey.proof("POST", url, credential));
+      } catch (GeneralSecurityException e) {
+        throw new DetoxifyException(
+            "The device key could not sign the request.",
+            "invalid_configuration",
+            null,
+            null,
+            null,
+            null,
+            e);
+      }
+    }
+    return headers;
+  }
+
+  /** The key to send: the API key, or the publishable key, fetched if there is none yet. */
+  private CompletableFuture<String> credential() {
+    if (mode == Mode.SERVER || provider == null) {
+      return CompletableFuture.completedFuture(mode == Mode.SERVER ? apiKey : publishableKey);
+    }
+    return currentOrFetchedKey(null);
+  }
+
+  /** Fetches a key to replace {@code stale}, unless a call beside this one already has. */
+  private CompletableFuture<String> replaceKey(String stale) {
+    return currentOrFetchedKey(stale);
+  }
+
+  /**
+   * The publishable key in use, unless it is {@code stale} or there is none: then the one the
+   * provider returns. Calls in flight together share one fetch.
+   */
+  private CompletableFuture<String> currentOrFetchedKey(String stale) {
+    CompletableFuture<String> fetching;
+
+    synchronized (keyLock) {
+      if (publishableKey != null && publishableKey.equals(stale)) publishableKey = null;
+      if (publishableKey != null) return CompletableFuture.completedFuture(publishableKey);
+      if (fetchingKey != null) return fetchingKey;
+      fetching = new CompletableFuture<>();
+      fetchingKey = fetching;
+    }
+    // On another thread: the provider usually blocks on a request to your server, and the
+    // thread asking may be the HTTP client's own, or a caller of analyzeAsync.
+    CompletableFuture.runAsync(
+        () -> {
+          String key = null;
+          Throwable failure = null;
+
+          try {
+            key = checkedPublishableKey(provider.get());
+          } catch (Throwable thrown) {
+            failure = thrown;
+          }
+          // A failed fetch is not kept: the next call asks again.
+          synchronized (keyLock) {
+            if (failure == null) publishableKey = key;
+            fetchingKey = null;
+          }
+          if (failure == null) fetching.complete(key);
+          else fetching.completeExceptionally(failure);
+        });
+    return fetching;
+  }
+
+  /** A publishable key as given or fetched, or the reason it cannot be one. */
+  private static String checkedPublishableKey(String key) {
+    if (key == null || key.isEmpty()) {
+      throw configurationError("The publishable key must be a string (dtxp_\u2026).");
+    }
+    if (key.startsWith(API_KEY_PREFIX)) {
+      throw configurationError(
+          "That is an API key, not a publishable key. An API key must never reach an app on"
+              + " someone else's device: have your server mint a publishable key"
+              + " (createPublishableKey) and send that.");
+    }
+    return key;
+  }
+
+  /** A mistake in how the client was set up, found before anything is sent. */
+  private static DetoxifyException configurationError(String message) {
+    return new DetoxifyException(message, "invalid_configuration", null, null, null, null, null);
   }
 
   private Duration delay(DetoxifyException error, int retry) {
@@ -281,7 +578,7 @@ public final class Detoxify {
 
   private NetworkException networkError(Throwable failure) {
     Throwable cause = failure instanceof CompletionException ? failure.getCause() : failure;
-    boolean timedOut = cause instanceof HttpTimeoutException;
+    boolean timedOut = transport.timedOut(cause);
 
     return new NetworkException(
         timedOut
@@ -296,19 +593,20 @@ public final class Detoxify {
   }
 
   /** What one response means: the result, or the error and whether to retry it. */
-  private static Outcome interpret(HttpResponse<String> response) {
-    int status = response.statusCode();
-    Integer retryAfter = parseRetryAfter(response.headers().firstValue("retry-after").orElse(null));
+  private static <T> Outcome<T> interpret(
+      Transport.Response response, Function<Object, T> read) {
+    int status = response.status;
+    Integer retryAfter = parseRetryAfter(response.retryAfter);
     Object json;
 
     try {
-      json = Json.parse(response.body());
+      json = Json.parse(response.body);
     } catch (IllegalArgumentException e) {
       json = null;
     }
 
     if (status == 200) {
-      AnalyzeResult result = readResult(json);
+      T result = read.apply(json);
       return result != null ? Outcome.of(result) : Outcome.failed(unexpected(status, retryAfter), false);
     }
 
@@ -346,7 +644,12 @@ public final class Detoxify {
       case "payload_too_large":
         return new InvalidRequestException(message, code, status, details, helpUrl, retryAfter, null);
       case "unauthorized":
+      case "publishable_key_expired":
         return new AuthenticationException(message, code, status, details, helpUrl, retryAfter, null);
+      case "key_not_allowed":
+        return new PermissionDeniedException(
+            message, code, status, details, helpUrl, retryAfter, null);
+      case "publishable_key_exhausted":
       case "quota_exceeded":
       case "anonymous_quota_exceeded":
         return new QuotaExceededException(message, code, status, details, helpUrl, retryAfter, null);
@@ -402,6 +705,38 @@ public final class Detoxify {
         new Scores(values[0], values[1], values[2], values[3], values[4], values[5]));
   }
 
+  private static PublishableKey readPublishableKey(Object json) {
+    if (!(json instanceof Map)) return null;
+    Map<?, ?> fields = (Map<?, ?>) json;
+    Object id = fields.get("id");
+    Object key = fields.get("publishable_key");
+    Object expiresAt = fields.get("expires_at");
+    Object origins = fields.get("allowed_origins");
+    Object deviceKey = fields.get("device_key");
+    Object maxUnits = fields.get("max_units");
+    Object label = fields.get("label");
+
+    if (!(id instanceof String) || !(key instanceof String) || !(expiresAt instanceof String)) {
+      return null;
+    }
+    List<String> allowedOrigins = null;
+
+    if (origins instanceof List) {
+      allowedOrigins = new ArrayList<>();
+      for (Object origin : (List<?>) origins) {
+        if (origin instanceof String) allowedOrigins.add((String) origin);
+      }
+    }
+    return new PublishableKey(
+        (String) id,
+        (String) key,
+        (String) expiresAt,
+        allowedOrigins,
+        deviceKey instanceof String ? (String) deviceKey : null,
+        maxUnits instanceof Double ? Long.valueOf(((Double) maxUnits).longValue()) : null,
+        label instanceof String ? (String) label : null);
+  }
+
   private static DetoxifyException unexpected(int status, Integer retryAfter) {
     return new DetoxifyException(
         "The API answered with an unexpected response (HTTP " + status + ").",
@@ -435,35 +770,44 @@ public final class Detoxify {
     }
   }
 
-  private static final class Outcome {
-    final AnalyzeResult result;
+  private static final class Outcome<T> {
+    final T result;
     final DetoxifyException error;
     final boolean retry;
 
-    private Outcome(AnalyzeResult result, DetoxifyException error, boolean retry) {
+    private Outcome(T result, DetoxifyException error, boolean retry) {
       this.result = result;
       this.error = error;
       this.retry = retry;
     }
 
-    static Outcome of(AnalyzeResult result) {
-      return new Outcome(result, null, false);
+    static <T> Outcome<T> of(T result) {
+      return new Outcome<>(result, null, false);
     }
 
-    static Outcome failed(DetoxifyException error, boolean retry) {
-      return new Outcome(null, error, retry);
+    static <T> Outcome<T> failed(DetoxifyException error, boolean retry) {
+      return new Outcome<>(null, error, retry);
     }
   }
 
   /** Settings for a {@link Detoxify} client. */
   public static final class Builder {
+    private Mode mode;
+    private boolean modeSet;
     private String apiKey;
     private boolean apiKeySet;
+    private String publishableKey;
+    private Supplier<String> publishableKeyProvider;
+    private Function<DeviceKey, String> deviceKeyProvider;
+    private DeviceKey deviceKey;
     private String baseUrl = DEFAULT_BASE_URL;
     private Duration timeout = Duration.ofSeconds(30);
     private int maxRetries = 2;
-    private HttpClient httpClient;
+    /** A java.net.http.HttpClient, held untyped so that this class names no such type. */
+    private Object httpClient;
+    private Transport transport;
     private Function<String, String> environment = System::getenv;
+    private Function<String, String> property = System::getProperty;
     private Waiter waiter = REAL_TIME;
     private CacheOptions cache = CacheOptions.defaults();
     private boolean splitLongTexts = true;
@@ -471,12 +815,82 @@ public final class Detoxify {
     private Builder() {}
 
     /**
-     * Your API key ({@code dtx_…}). Defaults to the {@code DETOXIFY_API_KEY} environment
-     * variable; null calls without a key, with the small anonymous allowance.
+     * {@link Mode#SERVER} or {@link Mode#CLIENT}. In client mode, which is for an app on
+     * someone else's device, the client never reads {@code DETOXIFY_API_KEY}, refuses an API
+     * key wherever one is given to it, and cannot mint.
+     *
+     * <p>Left unset, it is {@code CLIENT} for a client given a publishable key or a device key,
+     * and for any client on Android; otherwise {@code SERVER}. Set it only to say otherwise.
+     */
+    public Builder mode(Mode mode) {
+      this.mode = mode;
+      this.modeSet = true;
+      return this;
+    }
+
+    /**
+     * Server mode. Your API key ({@code dtx_…}). Defaults to the {@code DETOXIFY_API_KEY}
+     * environment variable; null calls without a key, with the small anonymous allowance.
      */
     public Builder apiKey(String apiKey) {
       this.apiKey = apiKey;
       this.apiKeySet = true;
+      return this;
+    }
+
+    /**
+     * Client mode. A publishable key ({@code dtxp_…}) from your server. When it expires, calls
+     * fail with an {@link AuthenticationException} ({@code publishable_key_expired}); give a
+     * function instead ({@link #publishableKey(Supplier)}) to have it replaced.
+     */
+    public Builder publishableKey(String publishableKey) {
+      this.publishableKey = publishableKey;
+      this.publishableKeyProvider = null;
+      this.deviceKeyProvider = null;
+      return this;
+    }
+
+    /**
+     * Client mode. A function that fetches a publishable key, usually from a route on your own
+     * server that calls {@link Detoxify#createPublishableKey(PublishableKeyOptions)}. It is
+     * called before the first request, and again when the API says the key has expired; the
+     * request is then sent again with the new key. Calls made at the same time share one
+     * fetch.
+     *
+     * <p>It may block, and runs on a background thread ({@link CompletableFuture}'s default
+     * executor), never on the thread that called {@code analyze}. What it throws is what the
+     * call throws.
+     */
+    public Builder publishableKey(Supplier<String> publishableKey) {
+      this.publishableKeyProvider = publishableKey;
+      this.deviceKeyProvider = null;
+      this.publishableKey = null;
+      return this;
+    }
+
+    /**
+     * Client mode. A function that fetches a publishable key locked to this device: as {@link
+     * #publishableKey(Supplier)}, but given the {@link DeviceKey} whose {@link
+     * DeviceKey#thumbprint()} your server passes as {@code deviceKey} when it mints. Every
+     * request is then signed with that device key, so the publishable key is useless anywhere
+     * else. This is the form for an app.
+     *
+     * <p>The device key is the one given to {@link #deviceKey(DeviceKey)}; without one, the
+     * client makes one that lives in memory, so each launch of the app has its own.
+     */
+    public Builder publishableKey(Function<DeviceKey, String> publishableKey) {
+      this.deviceKeyProvider = publishableKey;
+      this.publishableKeyProvider = null;
+      this.publishableKey = null;
+      return this;
+    }
+
+    /**
+     * Client mode. The device key the publishable key is locked to; each request is then
+     * signed with it. See {@link DeviceKey}.
+     */
+    public Builder deviceKey(DeviceKey deviceKey) {
+      this.deviceKey = deviceKey;
       return this;
     }
 
@@ -498,8 +912,12 @@ public final class Detoxify {
       return this;
     }
 
-    /** An {@link HttpClient} of your own, for a proxy or other settings. */
-    public Builder httpClient(HttpClient httpClient) {
+    /**
+     * An {@link java.net.http.HttpClient} of your own, for a proxy or other settings. Not on
+     * Android, which has no such class; requests there go through {@link
+     * java.net.HttpURLConnection}.
+     */
+    public Builder httpClient(java.net.http.HttpClient httpClient) {
       this.httpClient = httpClient;
       return this;
     }
@@ -530,11 +948,25 @@ public final class Detoxify {
       return this;
     }
 
+    Builder property(Function<String, String> property) {
+      this.property = property;
+      return this;
+    }
+
+    Builder transport(Transport transport) {
+      this.transport = transport;
+      return this;
+    }
+
     Builder waiter(Waiter waiter) {
       this.waiter = waiter;
       return this;
     }
 
+    /**
+     * @throws DetoxifyException with the code {@code invalid_configuration} for a setup the
+     *     client refuses: an API key in client mode, or a publishable key in server mode
+     */
     public Detoxify build() {
       return new Detoxify(this);
     }

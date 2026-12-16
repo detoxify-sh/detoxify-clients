@@ -3,30 +3,44 @@ defmodule DetoxifySh.Client do
   A configured client, made by `DetoxifySh.new/1`. It is plain data: keep one in your
   application's configuration or a module attribute and share it between processes.
 
-  Its inspected form leaves out the API key, so logging a client cannot leak it.
+  Its inspected form leaves out the API key and the publishable key, so logging a client
+  cannot leak either.
   """
-  alias DetoxifySh.{Cache, Error, NetworkError, Result, Scores, Segments}
+  alias DetoxifySh.{
+    Cache,
+    Error,
+    KeyStore,
+    NetworkError,
+    PublishableKey,
+    Result,
+    Scores,
+    Segments
+  }
 
-  @derive {Inspect, except: [:api_key, :sleep]}
+  @derive {Inspect, except: [:api_key, :publishable_key, :sleep]}
   @enforce_keys [
+    :mode,
     :base_url,
     :timeout,
     :max_retries,
     :cache,
     :split_long_texts,
     :api_key,
+    :publishable_key,
     :sleep,
     :req_options
   ]
   defstruct @enforce_keys
 
   @type t :: %__MODULE__{
+          mode: :server | :client,
           base_url: String.t(),
           timeout: pos_integer(),
           max_retries: non_neg_integer(),
           cache: atom() | nil,
           split_long_texts: boolean(),
           api_key: String.t() | nil,
+          publishable_key: String.t() | (-> term()) | nil,
           sleep: (non_neg_integer() -> any()),
           req_options: keyword()
         }
@@ -48,10 +62,27 @@ defmodule DetoxifySh.Client do
   @doc false
   def default_base_url, do: @default_base_url
 
+  @api_key_prefix "dtx_"
+  @publishable_key_prefix "dtxp_"
+
+  @create_options [:expires_in, :allowed_origins, :device_key, :max_units, :label]
+
   @doc false
   @spec new(keyword()) :: t()
   def new(options \\ []) do
-    # Leaving it out falls back to configuration, then the environment; `nil` means no key.
+    publishable_key = setting(options, :publishable_key, nil)
+    publishable_key = if publishable_key == "", do: nil, else: publishable_key
+
+    # A publishable key says where the client is: nobody need say it twice.
+    mode = setting(options, :mode, nil) || if(publishable_key, do: :client, else: :server)
+
+    unless mode in [:server, :client] do
+      raise ArgumentError, ":mode must be :server or :client, got: #{inspect(mode)}"
+    end
+
+    # Leaving it out falls back to configuration, then (in server mode only) the environment;
+    # `nil` means no key. In client mode the environment is not read at all: it may hold the
+    # key of a server the same code also runs on.
     api_key =
       case Keyword.fetch(options, :api_key) do
         {:ok, key} ->
@@ -60,12 +91,57 @@ defmodule DetoxifySh.Client do
         :error ->
           case Application.fetch_env(:detoxify_sh, :api_key) do
             {:ok, key} -> key
-            :error -> System.get_env("DETOXIFY_API_KEY")
+            :error -> if mode == :server, do: System.get_env("DETOXIFY_API_KEY")
           end
       end
 
     unless is_nil(api_key) or is_binary(api_key) do
       raise ArgumentError, ":api_key must be a string or nil"
+    end
+
+    api_key = if api_key == "", do: nil, else: api_key
+
+    unless is_nil(publishable_key) or is_binary(publishable_key) or
+             is_function(publishable_key, 0) do
+      raise ArgumentError, ":publishable_key must be a string, a function of no arguments or nil"
+    end
+
+    # This client does not sign requests, so it could only send a device-locked key unsigned
+    # and have every call refused. Saying so here is kinder than a 403 later.
+    unless is_nil(setting(options, :device_key, nil)) do
+      raise Error.configuration(
+              "This client cannot sign requests with a device key, so it cannot use a " <>
+                "publishable key locked to a device. To lock a key you mint to a device, " <>
+                "pass device_key: to create_publishable_key/2."
+            )
+    end
+
+    case mode do
+      :client ->
+        if api_key do
+          raise Error.configuration(
+                  "An API key must not be used in client mode: anyone using the app or " <>
+                    "device could read it. Mint a publishable key on your server " <>
+                    "(create_publishable_key/2) and pass it as :publishable_key."
+                )
+        end
+
+        with key when is_binary(key) <- publishable_key,
+             {:error, error} <- checked_publishable_key(key),
+             do: raise(error)
+
+      :server ->
+        if api_key && String.starts_with?(api_key, @publishable_key_prefix) do
+          raise Error.configuration(
+                  "A publishable key is for client mode: pass it as :publishable_key."
+                )
+        end
+
+        if publishable_key do
+          raise Error.configuration(
+                  ":publishable_key is for client mode: leave :mode out, or set mode: :client."
+                )
+        end
     end
 
     base_url = setting(options, :base_url, @default_base_url)
@@ -88,7 +164,9 @@ defmodule DetoxifySh.Client do
     end
 
     %__MODULE__{
-      api_key: if(api_key == "", do: nil, else: api_key),
+      mode: mode,
+      api_key: api_key,
+      publishable_key: publishable_key,
       base_url: String.trim_trailing(base_url, "/"),
       timeout: timeout,
       max_retries: max_retries,
@@ -115,8 +193,49 @@ defmodule DetoxifySh.Client do
             inspect(other)
   end
 
+  # A publishable key as given or fetched, or the reason it cannot be one. The reason never
+  # holds the key.
+  defp checked_publishable_key(key) when is_binary(key) and key != "" do
+    if String.starts_with?(key, @api_key_prefix) do
+      {:error,
+       Error.configuration(
+         "That is an API key, not a publishable key. An API key must never reach an app or " <>
+           "device: have your server mint a publishable key (create_publishable_key/2) and " <>
+           "send that."
+       )}
+    else
+      {:ok, key}
+    end
+  end
+
+  defp checked_publishable_key(_key) do
+    {:error, Error.configuration("The publishable key must be a string (dtxp_…).")}
+  end
+
   @doc false
-  @spec analyze(t(), String.t()) :: {:ok, Result.t()} | {:error, Error.t()}
+  @spec create_publishable_key(t(), keyword()) :: {:ok, PublishableKey.t()} | {:error, Error.t()}
+  def create_publishable_key(%__MODULE__{} = client, options \\ []) do
+    options = Keyword.validate!(options, @create_options)
+
+    cond do
+      client.mode != :server ->
+        {:error,
+         Error.configuration(
+           "A client in client mode cannot mint publishable keys: do it on your server."
+         )}
+
+      is_nil(client.api_key) ->
+        {:error, Error.configuration("Minting a publishable key needs your API key.")}
+
+      true ->
+        # Only what was given, under the API's names: the API has its own defaults.
+        body = for {name, value} <- options, not is_nil(value), into: %{}, do: {name, value}
+        call(client, "/v1/publishable-keys", Jason.encode!(body), &publishable_key/1)
+    end
+  end
+
+  @doc false
+  @spec analyze(t(), String.t()) :: {:ok, Result.t()} | {:error, term()}
   def analyze(%__MODULE__{} = client, text) do
     with {:ok, [%Result{} = first | others]} <- analyze_segments(client, text) do
       # A text is as toxic as its worst part.
@@ -133,7 +252,7 @@ defmodule DetoxifySh.Client do
   end
 
   @doc false
-  @spec analyze_segments(t(), String.t()) :: {:ok, [Result.t()]} | {:error, Error.t()}
+  @spec analyze_segments(t(), String.t()) :: {:ok, [Result.t()]} | {:error, term()}
   def analyze_segments(%__MODULE__{} = client, text) when is_binary(text) do
     unless String.valid?(text) do
       raise ArgumentError, "the text to analyze must be a UTF-8 string"
@@ -171,19 +290,36 @@ defmodule DetoxifySh.Client do
         {:ok, result}
 
       _ ->
-        with {:ok, result} <- call(client, Jason.encode!(%{text: text}), 0) do
+        with {:ok, result} <-
+               call(client, "/v1/analyze", Jason.encode!(%{text: text}), &result/1) do
           if client.cache, do: Cache.put(client.cache, key, result)
           {:ok, result}
         end
     end
   end
 
-  defp call(client, body, retry) do
+  # One call to the API: its attempts, the waits between them, and one change of key.
+  defp call(client, path, body, read) do
+    with {:ok, credential} <- credential(client, nil) do
+      call(client, {path, body, read}, credential, 0, false)
+    end
+  end
+
+  defp call(client, {path, body, read} = request, credential, retry, refreshed?) do
     max_retries = client.max_retries
 
-    case attempt(client, body) do
+    case attempt(client, path, body, read, credential) do
       {:ok, result} ->
         {:ok, result}
+
+      # An expired publishable key is not a failure to wait out: get another and send the
+      # request again at once. Once for each call, so a server handing out dead keys ends in
+      # its error, not in a loop.
+      {:error, %{code: "publishable_key_expired"}, _retry?}
+      when is_function(client.publishable_key) and is_binary(credential) and not refreshed? ->
+        with {:ok, fresh} <- credential(client, credential) do
+          call(client, request, fresh, retry, true)
+        end
 
       {:error, error, retry?} when not retry? ->
         {:error, error}
@@ -199,16 +335,33 @@ defmodule DetoxifySh.Client do
           end
 
         client.sleep.(round(seconds * 1000))
-        call(client, body, retry + 1)
+        call(client, request, credential, retry + 1, refreshed?)
     end
   end
 
-  defp attempt(client, body) do
+  # The key to send: the API key, or the publishable key, fetched if there is none yet or if
+  # the one kept is `stale` (it has just been refused as expired).
+  defp credential(%__MODULE__{mode: :server, api_key: key}, _stale), do: {:ok, key}
+
+  defp credential(%__MODULE__{publishable_key: fetch} = client, stale) when is_function(fetch) do
+    # Kept per address and function, not per client: a client is often made where it is used,
+    # and each of those is the same client as far as its key goes. Clients with different
+    # functions never share a key.
+    KeyStore.fetch({client.base_url, fetch}, fn -> fetched(fetch.()) end, stale)
+  end
+
+  defp credential(%__MODULE__{publishable_key: key}, _stale), do: {:ok, key}
+
+  defp fetched({:ok, key}), do: checked_publishable_key(key)
+  defp fetched({:error, reason}), do: {:error, reason}
+  defp fetched(key), do: checked_publishable_key(key)
+
+  defp attempt(client, path, body, read, credential) do
     request =
       [
         method: :post,
-        url: client.base_url <> "/v1/analyze",
-        headers: headers(client),
+        url: client.base_url <> path,
+        headers: headers(credential),
         body: body,
         # The retry rules are this client's own (see call/3), and Req's would retry again
         # underneath them. Redirects are not followed: the API never sends one, and following
@@ -229,14 +382,14 @@ defmodule DetoxifySh.Client do
 
     case Req.request(request) do
       {:ok, response} ->
-        read(response.status, retry_after(response), response.body)
+        read(response.status, retry_after(response), response.body, read)
 
       {:error, exception} ->
         {:error, network_error(exception, client.timeout), true}
     end
   end
 
-  defp headers(client) do
+  defp headers(credential) do
     agent =
       "detoxify-sh-elixir/#{@version} (elixir/#{System.version()}; otp/#{System.otp_release()})"
 
@@ -244,7 +397,7 @@ defmodule DetoxifySh.Client do
       {"accept", "application/json"},
       {"content-type", "application/json"},
       {"user-agent", agent}
-    ] ++ if(client.api_key, do: [{"authorization", "Bearer " <> client.api_key}], else: [])
+    ] ++ if(credential, do: [{"authorization", "Bearer " <> credential}], else: [])
   end
 
   defp network_error(%Req.TransportError{reason: :timeout}, timeout) do
@@ -268,14 +421,14 @@ defmodule DetoxifySh.Client do
     }
   end
 
-  defp read(200, retry_after, body) do
-    case result(decode(body)) do
+  defp read(200, retry_after, body, read) do
+    case read.(decode(body)) do
       {:ok, result} -> {:ok, result}
       :error -> {:error, unexpected(200, retry_after), false}
     end
   end
 
-  defp read(status, retry_after, body) do
+  defp read(status, retry_after, body, _read) do
     case decode(body) do
       %{"error" => %{"code" => code, "message" => message} = error}
       when is_binary(code) and is_binary(message) ->
@@ -321,6 +474,24 @@ defmodule DetoxifySh.Client do
   end
 
   defp result(_json), do: :error
+
+  defp publishable_key(%{"id" => id, "publishable_key" => key, "expires_at" => expires_at} = json)
+       when is_binary(id) and is_binary(key) and is_binary(expires_at) do
+    origins = json["allowed_origins"]
+
+    {:ok,
+     %PublishableKey{
+       id: id,
+       key: key,
+       expires_at: expires_at,
+       allowed_origins: if(is_list(origins), do: Enum.filter(origins, &is_binary/1)),
+       device_key: if(is_binary(json["device_key"]), do: json["device_key"]),
+       max_units: if(is_integer(json["max_units"]), do: json["max_units"]),
+       label: if(is_binary(json["label"]), do: json["label"])
+     }}
+  end
+
+  defp publishable_key(_json), do: :error
 
   defp details(list) when is_list(list) do
     for %{} = detail <- list, do: %{path: text(detail["path"]), message: text(detail["message"])}

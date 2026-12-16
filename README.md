@@ -33,9 +33,16 @@ Each folder's README has a quick start, configuration, errors and retries for it
   request. An option turns splitting off.
 - **Your key from the environment.** `DETOXIFY_API_KEY` is read unless you pass a key. Without
   one, calls are anonymous and limited to a few a day.
+- **In a browser or an app, without your key.** Your API key stays on your server, which
+  mints a short-lived publishable key (`createPublishableKey`) for a page or an app to call
+  the API with. A client in client mode takes that key, or a function that fetches one and
+  is called again when it expires; it refuses an API key, never reads `DETOXIFY_API_KEY`,
+  and cannot mint. A key can be locked to your site, capped, and locked to one device: the
+  Node.js (and browser), Swift, Java, .NET and Go clients sign each request with a device
+  key themselves, and Dart and Rust with a signing function you give them.
 - **Errors you can branch on.** Every error has the API's stable code and a class per kind:
-  invalid request, authentication, quota exceeded, account suspended, rate limited, service
-  unavailable, network. The shell command has an exit status per kind.
+  invalid request, authentication, permission denied, quota exceeded, account suspended, rate
+  limited, service unavailable, network. The shell command has an exit status per kind.
 - **Retries that respect the API.** Rate limits, a busy service and network failures are
   retried twice by default, waiting as long as the API asks (up to 60 seconds) or backing off
   from half a second. Quota, key and validation errors are not retried. A call the API served

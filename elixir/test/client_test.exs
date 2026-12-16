@@ -18,11 +18,20 @@ defmodule DetoxifySh.ClientTest do
     saved = System.get_env("DETOXIFY_API_KEY")
     System.delete_env("DETOXIFY_API_KEY")
     DetoxifySh.Cache.clear(DetoxifySh.Cache)
+    DetoxifySh.KeyStore.clear()
 
     on_exit(fn ->
       if saved, do: System.put_env("DETOXIFY_API_KEY", saved)
 
-      for key <- [:api_key, :base_url, :timeout, :max_retries, :split_long_texts],
+      for key <- [
+            :api_key,
+            :base_url,
+            :timeout,
+            :max_retries,
+            :split_long_texts,
+            :mode,
+            :publishable_key
+          ],
           do: Application.delete_env(:detoxify_sh, key)
     end)
   end
@@ -322,6 +331,411 @@ defmodule DetoxifySh.ClientTest do
       DetoxifySh.analyze(client, "a")
       assert length(requests()) == 3
       assert DetoxifySh.Cache.size(DetoxifySh.Cache) == 0
+    end
+  end
+
+  describe "client mode" do
+    defp expired, do: error(401, "publishable_key_expired")
+
+    defp authorizations do
+      for request <- requests(), do: Req.Request.get_header(request, "authorization")
+    end
+
+    defp configuration(make) do
+      make.()
+      "no error"
+    rescue
+      error in DetoxifySh.Error -> error.code
+    end
+
+    # A fake API for calls made from several processes at once: FakeApi answers from the
+    # calling process's own dictionary. This one refuses the key named as expired.
+    defmodule ExpiringApi do
+      def run(request) do
+        [authorization] = Req.Request.get_header(request, "authorization")
+
+        {status, body} =
+          if authorization == "Bearer dtxp_1",
+            do: {401, %{error: %{code: "publishable_key_expired", message: "Expired."}}},
+            else: {200, %{model: "original", scores: %{}}}
+
+        scores = for field <- DetoxifySh.Scores.fields(), into: %{}, do: {field, 0.1}
+        body = if status == 200, do: %{body | scores: scores}, else: body
+        {request, Req.Response.new(status: status, body: Jason.encode!(body))}
+      end
+    end
+
+    test "is server unless asked for, by option or configuration" do
+      assert DetoxifySh.new().mode == :server
+      assert DetoxifySh.new(mode: :client).mode == :client
+
+      Application.put_env(:detoxify_sh, :mode, :client)
+      assert DetoxifySh.new().mode == :client
+      assert DetoxifySh.new(mode: :server).mode == :server
+    end
+
+    test "is client, unasked, when given a publishable key or a way to fetch one" do
+      System.put_env("DETOXIFY_API_KEY", "dtx_from_env")
+
+      for given <- ["dtxp_app", fn -> "dtxp_app" end] do
+        Process.put(FakeApi, [ok()])
+
+        client =
+          DetoxifySh.new(publishable_key: given, cache: false, req_options: [adapter: FakeApi])
+
+        assert client.mode == :client
+        assert client.api_key == nil
+        DetoxifySh.analyze(client, "hi")
+
+        # Client mode, so an API key given beside it is refused.
+        assert configuration(fn -> DetoxifySh.new(api_key: @key, publishable_key: given) end) ==
+                 "invalid_configuration"
+
+        assert configuration(fn -> DetoxifySh.new(mode: :server, publishable_key: given) end) ==
+                 "invalid_configuration"
+      end
+
+      assert authorizations() == [["Bearer dtxp_app"], ["Bearer dtxp_app"]]
+    end
+
+    test "refuses a mode it does not know" do
+      assert_raise ArgumentError, fn -> DetoxifySh.new(mode: :browser) end
+      assert_raise ArgumentError, fn -> DetoxifySh.new(mode: "client") end
+    end
+
+    test "sends the publishable key, and never reads the environment" do
+      System.put_env("DETOXIFY_API_KEY", "dtx_from_env")
+
+      DetoxifySh.analyze(
+        client([ok()], api_key: nil, mode: :client, publishable_key: "dtxp_app"),
+        "hi"
+      )
+
+      Process.put(FakeApi, [ok()])
+
+      client =
+        DetoxifySh.new(mode: :client, req_options: [adapter: FakeApi], sleep: fn _ -> :ok end)
+
+      assert client.api_key == nil
+      DetoxifySh.analyze(client, "hello")
+
+      assert authorizations() == [["Bearer dtxp_app"], []]
+    end
+
+    test "refuses an API key, given or configured, and one given as the publishable key" do
+      assert configuration(fn -> DetoxifySh.new(mode: :client, api_key: "dtx_secret") end) ==
+               "invalid_configuration"
+
+      assert configuration(fn -> DetoxifySh.new(mode: :client, publishable_key: "dtx_secret") end) ==
+               "invalid_configuration"
+
+      Application.put_env(:detoxify_sh, :api_key, "dtx_configured")
+      assert configuration(fn -> DetoxifySh.new(mode: :client) end) == "invalid_configuration"
+      assert DetoxifySh.new(mode: :client, api_key: nil).api_key == nil
+    end
+
+    test "server mode refuses a publishable key, wherever it comes from" do
+      for make <- [
+            fn -> DetoxifySh.new(api_key: "dtxp_misplaced") end,
+            fn ->
+              DetoxifySh.new(mode: :server, api_key: @key, publishable_key: "dtxp_misplaced")
+            end,
+            fn ->
+              DetoxifySh.new(
+                mode: :server,
+                api_key: @key,
+                publishable_key: fn -> "dtxp_fetched" end
+              )
+            end,
+            fn ->
+              System.put_env("DETOXIFY_API_KEY", "dtxp_misplaced")
+              DetoxifySh.new()
+            end
+          ] do
+        assert configuration(make) == "invalid_configuration"
+        System.delete_env("DETOXIFY_API_KEY")
+      end
+    end
+
+    test "refuses a device key in either mode: this client does not sign requests" do
+      assert configuration(fn -> DetoxifySh.new(api_key: @key, device_key: "thumbprint") end) ==
+               "invalid_configuration"
+
+      assert configuration(fn ->
+               DetoxifySh.new(mode: :client, publishable_key: "dtxp_a", device_key: "thumbprint")
+             end) == "invalid_configuration"
+    end
+
+    test "refuses a publishable key that is neither a string nor a function of no arguments" do
+      assert_raise ArgumentError, fn -> DetoxifySh.new(mode: :client, publishable_key: 42) end
+
+      assert_raise ArgumentError, fn ->
+        DetoxifySh.new(mode: :client, publishable_key: fn _ -> "dtxp_a" end)
+      end
+    end
+
+    test "never puts a refused key in the error" do
+      for make <- [
+            fn -> DetoxifySh.new(mode: :client, api_key: "dtx_secret_value") end,
+            fn -> DetoxifySh.new(mode: :client, publishable_key: "dtx_secret_value") end,
+            fn -> DetoxifySh.new(api_key: "dtxp_secret_value") end
+          ] do
+        error = assert_raise DetoxifySh.Error, make
+        refute Exception.message(error) =~ "secret_value"
+        refute inspect(error) =~ "secret_value"
+      end
+    end
+
+    test "the client's inspected form leaves out the publishable key" do
+      refute inspect(DetoxifySh.new(mode: :client, publishable_key: "dtxp_app_key")) =~ "app_key"
+    end
+
+    test "fetches a key once for calls made together, and keeps it for later ones" do
+      test = self()
+
+      client =
+        DetoxifySh.new(
+          mode: :client,
+          cache: false,
+          req_options: [adapter: ExpiringApi],
+          publishable_key: fn ->
+            send(test, :fetched)
+            Process.sleep(20)
+            "dtxp_2"
+          end
+        )
+
+      ["a", "b", "c"]
+      |> Enum.map(&Task.async(fn -> DetoxifySh.analyze(client, &1) end))
+      |> Task.await_many()
+      |> Enum.each(&assert {:ok, _} = &1)
+
+      assert {:ok, _} = DetoxifySh.analyze(client, "d")
+      assert_received :fetched
+      refute_received :fetched
+    end
+
+    test "keeps the key for a client made again with the same function, not for another's" do
+      first = fn -> {:ok, "dtxp_first"} end
+      second = fn -> "dtxp_second" end
+      options = [api_key: nil, mode: :client, cache: false]
+
+      DetoxifySh.analyze(client([ok()], options ++ [publishable_key: first]), "a")
+      DetoxifySh.analyze(client([ok()], options ++ [publishable_key: second]), "a")
+
+      counted = fn ->
+        send(self(), :fetched)
+        first.()
+      end
+
+      DetoxifySh.analyze(client([ok()], options ++ [publishable_key: counted]), "a")
+      DetoxifySh.analyze(client([ok()], options ++ [publishable_key: counted]), "b")
+
+      assert authorizations() ==
+               [["Bearer dtxp_first"], ["Bearer dtxp_second"]] ++
+                 List.duplicate(["Bearer dtxp_first"], 2)
+
+      assert_received :fetched
+      refute_received :fetched
+    end
+
+    test "replaces an expired key once for calls that find it expired together" do
+      fetches = :counters.new(1, [])
+
+      client =
+        DetoxifySh.new(
+          mode: :client,
+          cache: false,
+          req_options: [adapter: ExpiringApi],
+          publishable_key: fn ->
+            :counters.add(fetches, 1, 1)
+            "dtxp_#{:counters.get(fetches, 1)}"
+          end
+        )
+
+      # The first call leaves dtxp_2 as the key; put the expired one back for the three.
+      assert {:ok, _} = DetoxifySh.analyze(client, "first")
+      assert :counters.get(fetches, 1) == 2
+      DetoxifySh.KeyStore.clear()
+      :counters.put(fetches, 1, 0)
+
+      ["a", "b", "c"]
+      |> Enum.map(&Task.async(fn -> DetoxifySh.analyze(client, &1) end))
+      |> Task.await_many()
+      |> Enum.each(&assert {:ok, _} = &1)
+
+      assert :counters.get(fetches, 1) == 2
+    end
+
+    test "replaces an expired key once for each call, and then returns the error" do
+      fetches = :counters.new(1, [])
+
+      client =
+        client([expired()],
+          api_key: nil,
+          mode: :client,
+          publishable_key: fn ->
+            :counters.add(fetches, 1, 1)
+            "dtxp_#{:counters.get(fetches, 1)}"
+          end
+        )
+
+      assert {:error, %DetoxifySh.AuthenticationError{code: "publishable_key_expired"}} =
+               DetoxifySh.analyze(client, "hi")
+
+      assert authorizations() == [["Bearer dtxp_1"], ["Bearer dtxp_2"]]
+    end
+
+    test "refuses an API key its key function returns, without sending it" do
+      client =
+        client([ok()],
+          api_key: nil,
+          mode: :client,
+          publishable_key: fn -> "dtx_leaked_from_the_server" end
+        )
+
+      assert {:error, %DetoxifySh.Error{code: "invalid_configuration", status: nil} = error} =
+               DetoxifySh.analyze(client, "hi")
+
+      refute Exception.message(error) =~ "leaked"
+      refute inspect(error) =~ "leaked"
+      assert requests() == []
+
+      for other <- [fn -> nil end, fn -> {:ok, 42} end, fn -> "" end] do
+        client = client([ok()], api_key: nil, mode: :client, publishable_key: other)
+
+        assert {:error, %DetoxifySh.Error{code: "invalid_configuration"}} =
+                 DetoxifySh.analyze(client, "hi")
+      end
+
+      assert requests() == []
+    end
+
+    test "passes on what its key function raises or returns as an error, and asks again next time" do
+      for {failure, check} <- [
+            {fn -> raise "your server said no" end,
+             fn client ->
+               assert_raise RuntimeError, "your server said no", fn ->
+                 DetoxifySh.analyze(client, "hi")
+               end
+             end},
+            {fn -> {:error, :your_server_said_no} end,
+             fn client ->
+               assert DetoxifySh.analyze(client, "hi") == {:error, :your_server_said_no}
+               assert_raise RuntimeError, fn -> DetoxifySh.analyze!(client, "hi") end
+             end}
+          ] do
+        fail? = :counters.new(1, [])
+        :counters.put(fail?, 1, 1)
+
+        client =
+          client([ok()],
+            api_key: nil,
+            mode: :client,
+            # Or the second failure's call would be answered from the first's result.
+            cache: false,
+            publishable_key: fn ->
+              if :counters.get(fail?, 1) == 1, do: failure.(), else: "dtxp_ok"
+            end
+          )
+
+        check.(client)
+        assert requests() == []
+
+        :counters.put(fail?, 1, 0)
+        assert {:ok, _} = DetoxifySh.analyze(client, "hi")
+        assert authorizations() == [["Bearer dtxp_ok"]]
+      end
+    end
+
+    test "returns an expired fixed key as an AuthenticationError" do
+      client = client([expired()], api_key: nil, mode: :client, publishable_key: "dtxp_fixed")
+      assert {:error, %DetoxifySh.AuthenticationError{}} = DetoxifySh.analyze(client, "hi")
+      assert length(requests()) == 1
+    end
+  end
+
+  describe "create_publishable_key" do
+    defp minted(fields \\ %{}) do
+      {200, [],
+       Jason.encode!(
+         Map.merge(
+           %{
+             id: "pk_1",
+             publishable_key: "dtxp_minted_key",
+             expires_at: "2030-01-01T00:10:00.000Z",
+             allowed_origins: nil,
+             device_key: nil,
+             max_units: nil,
+             label: nil
+           },
+           fields
+         )
+       )}
+    end
+
+    test "sends what was given under the API's names, and returns the key" do
+      client = client([minted(%{allowed_origins: ["https://app.example.com"], max_units: 200})])
+
+      assert {:ok, key} =
+               DetoxifySh.create_publishable_key(client,
+                 expires_in: 600,
+                 allowed_origins: ["https://app.example.com"],
+                 device_key: "0ZcOCORZNYy-DWpqq30jZyJGHTN0d2HglBV3uiguA4I",
+                 max_units: 200,
+                 label: nil
+               )
+
+      assert key == %DetoxifySh.PublishableKey{
+               id: "pk_1",
+               key: "dtxp_minted_key",
+               expires_at: "2030-01-01T00:10:00.000Z",
+               allowed_origins: ["https://app.example.com"],
+               device_key: nil,
+               max_units: 200,
+               label: nil
+             }
+
+      refute inspect(key) =~ "minted_key"
+
+      [request] = requests()
+      assert URI.to_string(request.url) == "https://api.detoxify.sh/v1/publishable-keys"
+      assert Req.Request.get_header(request, "authorization") == ["Bearer " <> @key]
+
+      assert Jason.decode!(request.body) == %{
+               "expires_in" => 600,
+               "allowed_origins" => ["https://app.example.com"],
+               "device_key" => "0ZcOCORZNYy-DWpqq30jZyJGHTN0d2HglBV3uiguA4I",
+               "max_units" => 200
+             }
+    end
+
+    test "sends an empty object with no options, and is never cached" do
+      client = client([minted()])
+      assert {:ok, _} = DetoxifySh.create_publishable_key(client)
+      assert %DetoxifySh.PublishableKey{} = DetoxifySh.create_publishable_key!(client)
+      assert [%{body: "{}"}, %{body: "{}"}] = requests()
+      assert DetoxifySh.Cache.size(DetoxifySh.Cache) == 0
+    end
+
+    test "is refused in client mode and without an API key, and nothing is sent" do
+      for client <- [
+            client([minted()], api_key: nil, mode: :client, publishable_key: "dtxp_app"),
+            client([minted()], api_key: nil)
+          ] do
+        assert {:error, %DetoxifySh.Error{code: "invalid_configuration", status: nil}} =
+                 DetoxifySh.create_publishable_key(client)
+
+        assert_raise DetoxifySh.Error, fn -> DetoxifySh.create_publishable_key!(client) end
+      end
+
+      assert requests() == []
+    end
+
+    test "refuses an option it does not know" do
+      assert_raise ArgumentError, fn ->
+        DetoxifySh.create_publishable_key(client([minted()]), expires: 600)
+      end
     end
   end
 

@@ -9,6 +9,7 @@ use DetoxifySh\Exception\AuthenticationException;
 use DetoxifySh\Exception\DetoxifyException;
 use DetoxifySh\Exception\InvalidRequestException;
 use DetoxifySh\Exception\NetworkException;
+use DetoxifySh\Exception\PermissionDeniedException;
 use DetoxifySh\Exception\QuotaExceededException;
 use DetoxifySh\Exception\RateLimitException;
 use DetoxifySh\Exception\ServiceUnavailableException;
@@ -26,11 +27,15 @@ use DetoxifySh\Exception\ServiceUnavailableException;
  *
  * Results are kept in memory, so analyzing the same text again neither calls the API nor is
  * charged: by default 1000 of them, each for six hours. Errors are never kept.
+ *
+ * An API key must never reach a browser or an app. Mint a short-lived publishable key for one
+ * with `createPublishableKey()`, and send it that. A PHP program that itself runs on someone
+ * else's device takes such a key as `publishableKey`, which puts the client in client mode.
  */
 final class Client
 {
     /** This library's version, sent in its User-Agent: the one in the repository's VERSION. */
-    public const VERSION = '1.0.4';
+    public const VERSION = '1.1.0';
 
     public const DEFAULT_BASE_URL = 'https://api.detoxify.sh';
 
@@ -42,6 +47,18 @@ final class Client
 
     /** The default for `$apiKey`: read DETOXIFY_API_KEY. */
     public const FROM_ENVIRONMENT = "\0detoxify:from-environment";
+
+    /** The `$mode` of a client given no publishable key: on your server, with your API key. */
+    public const MODE_SERVER = 'server';
+
+    /**
+     * The `$mode` for a program on a device you do not control, where an API key must never
+     * be: it takes a publishable key your server minted.
+     */
+    public const MODE_CLIENT = 'client';
+
+    private const API_KEY_PREFIX = 'dtx_';
+    private const PUBLISHABLE_KEY_PREFIX = 'dtxp_';
 
     /** Codes that may succeed if the same call is made again. */
     private const RETRIED_CODES = [
@@ -57,6 +74,9 @@ final class Client
         'invalid_request' => InvalidRequestException::class,
         'payload_too_large' => InvalidRequestException::class,
         'unauthorized' => AuthenticationException::class,
+        'publishable_key_expired' => AuthenticationException::class,
+        'key_not_allowed' => PermissionDeniedException::class,
+        'publishable_key_exhausted' => QuotaExceededException::class,
         'quota_exceeded' => QuotaExceededException::class,
         'anonymous_quota_exceeded' => QuotaExceededException::class,
         'account_suspended' => AccountSuspendedException::class,
@@ -73,14 +93,20 @@ final class Client
     private const MAX_RETRY_AFTER_SECONDS = 60;
 
     public readonly string $baseUrl;
+    /** `'server'` or `'client'`: as given, else worked out from the keys given. */
+    public readonly string $mode;
     private readonly ?string $apiKey;
+    /** Client mode: the key in use. Replaced when it expires, if there is a way to fetch another. */
+    private ?string $publishableKey = null;
+    /** @var (\Closure(): mixed)|null Client mode: how to get a publishable key. */
+    private readonly ?\Closure $keyFunction;
     /** @var \Closure(float): void */
     private readonly \Closure $sleep;
     private readonly ?LruCache $cache;
 
     /**
-     * @param string|null $apiKey Your API key (`dtx_…`). Defaults to DETOXIFY_API_KEY; null
-     *     calls without a key, with the small anonymous allowance.
+     * @param string|null $apiKey Server mode. Your API key (`dtx_…`). Defaults to
+     *     DETOXIFY_API_KEY; null calls without a key, with the small anonymous allowance.
      * @param float $timeout Seconds one attempt may take.
      * @param CacheOptions|false|null $cache How many results to keep, and for how long; false
      *     or null keeps none.
@@ -90,8 +116,19 @@ final class Client
      *     and the API refuses it (`InvalidRequestException`).
      * @param (callable(float): void)|null $sleep How to wait before a retry, given seconds.
      *     For tests; the default waits.
+     * @param string|null $mode `'server'` or `'client'`. Left out, a client given a
+     *     `$publishableKey` is in client mode and any other in server mode; say it to have it
+     *     otherwise. In client mode the client never reads DETOXIFY_API_KEY, refuses an API key
+     *     and cannot mint: it is for a program on a device you do not control, which must hold
+     *     only a publishable key.
+     * @param string|(\Closure(): string)|null $publishableKey Client mode. A publishable key
+     *     (`dtxp_…`) from your server, or a function that fetches one; with a function the
+     *     client replaces an expired key by itself. With neither, calls are anonymous. A string
+     *     is always a key, never a function's name: wrap a callable with `$callable(...)`.
+     * @throws DetoxifyException with `invalid_configuration` for a key where it must not be
      */
     public function __construct(
+        #[\SensitiveParameter]
         ?string $apiKey = self::FROM_ENVIRONMENT,
         string $baseUrl = self::DEFAULT_BASE_URL,
         public readonly float $timeout = 30.0,
@@ -99,12 +136,45 @@ final class Client
         CacheOptions|false|null $cache = new CacheOptions(),
         ?callable $sleep = null,
         public readonly bool $splitLongTexts = true,
+        ?string $mode = null,
+        #[\SensitiveParameter]
+        string|\Closure|null $publishableKey = null,
     ) {
-        if ($apiKey === self::FROM_ENVIRONMENT) {
-            $fromEnvironment = getenv('DETOXIFY_API_KEY');
-            $apiKey = is_string($fromEnvironment) ? $fromEnvironment : null;
+        // A publishable key says where the client is: nobody need say it twice.
+        $mode ??= $publishableKey !== null && $publishableKey !== '' ? self::MODE_CLIENT : self::MODE_SERVER;
+        $this->mode = $mode;
+        if ($mode === self::MODE_CLIENT) {
+            // The environment is not read at all: on a device it is not ours to trust, and a
+            // server's variable that reached it by mistake must not be sent anywhere.
+            if ($apiKey !== self::FROM_ENVIRONMENT && $apiKey !== null && $apiKey !== '') {
+                throw self::configuration(
+                    'An API key must not be used in client mode: anyone using the app could read it. '
+                    . 'Mint a publishable key on your server (createPublishableKey) and pass it as publishableKey.',
+                );
+            }
+            $this->apiKey = null;
+            $this->keyFunction = $publishableKey instanceof \Closure ? $publishableKey : null;
+            $this->publishableKey = is_string($publishableKey)
+                ? self::checkedPublishableKey($publishableKey)
+                : null;
+        } elseif ($mode === self::MODE_SERVER) {
+            if ($apiKey === self::FROM_ENVIRONMENT) {
+                $fromEnvironment = getenv('DETOXIFY_API_KEY');
+                $apiKey = is_string($fromEnvironment) ? $fromEnvironment : null;
+            }
+            if ($apiKey !== null && str_starts_with($apiKey, self::PUBLISHABLE_KEY_PREFIX)) {
+                throw self::configuration(
+                    'A publishable key is for client mode: pass it as publishableKey.',
+                );
+            }
+            if ($publishableKey !== null && $publishableKey !== '') {
+                throw self::configuration("publishableKey is for client mode: leave mode out, or set mode: 'client'.");
+            }
+            $this->apiKey = $apiKey === null || $apiKey === '' ? null : $apiKey;
+            $this->keyFunction = null;
+        } else {
+            throw self::configuration("mode must be 'server' or 'client'.");
         }
-        $this->apiKey = $apiKey === null || $apiKey === '' ? null : $apiKey;
         $this->baseUrl = rtrim($baseUrl, '/');
         $this->sleep = $sleep !== null
             ? \Closure::fromCallable($sleep)
@@ -117,7 +187,59 @@ final class Client
     /** @return array<string, string> */
     public function __debugInfo(): array
     {
-        return ['baseUrl' => $this->baseUrl];
+        return ['baseUrl' => $this->baseUrl, 'mode' => $this->mode];
+    }
+
+    /**
+     * Server mode. Mints a publishable key for a browser or device to call the API with, so
+     * your API key never leaves your server. Send its `$key` to the client. Its calls count
+     * against your account exactly as your own do. Minting is free, is retried like any call,
+     * and is never cached.
+     *
+     * @param int|null $expiresIn Seconds until the key expires, 60 to 86400. The API's default
+     *     is 3600.
+     * @param array<string>|null $allowedOrigins Origins the key may be used from, such as
+     *     `https://app.example.com` or `https://*.example.com`. Browsers enforce this; a
+     *     program can send any origin, so also keep the key short-lived or capped.
+     * @param string|null $deviceKey Locks the key to one device: the thumbprint of the device
+     *     key the app made, as the app sent it to you.
+     * @param int|null $maxUnits The most units the key may use in its life.
+     * @param string|null $label Your own name for whoever the key is for, shown beside its
+     *     usage. No personal data.
+     * @throws DetoxifyException or one of its subclasses
+     */
+    public function createPublishableKey(
+        ?int $expiresIn = null,
+        ?array $allowedOrigins = null,
+        ?string $deviceKey = null,
+        ?int $maxUnits = null,
+        ?string $label = null,
+    ): PublishableKey {
+        if ($this->mode !== self::MODE_SERVER) {
+            throw self::configuration('A client in client mode cannot mint publishable keys: do it on your server.');
+        }
+        if ($this->apiKey === null) {
+            throw self::configuration('Minting a publishable key needs your API key.');
+        }
+
+        // Only what was asked for is sent, so the API's own defaults apply to the rest.
+        $body = array_filter([
+            'expires_in' => $expiresIn,
+            // Always a JSON list, whatever keys the array came with.
+            'allowed_origins' => $allowedOrigins === null ? null : array_values($allowedOrigins),
+            'device_key' => $deviceKey,
+            'max_units' => $maxUnits,
+            'label' => $label,
+        ], static fn (mixed $value): bool => $value !== null);
+
+        try {
+            // Cast to an object: with nothing asked for the body must be {}, not [].
+            $json = json_encode((object) $body, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
+        } catch (\JsonException $e) {
+            throw new \InvalidArgumentException('createPublishableKey() takes text encoded as UTF-8.', 0, $e);
+        }
+
+        return $this->call('/v1/publishable-keys', $json, self::readPublishableKey(...));
     }
 
     /**
@@ -190,32 +312,90 @@ final class Client
             return $cached;
         }
 
-        for ($retry = 0; ; $retry++) {
-            $outcome = $this->attempt($body);
-            if ($outcome instanceof AnalyzeResult) {
-                $this->cache?->set($text, $outcome);
+        $result = $this->call('/v1/analyze', $body, self::readResult(...));
+        $this->cache?->set($text, $result);
+
+        return $result;
+    }
+
+    /**
+     * One call to the API: its attempts, the waits between them, and one change of key.
+     *
+     * @template T of object
+     * @param \Closure(mixed): (T|null) $read What a 200's body holds, or null if it is not that.
+     * @return T
+     */
+    private function call(string $path, string $body, \Closure $read): object
+    {
+        $refreshed = false;
+        for ($retry = 0; ;) {
+            $credential = $this->credential();
+            $outcome = $this->attempt($path, $body, $read, $credential);
+            if (!is_array($outcome)) {
                 return $outcome;
             }
             [$error, $retried] = $outcome;
+
+            // An expired publishable key is not a failure to wait out: get another and send the
+            // request again at once. Once for each call, so a server handing out dead keys ends
+            // in its error, not in a loop.
+            if (
+                $error->errorCode === 'publishable_key_expired'
+                && $this->keyFunction !== null
+                && $credential !== null
+                && !$refreshed
+            ) {
+                $refreshed = true;
+                // Forgotten before the function is asked, so if it fails the dead key is not
+                // sent again: the next call asks afresh.
+                $this->publishableKey = null;
+                continue;
+            }
+
             if (!$retried || $retry >= $this->maxRetries) {
                 throw $error;
             }
             ($this->sleep)($this->delay($error, $retry));
+            $retry++;
         }
     }
 
-    /** @return AnalyzeResult|array{DetoxifyException, bool} The result, or the error and whether to retry it. */
-    private function attempt(string $body): AnalyzeResult|array
+    /** The key to send: the API key, or the publishable key, fetched if there is none yet. */
+    private function credential(): ?string
     {
+        if ($this->mode === self::MODE_SERVER) {
+            return $this->apiKey;
+        }
+        if ($this->publishableKey !== null || $this->keyFunction === null) {
+            return $this->publishableKey;
+        }
+
+        // What the function throws is the caller's own error, passed on as it is.
+        return $this->publishableKey = self::checkedPublishableKey(($this->keyFunction)());
+    }
+
+    /**
+     * @template T of object
+     * @param \Closure(mixed): (T|null) $read
+     * @return T|array{DetoxifyException, bool} The result, or the error and whether to retry it.
+     */
+    private function attempt(
+        string $path,
+        string $body,
+        \Closure $read,
+        // Kept out of stack traces: an error made below records this call's arguments.
+        #[\SensitiveParameter]
+        ?string $credential,
+    ): object|array {
         $retryAfterHeader = null;
-        $curl = curl_init($this->baseUrl . '/v1/analyze');
+        $curl = curl_init($this->baseUrl . $path);
         $headers = [
             'Accept: application/json',
             'Content-Type: application/json',
             'User-Agent: detoxify-sh-php/' . self::VERSION . ' (php/' . PHP_VERSION . ')',
         ];
-        if ($this->apiKey !== null) {
-            $headers[] = 'Authorization: Bearer ' . $this->apiKey;
+        if ($credential !== null) {
+            $headers[] = 'Authorization: Bearer ' . $credential;
         }
         curl_setopt_array($curl, [
             CURLOPT_POST => true,
@@ -246,7 +426,7 @@ final class Client
             ), true];
         }
 
-        return self::interpret($status, $retryAfterHeader, $content);
+        return self::interpret($status, $retryAfterHeader, $content, $read);
     }
 
     private function delay(DetoxifyException $error, int $retry): float
@@ -261,15 +441,17 @@ final class Client
     /**
      * What one response means: the result, or the error and whether to retry it.
      *
-     * @return AnalyzeResult|array{DetoxifyException, bool}
+     * @template T of object
+     * @param \Closure(mixed): (T|null) $read
+     * @return T|array{DetoxifyException, bool}
      */
-    private static function interpret(int $status, ?string $retryAfterHeader, string $content): AnalyzeResult|array
+    private static function interpret(int $status, ?string $retryAfterHeader, string $content, \Closure $read): object|array
     {
         $retryAfter = self::parseRetryAfter($retryAfterHeader);
         $data = json_decode($content, true);
 
         if ($status === 200) {
-            $result = self::readResult($data);
+            $result = $read($data);
             return $result ?? [self::unexpected($status, $retryAfter), false];
         }
 
@@ -320,6 +502,57 @@ final class Client
         }
 
         return new AnalyzeResult($data['model'], new Scores(...$values));
+    }
+
+    private static function readPublishableKey(mixed $data): ?PublishableKey
+    {
+        if (
+            !is_array($data)
+            || !is_string($data['id'] ?? null)
+            || !is_string($data['publishable_key'] ?? null)
+            || !is_string($data['expires_at'] ?? null)
+        ) {
+            return null;
+        }
+        $origins = $data['allowed_origins'] ?? null;
+        $deviceKey = $data['device_key'] ?? null;
+        $maxUnits = $data['max_units'] ?? null;
+        $label = $data['label'] ?? null;
+
+        return new PublishableKey(
+            $data['id'],
+            $data['publishable_key'],
+            $data['expires_at'],
+            is_array($origins) ? array_values(array_filter($origins, is_string(...))) : null,
+            is_string($deviceKey) ? $deviceKey : null,
+            is_int($maxUnits) ? $maxUnits : null,
+            is_string($label) ? $label : null,
+        );
+    }
+
+    /**
+     * A publishable key as given or fetched, or the reason it cannot be one. The key is never
+     * put in the error, nor left in its stack trace.
+     */
+    private static function checkedPublishableKey(#[\SensitiveParameter] mixed $key): string
+    {
+        if (!is_string($key) || $key === '') {
+            throw self::configuration('The publishable key must be a string (dtxp_…).');
+        }
+        if (str_starts_with($key, self::API_KEY_PREFIX)) {
+            throw self::configuration(
+                'That is an API key, not a publishable key. An API key must never reach a browser or device: '
+                . 'have your server mint a publishable key (createPublishableKey) and send that.',
+            );
+        }
+
+        return $key;
+    }
+
+    /** A mistake in how the client was set up, found before anything is sent. */
+    private static function configuration(string $message): DetoxifyException
+    {
+        return new DetoxifyException($message, 'invalid_configuration', null);
     }
 
     private static function unexpected(int $status, ?int $retryAfter): DetoxifyException

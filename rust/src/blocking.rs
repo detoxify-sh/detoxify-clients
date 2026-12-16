@@ -11,16 +11,21 @@
 //! async runtime; there, use [`crate::Detoxify`].
 
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use reqwest::header::RETRY_AFTER;
 
-use crate::config::{BuildError, Builder, Outcome, Settings};
+use serde::de::DeserializeOwned;
+
+use crate::config::{BuildError, Builder, Credential, Outcome, Settings};
+use crate::error::BoxError;
+use crate::keys::MintedKey;
 use crate::segments::worst_of;
-use crate::{AnalyzeResult, Error};
+use crate::{AnalyzeResult, Error, PublishableKey, PublishableKeyParams};
 
 pub(crate) type Sleep = Arc<dyn Fn(Duration) + Send + Sync>;
+pub(crate) type KeyFn = Arc<dyn Fn() -> Result<String, BoxError> + Send + Sync>;
 
 /// The Detoxify API, answering on the calling thread. It behaves exactly as
 /// [`crate::Detoxify`] does: the same options, errors, retries and cache. Clones share one
@@ -34,6 +39,9 @@ struct Inner {
     settings: Settings,
     http: reqwest::blocking::Client,
     sleep: Sleep,
+    key_fn: Option<KeyFn>,
+    /// Held while a publishable key is fetched, so calls made together share one fetch.
+    fetching_key: Mutex<()>,
 }
 
 impl Detoxify {
@@ -68,6 +76,20 @@ impl Detoxify {
         &self.inner.settings.base_url
     }
 
+    /// Server mode. Mints a publishable key. See [`crate::Detoxify::create_publishable_key`].
+    pub fn create_publishable_key(
+        &self,
+        params: PublishableKeyParams,
+    ) -> Result<PublishableKey, Error> {
+        let settings = &self.inner.settings;
+
+        settings.may_mint()?;
+        let body = serde_json::to_vec(&params).expect("the params always serialize");
+
+        self.call::<MintedKey>(&settings.mint_url, body)
+            .map(Into::into)
+    }
+
     /// Scores one piece of text. See [`crate::Detoxify::analyze`].
     pub fn analyze(&self, text: &str) -> Result<AnalyzeResult, Error> {
         self.analyze_segments(text).map(worst_of)
@@ -83,22 +105,41 @@ impl Detoxify {
             .collect()
     }
 
-    /// One request's worth of text: from the cache, or from the API with retries.
+    /// One request's worth of text: from the cache, or from the API.
     fn analyze_one(&self, text: &str) -> Result<AnalyzeResult, Error> {
-        let Inner {
-            settings,
-            http,
-            sleep,
-        } = &*self.inner;
+        let settings = &self.inner.settings;
 
         if let Some(result) = settings.cached(text) {
             return Ok(result);
         }
-        let body = Settings::body(text);
+        let result = self.call(&settings.url, Settings::body(text))?;
+
+        settings.store(text, &result);
+
+        Ok(result)
+    }
+
+    /// One call to the API: its attempts, the waits between them, and one change of key.
+    fn call<T: DeserializeOwned>(&self, url: &reqwest::Url, body: Vec<u8>) -> Result<T, Error> {
+        let Inner {
+            settings,
+            http,
+            sleep,
+            key_fn,
+            ..
+        } = &*self.inner;
         let mut retry = 0;
+        let mut refreshed = false;
 
         loop {
-            let outcome = match http.post(settings.url.clone()).body(body.clone()).send() {
+            let credential = self.credential()?;
+            let headers = settings.headers(credential.as_deref())?;
+            let outcome = match http
+                .post(url.clone())
+                .headers(headers)
+                .body(body.clone())
+                .send()
+            {
                 Err(error) => settings.network(error),
                 Ok(response) => {
                     let status = response.status().as_u16();
@@ -111,18 +152,51 @@ impl Detoxify {
                 }
             };
 
-            match outcome {
-                Outcome::Done(result) => {
-                    settings.store(text, &result);
-                    return Ok(result);
+            match (outcome, credential) {
+                (Outcome::Done(result), _) => return Ok(result),
+                // See the async client: an expired key is replaced once and the request sent
+                // again at once.
+                (Outcome::Failed { error, .. }, Some(stale))
+                    if error.code() == Some("publishable_key_expired")
+                        && key_fn.is_some()
+                        && !refreshed =>
+                {
+                    refreshed = true;
+                    settings.forget_publishable_key(&stale);
                 }
-                Outcome::Failed { error, retry: true } if retry < settings.max_retries => {
+                (Outcome::Failed { error, retry: true }, _) if retry < settings.max_retries => {
                     sleep(Settings::delay(&error, retry));
                     retry += 1;
                 }
-                Outcome::Failed { error, .. } => return Err(error),
+                (Outcome::Failed { error, .. }, _) => return Err(error),
             }
         }
+    }
+
+    /// The publishable key to send, fetched if there is a way to and none is in use.
+    fn credential(&self) -> Result<Option<Arc<Credential>>, Error> {
+        let Inner {
+            settings,
+            key_fn,
+            fetching_key,
+            ..
+        } = &*self.inner;
+        let (None, Some(key_fn)) = (settings.publishable_key(), key_fn) else {
+            return Ok(settings.publishable_key());
+        };
+        // Threads that need a key together wait here, and all but the first find the key the
+        // first one fetched. The lock guards nothing but the turn, so one poisoned by a
+        // function that panicked is simply taken.
+        let _fetching = fetching_key
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        if let Some(fetched) = settings.publishable_key() {
+            return Ok(Some(fetched));
+        }
+        let key = key_fn().map_err(Error::callback)?;
+
+        settings.keep_publishable_key(&key).map(Some)
     }
 }
 
@@ -159,8 +233,22 @@ impl Builder<Detoxify> {
                 settings,
                 http,
                 sleep,
+                key_fn: self.blocking_key_fn,
+                fetching_key: Mutex::new(()),
             }),
         })
+    }
+
+    /// Client mode. How to fetch a publishable key, on the calling thread. See
+    /// [`Builder::publishable_key_fn`](crate::Builder#method.publishable_key_fn) on the async
+    /// client's builder, which this follows.
+    pub fn publishable_key_fn<F, E>(mut self, fetch: F) -> Self
+    where
+        F: Fn() -> Result<String, E> + Send + Sync + 'static,
+        E: Into<BoxError>,
+    {
+        self.blocking_key_fn = Some(Arc::new(move || fetch().map_err(Into::into)));
+        self
     }
 
     /// How to wait before a retry. For tests; the default is `std::thread::sleep`.

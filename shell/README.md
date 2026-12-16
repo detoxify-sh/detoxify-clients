@@ -5,7 +5,7 @@ from one command. It is one POSIX shell script that needs only `curl` and the st
 utilities, and runs on macOS, Linux and Windows (Git Bash, MSYS2 or WSL).
 
 ```sh
-curl -fsSLO https://raw.githubusercontent.com/detoxify-sh/detoxify-clients/refs/tags/shell/v1.0.4/shell/detoxify.sh
+curl -fsSLO https://raw.githubusercontent.com/detoxify-sh/detoxify-clients/refs/tags/shell/v1.1.0/shell/detoxify.sh
 chmod +x detoxify.sh
 ```
 
@@ -45,29 +45,34 @@ The text is the arguments (joined by a space), a file (`-f comment.txt`), or sta
 Every setting is an option, with an environment variable as its default. An option always
 overrides its variable.
 
-| Option                  | Variable               | Meaning                                                  |
-| ----------------------- | ---------------------- | -------------------------------------------------------- |
-| `-k`, `--api-key KEY`   | `DETOXIFY_API_KEY`     | Your API key. Empty calls without a key.                 |
-| `-u`, `--base-url URL`  | `DETOXIFY_BASE_URL`    | The API's address. Default `https://api.detoxify.sh`.    |
-| `--json`, `--table`     | `DETOXIFY_FORMAT`      | Print JSON (`json`, the default) or a table (`table`).   |
-| `-t`, `--threshold N`   | `DETOXIFY_THRESHOLD`   | Exit with status 1 when any score is N or higher.        |
-| `-q`, `--quiet`         |                        | Print nothing on success.                                |
-| `-f`, `--file FILE`     |                        | Read the text from a file; `-` is standard input.        |
-| `-s`, `--segments`      |                        | One result for each part of a long text; see Long texts. |
-| `--no-split`, `--split` | `DETOXIFY_SPLIT`       | `0` sends a long text whole. Default `1`.                |
-| `--timeout SECONDS`     | `DETOXIFY_TIMEOUT`     | How long one try may take. Default 30.                   |
-| `--retries N`           | `DETOXIFY_MAX_RETRIES` | Tries after the first. Default 2; 0 makes one try only.  |
-| `--no-cache`, `--cache` | `DETOXIFY_CACHE`       | `0` neither keeps nor reuses results. Default `1`.       |
-| `--cache-dir DIR`       | `DETOXIFY_CACHE_DIR`   | Where results are kept; see Caching.                     |
-| `--cache-size N`        | `DETOXIFY_CACHE_SIZE`  | How many results are kept. Default 1000; 0 turns it off. |
-| `--clear-cache`         |                        | Delete the kept results and exit.                        |
-| `-h`, `--help`          |                        | Show the options.                                        |
-| `-V`, `--version`       |                        | Show the version.                                        |
+| Option                              | Variable                           | Meaning                                                  |
+| ----------------------------------- | ---------------------------------- | -------------------------------------------------------- |
+| `-k`, `--api-key KEY`               | `DETOXIFY_API_KEY`                 | Your API key. Empty calls without a key.                 |
+| `--mode MODE`                       | `DETOXIFY_MODE`                    | `server` or `client`; see Publishable keys.              |
+| `--publishable-key KEY`             | `DETOXIFY_PUBLISHABLE_KEY`         | Client mode: the publishable key to call with.           |
+| `--publishable-key-command COMMAND` | `DETOXIFY_PUBLISHABLE_KEY_COMMAND` | Client mode: a command that prints one.                  |
+| `-u`, `--base-url URL`              | `DETOXIFY_BASE_URL`                | The API's address. Default `https://api.detoxify.sh`.    |
+| `--json`, `--table`                 | `DETOXIFY_FORMAT`                  | Print JSON (`json`, the default) or a table (`table`).   |
+| `-t`, `--threshold N`               | `DETOXIFY_THRESHOLD`               | Exit with status 1 when any score is N or higher.        |
+| `-q`, `--quiet`                     |                                    | Print nothing on success.                                |
+| `-f`, `--file FILE`                 |                                    | Read the text from a file; `-` is standard input.        |
+| `-s`, `--segments`                  |                                    | One result for each part of a long text; see Long texts. |
+| `--no-split`, `--split`             | `DETOXIFY_SPLIT`                   | `0` sends a long text whole. Default `1`.                |
+| `--timeout SECONDS`                 | `DETOXIFY_TIMEOUT`                 | How long one try may take. Default 30.                   |
+| `--retries N`                       | `DETOXIFY_MAX_RETRIES`             | Tries after the first. Default 2; 0 makes one try only.  |
+| `--no-cache`, `--cache`             | `DETOXIFY_CACHE`                   | `0` neither keeps nor reuses results. Default `1`.       |
+| `--cache-dir DIR`                   | `DETOXIFY_CACHE_DIR`               | Where results are kept; see Caching.                     |
+| `--cache-size N`                    | `DETOXIFY_CACHE_SIZE`              | How many results are kept. Default 1000; 0 turns it off. |
+| `--clear-cache`                     |                                    | Delete the kept results and exit.                        |
+| `--create-publishable-key`          |                                    | Mint a publishable key and exit; see Publishable keys.   |
+| `-h`, `--help`                      |                                    | Show the options.                                        |
+| `-V`, `--version`                   |                                    | Show the version.                                        |
 
 Get an API key from the [console](https://console.detoxify.sh/keys/). Without one, calls are
 anonymous and limited to a few a day. Prefer the variable to `--api-key`: an option is
 visible to other users of the machine while the command runs. The script itself hands the key
-to `curl` in a private file, never as an argument.
+to `curl` in a private file, never as an argument. Keep the key on machines you control;
+anywhere else, use a publishable key: see Publishable keys.
 
 `--table` prints the scores for reading:
 
@@ -79,6 +84,94 @@ threat           0.00014
 insult           0.00018
 identity_attack  0.00014
 ```
+
+## Publishable keys
+
+Your API key must never be on a machine you do not control: a customer's computer, a kiosk, a
+script you hand out, a web page. Your server mints a short-lived **publishable key** with it,
+and the other machine calls the API directly with that. What the publishable key uses counts
+against your account exactly as your own calls do.
+
+On your server, with your API key:
+
+```sh
+./detoxify.sh --create-publishable-key \
+  --expires-in 600 \
+  --allowed-origin https://app.example.com \
+  --max-units 200 \
+  --label "session 42"
+```
+
+```json
+{
+  "id": "pk_…",
+  "key": "dtxp_…",
+  "expires_at": "2030-01-01T00:10:00.000Z",
+  "allowed_origins": ["https://app.example.com"],
+  "device_key": null,
+  "max_units": 200,
+  "label": "session 42"
+}
+```
+
+`key` is what you send to the other machine. With `--table` each field is a line of its own,
+which a script can read without a JSON tool (a lock that was not set shows as `-`):
+
+```sh
+key=$(./detoxify.sh --create-publishable-key --table --expires-in 600 | awk '$1 == "key" { print $2 }')
+```
+
+| Option                    | Meaning                                                              |
+| ------------------------- | -------------------------------------------------------------------- |
+| `--expires-in SECONDS`    | How long the key lasts. Default 3600, at most 86400.                 |
+| `--allowed-origin ORIGIN` | Only pages of this origin may use it. Repeat the option for several. |
+| `--device-key THUMBPRINT` | Only the device holding this device key may use it.                  |
+| `--max-units N`           | The most the key may use.                                            |
+| `--label TEXT`            | Shown beside its usage in the console. No personal data.             |
+
+Only the locks you ask for are sent. A mint is retried like any call and never cached.
+
+On the other machine, give the key itself, or better a command that prints one:
+
+```sh
+export DETOXIFY_PUBLISHABLE_KEY_COMMAND='curl -fsS https://app.example.com/detoxify-key'
+./detoxify.sh "$comment"
+```
+
+The command is run by `sh -c`, with nothing on its standard input, when a key is first needed:
+a text answered from the cache does not run it. When the API says the key has expired it is
+run again and the request repeated at once, without using up a retry; a second expired key
+in a row is the error. With `--publishable-key` (`DETOXIFY_PUBLISHABLE_KEY`) there is nowhere to
+get another, so an expired key is exit status 12 (`publishable_key_expired`). Give one or the
+other; an option overrides either variable.
+
+The command must print one key on one line. If it exits with a status other than 0, nothing is
+sent and the run ends with status 19: the error's `kind` is `KeyCommand`, and its `message`
+holds the command's status and what it wrote on standard error (which is otherwise not shown).
+
+Given a publishable key or a command that prints one, the script is in client mode without
+being told; `--mode` (`DETOXIFY_MODE`) is there to say otherwise.
+
+In client mode the script protects you from the mistake that matters. It never reads
+`DETOXIFY_API_KEY`, it refuses `--api-key` and anything starting `dtx_` given or printed as a
+publishable key, and it cannot mint. In server mode it refuses a publishable key the same way.
+Each refusal is exit status 10 with the code `invalid_configuration`, made before anything is
+sent, and its message never holds the key.
+
+What each lock does:
+
+- `--expires-in` always applies. Keep it short and let the key command fetch a new key.
+- `--allowed-origin` stops other websites using the key: browsers say which page is calling
+  and a page cannot change that. A program can claim any origin, so it does not stop a
+  determined copier; the expiry and `--max-units` limit what one gets.
+- `--max-units` caps what one key can use.
+- `--device-key` locks the key to one device, which signs each request with a key of its own;
+  the thumbprint is what an app using one of the other clients sends your server. This script
+  can mint such a key but cannot use one: it has no way to sign.
+
+A publishable key cannot be revoked alone. Deleting the API key that minted them stops all of
+them within five minutes. The console's Usage page lists each publishable key, what it used and
+how often it was refused.
 
 ## Long texts
 
@@ -116,7 +209,9 @@ with `--table` a few lines for reading:
 ```
 
 - `kind`: the kind of problem, as in the table below;
-- `code`: the API's stable error code (null for a network problem);
+- `code`: the API's stable error code; `invalid_configuration` for settings the script
+  refuses (an API key in client mode, say), found before anything is sent; null for a network
+  problem or a failed key command;
 - `status`: the HTTP status (null if no response arrived);
 - `message`: for people, and it may change;
 - `details`: per-field problems, on `invalid_request`;
@@ -125,19 +220,21 @@ with `--table` a few lines for reading:
 
 Each kind of problem has its own exit status:
 
-| Status | Kind                 | When                                                                     |
-| ------ | -------------------- | ------------------------------------------------------------------------ |
-| 0      |                      | The text was scored.                                                     |
-| 1      |                      | A score reached `--threshold`.                                           |
-| 2      |                      | The command was used wrongly; nothing was sent.                          |
-| 10     | `Detoxify`           | Any other error, such as a code newer than this script.                  |
-| 11     | `InvalidRequest`     | The text is empty or too long (`invalid_request`, `payload_too_large`).  |
-| 12     | `Authentication`     | The API key was not accepted.                                            |
-| 13     | `QuotaExceeded`      | The free plan's month, or the anonymous day, is used up. See `help_url`. |
-| 14     | `AccountSuspended`   | Unpaid usage must be paid first. See `help_url`.                         |
-| 15     | `RateLimit`          | Too many requests in a short time.                                       |
-| 16     | `ServiceUnavailable` | The service could not answer right now.                                  |
-| 17     | `Network`            | The API could not be reached, or did not answer in time.                 |
+| Status | Kind                 | When                                                                    |
+| ------ | -------------------- | ----------------------------------------------------------------------- |
+| 0      |                      | The text was scored.                                                    |
+| 1      |                      | A score reached `--threshold`.                                          |
+| 2      |                      | The command was used wrongly; nothing was sent.                         |
+| 10     | `Detoxify`           | Any other error, such as a code newer than this script.                 |
+| 11     | `InvalidRequest`     | The text is empty or too long (`invalid_request`, `payload_too_large`). |
+| 12     | `Authentication`     | The key was not accepted, or a publishable key has expired.             |
+| 13     | `QuotaExceeded`      | The month, the anonymous day or a publishable key's units are used up.  |
+| 14     | `AccountSuspended`   | Unpaid usage must be paid first. See `help_url`.                        |
+| 15     | `RateLimit`          | Too many requests in a short time.                                      |
+| 16     | `ServiceUnavailable` | The service could not answer right now.                                 |
+| 17     | `Network`            | The API could not be reached, or did not answer in time.                |
+| 18     | `PermissionDenied`   | A publishable key used from an origin or device it is not locked to.    |
+| 19     | `KeyCommand`         | The publishable key command failed; nothing was sent.                   |
 
 ```sh
 ./detoxify.sh --quiet "$comment"
@@ -158,7 +255,7 @@ These are retried up to `--retries` times:
 - network failures.
 
 The command waits as long as the API asks, up to 60 seconds, or else backs off exponentially
-from half a second. Quota, suspension, key and validation errors are not retried.
+from half a second. Quota, suspension, key, permission and validation errors are not retried.
 
 A call the API served, but whose answer was lost on the way back, is charged again when it is
 retried.

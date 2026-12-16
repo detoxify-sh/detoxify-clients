@@ -18,15 +18,34 @@ import Foundation
 ///
 /// Results are cached in memory (see `CacheOptions`); errors never are. Keep one client for
 /// the life of the app and share it: it is `Sendable`.
+///
+/// In an app on someone's device, never use your API key. Your server mints a short-lived
+/// publishable key (`createPublishableKey`), and the app uses that:
+///
+/// ```swift
+/// let detoxify = DetoxifyClient(
+///     publishableKey: { device in try await myServer.detoxifyKey(device: device.thumbprint) })
+/// ```
+///
+/// Giving a publishable key puts the client in client mode. With none given, the mode is
+/// `Mode.platformDefault`: client mode on iOS, tvOS, watchOS and visionOS, where the code can
+/// only be on someone's device, and server mode on macOS and Linux. A `mode:` you name always
+/// wins.
+///
+/// A client set up in a way it refuses (an API key in client mode, a publishable key in server
+/// mode) is still made, so that making one never throws; every call on it then throws a
+/// `DetoxifyError` with code `invalid_configuration`, before anything is sent.
 public final class DetoxifyClient: Sendable {
     public static let defaultBaseURL = URL(string: "https://api.detoxify.sh")!
 
-    /// `DETOXIFY_API_KEY` from the environment, or nil if it is unset or empty. The default for
-    /// `apiKey`, read each time a client is made.
+    /// `DETOXIFY_API_KEY` from the environment, or nil if it is unset. What a client in server
+    /// mode uses when it is given no `apiKey`, read each time one is made.
     public static var environmentAPIKey: String? {
         ProcessInfo.processInfo.environment["DETOXIFY_API_KEY"]
     }
 
+    /// Where the client runs: `.server` with an API key, `.client` with a publishable key.
+    public let mode: Mode
     public let baseURL: URL
     /// How long one attempt may take.
     public let timeout: Duration
@@ -36,15 +55,25 @@ public final class DetoxifyClient: Sendable {
     public let splitLongTexts: Bool
 
     private let apiKey: String?
+    /// Client mode: the publishable key in use, and how to get another.
+    private let publishableKeys: PublishableKeys?
+    private let deviceKey: DeviceKey?
+    /// What is wrong with how the client was set up, thrown by every call.
+    private let misconfiguration: DetoxifyError?
     private let endpoint: URL
+    private let publishableKeysEndpoint: URL
     private let session: URLSession
     private let cache: ResultCache?
     private let sleep: @Sendable (Duration) async throws -> Void
 
+    /// A client given no key: on your server it reads `DETOXIFY_API_KEY`, and in an app it
+    /// calls without one.
+    ///
     /// - Parameters:
-    ///   - apiKey: Your API key (`dtx_…`). Defaults to `DETOXIFY_API_KEY`. Pass `nil` to call
-    ///     without a key, whatever the environment holds; calls without a key get the small
-    ///     anonymous allowance.
+    ///   - mode: Defaults to `Mode.platformDefault`: `.client` on iOS, tvOS, watchOS and
+    ///     visionOS, `.server` on macOS and Linux. In server mode `DETOXIFY_API_KEY` is the
+    ///     key (calls without one get the small anonymous allowance). In client mode the
+    ///     environment is never read and calls are anonymous.
     ///   - baseURL: Defaults to `https://api.detoxify.sh`.
     ///   - timeout: How long one attempt may take. Default 30 seconds.
     ///   - maxRetries: How many times to retry a call that may succeed if retried. Default 2.
@@ -56,11 +85,11 @@ public final class DetoxifyClient: Sendable {
     ///     text is sent whole and the API refuses it (`.invalidRequest`).
     ///   - session: The `URLSession` to send requests with. Default `URLSession.shared`.
     //
-    // The key's default is an expression rather than nil-means-environment, because Swift
-    // evaluates a default argument at each call: omitting the key reads the environment, and
-    // an explicit nil can then mean "no key", with no double optional.
+    // This and the next are two initializers, not one with a default for `apiKey`, so that
+    // leaving the key out (read the environment, in server mode only) and passing nil (no
+    // key) stay different things with no double optional.
     public convenience init(
-        apiKey: String? = DetoxifyClient.environmentAPIKey,
+        mode: Mode = .platformDefault,
         baseURL: URL = DetoxifyClient.defaultBaseURL,
         timeout: Duration = .seconds(30),
         maxRetries: Int = 2,
@@ -69,7 +98,8 @@ public final class DetoxifyClient: Sendable {
         session: URLSession = .shared
     ) {
         self.init(
-            apiKey: apiKey,
+            mode: mode,
+            apiKey: .environment,
             baseURL: baseURL,
             timeout: timeout,
             maxRetries: maxRetries,
@@ -81,9 +111,210 @@ public final class DetoxifyClient: Sendable {
         )
     }
 
-    /// With the waits between retries and the cache's clock replaced: for tests.
+    /// A client for your server, with the API key you give it.
+    ///
+    /// - Parameters:
+    ///   - mode: Defaults to `Mode.platformDefault`, as in the initializer without a key. So
+    ///     on iOS, tvOS, watchOS and visionOS an API key is refused unless you name
+    ///     `mode: .server`: there the code can only be in an app, where the key could be read.
+    ///   - apiKey: Your API key (`dtx_…`). `nil` calls without a key, whatever the
+    ///     environment holds.
+    ///
+    /// The other parameters are as in the initializer without a key.
+    public convenience init(
+        mode: Mode = .platformDefault,
+        apiKey: String?,
+        baseURL: URL = DetoxifyClient.defaultBaseURL,
+        timeout: Duration = .seconds(30),
+        maxRetries: Int = 2,
+        cache: CacheOptions? = .default,
+        splitLongTexts: Bool = true,
+        session: URLSession = .shared
+    ) {
+        self.init(
+            mode: mode,
+            apiKey: .given(apiKey),
+            baseURL: baseURL,
+            timeout: timeout,
+            maxRetries: maxRetries,
+            cache: cache,
+            splitLongTexts: splitLongTexts,
+            session: session,
+            sleep: { try await Task.sleep(for: $0) },
+            now: monotonicNow
+        )
+    }
+
+    /// A client for an app, with a publishable key your server minted.
+    ///
+    /// `DETOXIFY_API_KEY` is never read and an API key is refused. A key given as a string
+    /// cannot be replaced when it expires; give a function instead (the next initializers)
+    /// and the client fetches a new one by itself.
+    ///
+    /// - Parameters:
+    ///   - mode: `.client`, on every platform: a publishable key has no other use. It is here
+    ///     for code that takes its mode from elsewhere; `.server` makes a client that refuses
+    ///     every call.
+    ///   - publishableKey: A publishable key (`dtxp_…`) from your server.
+    ///   - deviceKey: The device key the publishable key is locked to; each request is then
+    ///     signed with it.
+    ///
+    /// The other parameters are as in the initializer without a key.
+    public convenience init(
+        mode: Mode = .client,
+        publishableKey: String,
+        deviceKey: DeviceKey? = nil,
+        baseURL: URL = DetoxifyClient.defaultBaseURL,
+        timeout: Duration = .seconds(30),
+        maxRetries: Int = 2,
+        cache: CacheOptions? = .default,
+        splitLongTexts: Bool = true,
+        session: URLSession = .shared
+    ) {
+        self.init(
+            mode: mode,
+            apiKey: .environment,
+            publishableKey: publishableKey,
+            deviceKey: deviceKey,
+            baseURL: baseURL,
+            timeout: timeout,
+            maxRetries: maxRetries,
+            cache: cache,
+            splitLongTexts: splitLongTexts,
+            session: session,
+            sleep: { try await Task.sleep(for: $0) },
+            now: monotonicNow
+        )
+    }
+
+    /// A client for an app, which fetches its publishable keys itself.
+    ///
+    /// `publishableKey` is called before the first request that needs a key, and again when
+    /// the API says the key has expired; the request is then sent again with the new key.
+    /// Calls made together share one fetch. What it throws is thrown by `analyze`, unchanged.
+    ///
+    /// ```swift
+    /// let detoxify = DetoxifyClient(publishableKey: { try await myServer.detoxifyKey() })
+    /// ```
+    ///
+    /// - Parameters:
+    ///   - mode: `.client`, on every platform (see the initializer that takes a string).
+    ///   - publishableKey: Fetches a publishable key (`dtxp_…`), usually from a route on your
+    ///     own server that calls `createPublishableKey`.
+    ///   - deviceKey: The device key the publishable keys are locked to; each request is then
+    ///     signed with it. Left out, no request is signed. To lock the keys to the device
+    ///     without making a device key yourself, give a function that takes one (the next
+    ///     initializer).
+    ///
+    /// The other parameters are as in the initializer without a key.
+    public convenience init(
+        mode: Mode = .client,
+        publishableKey: @escaping PublishableKeyProvider,
+        deviceKey: DeviceKey? = nil,
+        baseURL: URL = DetoxifyClient.defaultBaseURL,
+        timeout: Duration = .seconds(30),
+        maxRetries: Int = 2,
+        cache: CacheOptions? = .default,
+        splitLongTexts: Bool = true,
+        session: URLSession = .shared
+    ) {
+        self.init(
+            mode: mode,
+            apiKey: .environment,
+            publishableKeyProvider: publishableKey,
+            deviceKey: deviceKey,
+            baseURL: baseURL,
+            timeout: timeout,
+            maxRetries: maxRetries,
+            cache: cache,
+            splitLongTexts: splitLongTexts,
+            session: session,
+            sleep: { try await Task.sleep(for: $0) },
+            now: monotonicNow
+        )
+    }
+
+    #if canImport(CryptoKit)
+        /// A client for an app, which fetches publishable keys locked to this device.
+        ///
+        /// `publishableKey` is given the device's key each time it is called (always the
+        /// same one). It sends the key's `thumbprint` to your server, which mints a
+        /// publishable key locked to it (`createPublishableKey(deviceKey:)`), and the client
+        /// signs every request with the device key. Otherwise it is called as the function
+        /// without a parameter is.
+        ///
+        /// ```swift
+        /// let detoxify = DetoxifyClient(
+        ///     publishableKey: { device in
+        ///         try await myServer.detoxifyKey(device: device.thumbprint)
+        ///     })
+        /// ```
+        ///
+        /// Not on Linux, which has no CryptoKit to make a device key with: there, make a
+        /// `DeviceKey(publicKey:sign:)` and give it as `deviceKey` beside a function that
+        /// takes no parameter.
+        ///
+        /// - Parameters:
+        ///   - mode: `.client`, on every platform (see the initializer that takes a string).
+        ///   - publishableKey: Fetches a publishable key (`dtxp_…`) locked to the device key
+        ///     it is given.
+        ///   - deviceKey: The device key to use, such as one in the Secure Enclave. Left out,
+        ///     the client makes one (`DeviceKey()`), held in memory for as long as the client
+        ///     is.
+        ///
+        /// The other parameters are as in the initializer without a key.
+        public convenience init(
+            mode: Mode = .client,
+            publishableKey: @escaping DevicePublishableKeyProvider,
+            deviceKey: DeviceKey? = nil,
+            baseURL: URL = DetoxifyClient.defaultBaseURL,
+            timeout: Duration = .seconds(30),
+            maxRetries: Int = 2,
+            cache: CacheOptions? = .default,
+            splitLongTexts: Bool = true,
+            session: URLSession = .shared
+        ) {
+            let device = deviceKey ?? DeviceKey()
+            self.init(
+                mode: mode,
+                apiKey: .environment,
+                publishableKeyProvider: { try await publishableKey(device) },
+                deviceKey: device,
+                baseURL: baseURL,
+                timeout: timeout,
+                maxRetries: maxRetries,
+                cache: cache,
+                splitLongTexts: splitLongTexts,
+                session: session,
+                sleep: { try await Task.sleep(for: $0) },
+                now: monotonicNow
+            )
+        }
+    #endif
+
+    /// Where the API key comes from.
+    enum APIKeySource {
+        /// None was given: `DETOXIFY_API_KEY` in server mode, and no key in client mode.
+        case environment
+        /// This one, or no key for nil, whatever the environment holds.
+        case given(String?)
+    }
+
+    /// The mode a client is in: the one named; else client mode if it was given a publishable
+    /// key, which has no other use; else the platform's default.
+    static func mode(named mode: Mode?, hasPublishableKey: Bool, platformDefault: Mode) -> Mode {
+        mode ?? (hasPublishableKey ? .client : platformDefault)
+    }
+
+    /// What every public initializer comes to. With the platform's default mode, the waits
+    /// between retries and the cache's clock replaceable: for tests.
     init(
-        apiKey: String? = DetoxifyClient.environmentAPIKey,
+        mode named: Mode? = nil,
+        platformDefault: Mode = .platformDefault,
+        apiKey source: APIKeySource = .environment,
+        publishableKey: String? = nil,
+        publishableKeyProvider: PublishableKeyProvider? = nil,
+        deviceKey: DeviceKey? = nil,
         baseURL: URL,
         timeout: Duration,
         maxRetries: Int,
@@ -95,9 +326,52 @@ public final class DetoxifyClient: Sendable {
     ) {
         precondition(timeout > .zero, "timeout must be more than zero.")
         precondition(maxRetries >= 0, "maxRetries must be 0 or more.")
+        let mode = Self.mode(
+            named: named,
+            hasPublishableKey: publishableKey != nil || publishableKeyProvider != nil,
+            platformDefault: platformDefault)
+        let given: String? =
+            switch source {
+            // Read only in server mode: an app must not pick up a key from the environment it
+            // happens to be started in.
+            case .environment: mode == .server ? DetoxifyClient.environmentAPIKey : nil
+            case .given(let key): key
+            }
         // An empty key, as an unset-but-exported variable gives, means no key rather than a
         // key the API will refuse.
-        self.apiKey = apiKey.flatMap { $0.isEmpty ? nil : $0 }
+        let apiKey = given.flatMap { $0.isEmpty ? nil : $0 }
+        var problem: DetoxifyError?
+        var fixedKey: String?
+        switch mode {
+        case .client:
+            if apiKey != nil {
+                problem = .configuration(
+                    "An API key must not be used in client mode: anyone using the app could "
+                        + "read it. Mint a publishable key on your server (createPublishableKey) "
+                        + "and pass it as publishableKey.")
+            } else if let publishableKey {
+                do { fixedKey = try checkedPublishableKey(publishableKey) } catch {
+                    problem = error
+                }
+            }
+        case .server:
+            if apiKey?.hasPrefix("dtxp_") == true {
+                problem = .configuration(
+                    "A publishable key is for client mode: pass it as publishableKey.")
+            } else if publishableKey != nil || publishableKeyProvider != nil || deviceKey != nil {
+                problem = .configuration(
+                    "publishableKey and deviceKey are for client mode, not mode: .server.")
+            }
+        }
+        // A refused client holds no key at all, so nothing can send one by mistake.
+        let usable = problem == nil
+        self.mode = mode
+        misconfiguration = problem
+        self.apiKey = usable && mode == .server ? apiKey : nil
+        publishableKeys =
+            usable && mode == .client
+            ? PublishableKeys(key: fixedKey, provider: publishableKeyProvider) : nil
+        self.deviceKey = usable && mode == .client ? deviceKey : nil
         self.baseURL = baseURL
         self.timeout = timeout
         self.maxRetries = maxRetries
@@ -109,6 +383,52 @@ public final class DetoxifyClient: Sendable {
         var base = baseURL.absoluteString
         while base.hasSuffix("/") { base.removeLast() }
         endpoint = URL(string: base + "/v1/analyze")!
+        publishableKeysEndpoint = URL(string: base + "/v1/publishable-keys")!
+    }
+
+    /// Server mode. Mints a publishable key for an app or a browser to call the API with, so
+    /// your API key never leaves your server. Send its `key` to the app. Its calls count
+    /// against your account exactly as your own do. Minting is free.
+    ///
+    /// - Parameters:
+    ///   - expiresIn: How long the key works, in whole seconds from 60 seconds to 24 hours.
+    ///     Default an hour.
+    ///   - allowedOrigins: Origins the key may be used from, such as
+    ///     `https://app.example.com` or `https://*.example.com`. Browsers enforce this; a
+    ///     program can send any origin, so also keep the key short-lived or capped.
+    ///   - deviceKey: Locks the key to one device: the `thumbprint` of the `DeviceKey` it made.
+    ///   - maxUnits: The most units the key may use in its life.
+    ///   - label: Your own name for whoever the key is for, shown beside its usage. No
+    ///     personal data.
+    /// - Throws: As `analyze(_:)` does; with code `invalid_configuration` in client mode or
+    ///   without an API key.
+    public func createPublishableKey(
+        expiresIn: Duration? = nil,
+        allowedOrigins: [String]? = nil,
+        deviceKey: String? = nil,
+        maxUnits: Int? = nil,
+        label: String? = nil
+    ) async throws -> PublishableKey {
+        if let misconfiguration { throw misconfiguration }
+        guard mode == .server else {
+            throw DetoxifyError.configuration(
+                "A client in client mode cannot mint publishable keys: do it on your server.")
+        }
+        guard apiKey != nil else {
+            throw DetoxifyError.configuration("Minting a publishable key needs your API key.")
+        }
+
+        // Only what was asked for, so the API's own defaults apply to the rest.
+        var body: [String: Any] = [:]
+        if let expiresIn { body["expires_in"] = Int(expiresIn.components.seconds) }
+        if let allowedOrigins { body["allowed_origins"] = allowedOrigins }
+        if let deviceKey { body["device_key"] = deviceKey }
+        if let maxUnits { body["max_units"] = maxUnits }
+        if let label { body["label"] = label }
+
+        return try await call(
+            publishableKeysEndpoint, try JSONSerialization.data(withJSONObject: body),
+            read: Self.readPublishableKey)
     }
 
     /// Scores one piece of text.
@@ -143,15 +463,35 @@ public final class DetoxifyClient: Sendable {
     /// One request's worth of text: from the cache, or from the API with retries.
     private func analyzeOne(_ text: String) async throws -> AnalyzeResult {
         if let cached = await cache?.result(for: text) { return cached }
-        let body = try JSONEncoder().encode(["text": text])
+        let result = try await call(endpoint, try JSONEncoder().encode(["text": text])) {
+            try? JSONDecoder().decode(AnalyzeResult.self, from: $0)
+        }
+        await cache?.store(result, for: text)
+        return result
+    }
 
+    /// One call to the API: its attempts, the waits between them, and one change of key.
+    private func call<T: Sendable>(_ url: URL, _ body: Data, read: (Data) -> T?) async throws -> T {
+        if let misconfiguration { throw misconfiguration }
+        var refreshed = false
         var retry = 0
         while true {
-            switch try await attempt(body) {
+            let credential =
+                mode == .server ? apiKey : try await publishableKeys?.current()
+            switch try await attempt(url, body, credential: credential, read: read) {
             case .success(let result):
-                await cache?.store(result, for: text)
                 return result
             case .failure(let error, let retryable):
+                // An expired publishable key is not a failure to wait out: get another and
+                // send the request again at once. Once for each call, so a server handing out
+                // dead keys ends in its error, not in a loop.
+                if error.code == "publishable_key_expired", !refreshed, let credential,
+                    let publishableKeys, publishableKeys.canFetch
+                {
+                    refreshed = true
+                    try await publishableKeys.replace(credential)
+                    continue
+                }
                 guard retryable, retry < maxRetries else { throw error }
                 let wait =
                     error.retryAfter.map { min($0, Self.maxRetryAfter) }
@@ -198,8 +538,8 @@ public final class DetoxifyClient: Sendable {
             + "\(version.majorVersion).\(version.minorVersion).\(version.patchVersion))"
     }()
 
-    private enum Outcome {
-        case success(AnalyzeResult)
+    private enum Outcome<T: Sendable> {
+        case success(T)
         case failure(DetoxifyError, retryable: Bool)
     }
 
@@ -214,9 +554,11 @@ public final class DetoxifyClient: Sendable {
         var description: String { "The attempt timed out." }
     }
 
-    private func attempt(_ body: Data) async throws -> Outcome {
+    private func attempt<T: Sendable>(
+        _ url: URL, _ body: Data, credential: String?, read: (Data) -> T?
+    ) async throws -> Outcome<T> {
         try Task.checkCancellation()
-        var request = URLRequest(url: endpoint)
+        var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.httpBody = body
         // A backstop only: URLSession's own timeout is reset by every byte that arrives, so
@@ -225,7 +567,16 @@ public final class DetoxifyClient: Sendable {
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
-        if let apiKey { request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization") }
+        if let credential {
+            request.setValue("Bearer \(credential)", forHTTPHeaderField: "Authorization")
+            // Signed before the attempt's timer starts: it is ours to do, not the API's to
+            // answer. What the device key's signing throws is the call's error, unchanged.
+            if let deviceKey {
+                request.setValue(
+                    try await deviceKey.proof(method: "POST", url: url, publishableKey: credential),
+                    forHTTPHeaderField: "DPoP")
+            }
+        }
 
         let response: Response
         do {
@@ -250,9 +601,7 @@ public final class DetoxifyClient: Sendable {
 
         let retryAfter = Self.parseRetryAfter(response.retryAfter)
         if response.status == 200 {
-            if let result = try? JSONDecoder().decode(AnalyzeResult.self, from: response.body) {
-                return .success(result)
-            }
+            if let result = read(response.body) { return .success(result) }
             return .failure(Self.unexpected(response.status, retryAfter), retryable: false)
         }
         guard
@@ -301,6 +650,25 @@ public final class DetoxifyClient: Sendable {
             status: status,
             message: "The API answered with an unexpected response (HTTP \(status)).",
             retryAfter: retryAfter
+        )
+    }
+
+    /// The minted key, or nil if the body is not one.
+    private static func readPublishableKey(_ body: Data) -> PublishableKey? {
+        guard
+            let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+            let id = json["id"] as? String,
+            let key = json["publishable_key"] as? String,
+            let expiresAt = json["expires_at"] as? String
+        else { return nil }
+        return PublishableKey(
+            id: id,
+            key: key,
+            expiresAt: expiresAt,
+            allowedOrigins: (json["allowed_origins"] as? [Any])?.compactMap { $0 as? String },
+            deviceKey: json["device_key"] as? String,
+            maxUnits: json["max_units"] as? Int,
+            label: json["label"] as? String
         )
     }
 

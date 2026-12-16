@@ -19,6 +19,9 @@ const SHELLS = ["sh", "dash", "bash"];
 /** Every variable the script reads, so a run starts from none of them. */
 const VARIABLES = [
   "DETOXIFY_API_KEY",
+  "DETOXIFY_MODE",
+  "DETOXIFY_PUBLISHABLE_KEY",
+  "DETOXIFY_PUBLISHABLE_KEY_COMMAND",
   "DETOXIFY_BASE_URL",
   "DETOXIFY_FORMAT",
   "DETOXIFY_THRESHOLD",

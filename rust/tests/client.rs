@@ -7,7 +7,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use detoxify_sh::{AnalyzeResult, CacheOptions, Detoxify, Error, MAX_TEXT_LENGTH, Scores};
+use detoxify_sh::{
+    AnalyzeResult, BuildError, CacheOptions, Detoxify, DeviceKey, Error, MAX_TEXT_LENGTH, Mode,
+    PublishableKeyParams, Scores,
+};
 
 const SCORES: &str = r#"{"model":"original","scores":{"toxicity":0.5,"severe_toxicity":0.1,"obscene":0.1,"threat":0.1,"insult":0.1,"identity_attack":0.1}}"#;
 
@@ -23,14 +26,21 @@ struct Server {
 
 impl Server {
     fn start(responses: &[(u16, &str)]) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let requests = Arc::new(Mutex::new(Vec::new()));
-        let recorded = requests.clone();
         let responses: Vec<(u16, String)> = responses
             .iter()
             .map(|(status, body)| (*status, body.to_string()))
             .collect();
+
+        Self::answering(move |served, _| responses[served.min(responses.len() - 1)].clone())
+    }
+
+    /// A server that answers each request with what `answer` makes of how many came before it
+    /// and its Authorization header.
+    fn answering(answer: impl Fn(usize, Option<&str>) -> (u16, String) + Send + 'static) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let recorded = requests.clone();
         let served = AtomicUsize::new(0);
 
         std::thread::spawn(move || {
@@ -54,17 +64,21 @@ impl Server {
                     .iter()
                     .find(|(name, _)| name == "content-length")
                     .map_or(0, |(_, value)| value.parse().unwrap());
-                let mut body = vec![0; length];
+                let mut sent = vec![0; length];
 
-                reader.read_exact(&mut body).unwrap();
+                reader.read_exact(&mut sent).unwrap();
+                let (status, body) = answer(
+                    served.fetch_add(1, Ordering::SeqCst),
+                    headers
+                        .iter()
+                        .find(|(name, _)| name == "authorization")
+                        .map(|(_, value)| value.as_str()),
+                );
+
                 recorded
                     .lock()
                     .unwrap()
-                    .push((headers, String::from_utf8(body).unwrap()));
-                let index = served
-                    .fetch_add(1, Ordering::SeqCst)
-                    .min(responses.len() - 1);
-                let (status, body) = &responses[index];
+                    .push((headers, String::from_utf8(sent).unwrap()));
 
                 let _ = write!(
                     stream,
@@ -96,10 +110,14 @@ impl Server {
     }
 
     fn authorization(&self, request: usize) -> Option<String> {
+        self.header(request, "authorization")
+    }
+
+    fn header(&self, request: usize, name: &str) -> Option<String> {
         self.requests.lock().unwrap()[request]
             .0
             .iter()
-            .find(|(name, _)| name == "authorization")
+            .find(|(header, _)| header == name)
             .map(|(_, value)| value.clone())
     }
 }
@@ -392,4 +410,422 @@ fn the_blocking_client_caches_too() {
     detoxify.clone().analyze("hello").unwrap();
     assert_eq!(server.count(), 2);
     assert_eq!(waits.lock().unwrap().len(), 1);
+}
+
+const EXPIRED: &str = r#"{"error":{"code":"publishable_key_expired","message":"Expired."}}"#;
+
+/// A server that calls the key ending `first` expired and accepts any other.
+fn first_key_expired() -> Server {
+    Server::answering(|_, authorization| {
+        if authorization.is_some_and(|sent| sent.ends_with("first")) {
+            (401, EXPIRED.to_string())
+        } else {
+            (200, SCORES.to_string())
+        }
+    })
+}
+
+type FetchingKey = std::pin::Pin<Box<dyn Future<Output = Result<String, std::io::Error>> + Send>>;
+
+/// A key function that hands out `dtxp_first`, `dtxp_second` and so on, slowly enough for
+/// calls made together to overlap, and the count of its calls.
+fn slow_keys() -> (
+    Arc<AtomicUsize>,
+    impl Fn() -> FetchingKey + Send + Sync + 'static,
+) {
+    let fetches = Arc::new(AtomicUsize::new(0));
+    let counted = fetches.clone();
+
+    (fetches, move || {
+        let fetch = counted.fetch_add(1, Ordering::SeqCst);
+
+        Box::pin(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            Ok(format!(
+                "dtxp_{}",
+                ["first", "second", "third"][fetch.min(2)]
+            ))
+        })
+    })
+}
+
+fn in_app(server: &Server) -> detoxify_sh::Builder {
+    Detoxify::builder()
+        .mode(Mode::Client)
+        .base_url(&server.url)
+        .sleep(|_| async {})
+}
+
+/// The refusal a builder gives, as the error a call would give.
+fn refusal<C>(built: Result<C, BuildError>) -> Error {
+    match built {
+        Ok(_) => panic!("the settings were accepted"),
+        Err(refused) => {
+            assert!(matches!(refused, BuildError::InvalidConfiguration(_)));
+            refused.into()
+        }
+    }
+}
+
+#[test]
+fn each_mode_refuses_the_other_modes_keys_without_repeating_them() {
+    let api_key = "dtx_secret_api_key";
+    let publishable = "dtxp_secret_publishable_key";
+    let refused = [
+        refusal(
+            Detoxify::builder()
+                .mode(Mode::Client)
+                .api_key(api_key)
+                .build(),
+        ),
+        refusal(
+            Detoxify::builder()
+                .mode(Mode::Client)
+                .publishable_key(api_key)
+                .build(),
+        ),
+        refusal(Detoxify::builder().api_key(publishable).build()),
+        refusal(
+            Detoxify::builder()
+                .api_key(api_key)
+                .publishable_key(publishable)
+                .build(),
+        ),
+        refusal(
+            Detoxify::builder()
+                .api_key(api_key)
+                .publishable_key_fn(|| async { Ok::<_, std::io::Error>(String::new()) })
+                .build(),
+        ),
+        refusal(
+            Detoxify::builder()
+                .api_key(api_key)
+                .device_key(device_key())
+                .build(),
+        ),
+    ];
+
+    for error in refused {
+        assert!(matches!(error, Error::Api(_)));
+        assert_eq!(error.code(), Some("invalid_configuration"));
+        assert_eq!(error.status(), None);
+        let forms = format!("{error} {error:?}");
+
+        assert!(
+            !forms.contains(api_key) && !forms.contains(publishable),
+            "{forms}"
+        );
+    }
+    // A client in client mode says nothing of its key either.
+    let client = Detoxify::builder()
+        .mode(Mode::Client)
+        .publishable_key(publishable)
+        .build()
+        .unwrap();
+
+    assert!(!format!("{client:?}").contains(publishable));
+    assert!(format!("{client:?}").contains("mode: Client"));
+}
+
+#[tokio::test]
+async fn a_publishable_key_means_client_mode_unless_the_mode_says_otherwise() {
+    let server = Server::start(&[(200, SCORES)]);
+    // Client mode: the key is the credential, and the client cannot mint.
+    let given = Detoxify::builder()
+        .base_url(&server.url)
+        .publishable_key("dtxp_first")
+        .build()
+        .unwrap();
+
+    assert!(format!("{given:?}").contains("mode: Client"));
+    given.analyze("hello").await.unwrap();
+    assert_eq!(
+        server.authorization(0).as_deref(),
+        Some("Bearer dtxp_first")
+    );
+    let error = given
+        .create_publishable_key(Default::default())
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.code(), Some("invalid_configuration"));
+
+    let fetched = Detoxify::builder()
+        .publishable_key_fn(|| async { Ok::<_, std::io::Error>(String::new()) })
+        .build()
+        .unwrap();
+    let on_a_device = Detoxify::builder()
+        .device_key(device_key())
+        .build()
+        .unwrap();
+    let neither = Detoxify::builder().no_api_key().build().unwrap();
+
+    assert!(format!("{fetched:?}").contains("mode: Client"));
+    assert!(format!("{on_a_device:?}").contains("mode: Client"));
+    assert!(format!("{neither:?}").contains("mode: Server"));
+
+    // Told it is on a server, it still refuses each of them.
+    let told = || Detoxify::builder().mode(Mode::Server).no_api_key();
+    let refused = [
+        refusal(told().publishable_key("dtxp_first").build()),
+        refusal(
+            told()
+                .publishable_key_fn(|| async { Ok::<_, std::io::Error>(String::new()) })
+                .build(),
+        ),
+        refusal(told().device_key(device_key()).build()),
+    ];
+
+    for error in refused {
+        assert_eq!(error.code(), Some("invalid_configuration"));
+    }
+}
+
+#[tokio::test]
+async fn client_mode_cannot_mint_and_server_mode_needs_a_key_to() {
+    let server = Server::start(&[(200, SCORES)]);
+    let in_app = in_app(&server)
+        .publishable_key("dtxp_first")
+        .build()
+        .unwrap();
+    let anonymous = Detoxify::builder()
+        .no_api_key()
+        .base_url(&server.url)
+        .build()
+        .unwrap();
+
+    for error in [
+        in_app
+            .create_publishable_key(PublishableKeyParams::default())
+            .await
+            .unwrap_err(),
+        anonymous
+            .create_publishable_key(PublishableKeyParams::default())
+            .await
+            .unwrap_err(),
+    ] {
+        assert_eq!(error.code(), Some("invalid_configuration"));
+    }
+    assert_eq!(server.count(), 0);
+}
+
+#[tokio::test]
+async fn a_minted_key_stays_out_of_debug_output() {
+    let server = Server::start(&[(
+        200,
+        r#"{"id":"pk_1","publishable_key":"dtxp_minted_key","expires_at":"2030-01-01T00:00:00.000Z","allowed_origins":null,"device_key":null,"max_units":200,"label":null}"#,
+    )]);
+    let minted = client(&server)
+        .build()
+        .unwrap()
+        .create_publishable_key(PublishableKeyParams {
+            max_units: Some(200),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(minted.key, "dtxp_minted_key");
+    assert_eq!(minted.max_units, Some(200));
+    assert!(!format!("{minted:?}").contains("dtxp_minted_key"));
+    assert_eq!(server.requests.lock().unwrap()[0].1, r#"{"max_units":200}"#);
+}
+
+#[tokio::test]
+async fn a_key_is_fetched_once_for_calls_made_together_and_kept_for_later_ones() {
+    let server = Server::start(&[(200, SCORES)]);
+    let (fetches, keys) = slow_keys();
+    let detoxify = in_app(&server).publishable_key_fn(keys).build().unwrap();
+    let (one, two) = tokio::join!(detoxify.analyze("one"), detoxify.analyze("two"));
+
+    one.unwrap();
+    two.unwrap();
+    detoxify.clone().analyze("three").await.unwrap();
+    assert_eq!(fetches.load(Ordering::SeqCst), 1);
+    for request in 0..3 {
+        assert_eq!(
+            server.authorization(request).as_deref(),
+            Some("Bearer dtxp_first")
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_expired_key_is_replaced_once_for_calls_that_find_it_expired_together() {
+    let server = first_key_expired();
+    let (fetches, keys) = slow_keys();
+    let detoxify = in_app(&server).publishable_key_fn(keys).build().unwrap();
+    let (one, two) = tokio::join!(detoxify.analyze("one"), detoxify.analyze("two"));
+
+    one.unwrap();
+    two.unwrap();
+    assert_eq!(fetches.load(Ordering::SeqCst), 2);
+    assert_eq!(server.count(), 4);
+}
+
+#[tokio::test]
+async fn a_key_given_with_a_key_function_is_used_until_it_expires() {
+    let server = Server::answering(|_, authorization| {
+        if authorization == Some("Bearer dtxp_given") {
+            (401, EXPIRED.to_string())
+        } else {
+            (200, SCORES.to_string())
+        }
+    });
+    let (fetches, keys) = slow_keys();
+    let detoxify = in_app(&server)
+        .publishable_key("dtxp_given")
+        .publishable_key_fn(keys)
+        .build()
+        .unwrap();
+
+    detoxify.analyze("one").await.unwrap();
+    assert_eq!(
+        server.authorization(0).as_deref(),
+        Some("Bearer dtxp_given")
+    );
+    assert_eq!(
+        server.authorization(1).as_deref(),
+        Some("Bearer dtxp_first")
+    );
+    assert_eq!(fetches.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn an_api_key_from_the_key_function_is_refused_and_not_sent() {
+    let server = Server::start(&[(200, SCORES)]);
+    let detoxify = in_app(&server)
+        .publishable_key_fn(|| async { Ok::<_, std::io::Error>("dtx_secret_api_key".to_string()) })
+        .build()
+        .unwrap();
+    let error = detoxify.analyze("hello").await.unwrap_err();
+
+    assert_eq!(error.code(), Some("invalid_configuration"));
+    assert_eq!(error.status(), None);
+    assert!(!format!("{error} {error:?}").contains("dtx_secret_api_key"));
+    assert_eq!(server.count(), 0);
+}
+
+#[tokio::test]
+async fn what_the_key_function_returns_as_its_error_is_passed_on_and_it_is_asked_again() {
+    let server = Server::start(&[(200, SCORES)]);
+    let fetches = Arc::new(AtomicUsize::new(0));
+    let counted = fetches.clone();
+    let detoxify = in_app(&server)
+        .publishable_key_fn(move || {
+            let fetch = counted.fetch_add(1, Ordering::SeqCst);
+
+            async move {
+                if fetch == 0 {
+                    Err(std::io::Error::other("the session has ended"))
+                } else {
+                    Ok("dtxp_first".to_string())
+                }
+            }
+        })
+        .build()
+        .unwrap();
+    let error = detoxify.analyze("hello").await.unwrap_err();
+
+    assert_eq!((error.code(), error.status()), (None, None));
+    assert_eq!(error.message(), "the session has ended");
+    assert_eq!(error.to_string(), "the session has ended");
+    let Error::Callback(error) = error else {
+        panic!("{error:?}");
+    };
+
+    assert!(error.get_ref().is::<std::io::Error>());
+    assert!(error.into_inner().downcast::<std::io::Error>().is_ok());
+    assert_eq!(server.count(), 0);
+    detoxify.analyze("hello").await.unwrap();
+    assert_eq!(fetches.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn an_expired_fixed_key_is_an_authentication_error() {
+    let server = first_key_expired();
+    let detoxify = in_app(&server)
+        .publishable_key("dtxp_first")
+        .build()
+        .unwrap();
+    let error = detoxify.analyze("hello").await.unwrap_err();
+
+    assert!(matches!(error, Error::Authentication(_)));
+    assert_eq!(error.code(), Some("publishable_key_expired"));
+    assert_eq!(server.count(), 1);
+}
+
+/// A device key whose signer only counts: these tests are about when a proof is made. The
+/// conformance runner signs real ones, which its server verifies.
+fn device_key() -> DeviceKey {
+    DeviceKey::new([1; 32], [2; 32], |_| Ok::<_, std::io::Error>([7; 64]))
+}
+
+#[tokio::test]
+async fn a_device_key_signs_every_request_that_carries_a_key_and_no_other() {
+    let server = Server::start(&[(200, SCORES)]);
+    let locked = in_app(&server)
+        .publishable_key("dtxp_first")
+        .device_key(device_key())
+        .build()
+        .unwrap();
+    let anonymous = in_app(&server).device_key(device_key()).build().unwrap();
+
+    locked.analyze("one").await.unwrap();
+    locked.analyze("two").await.unwrap();
+    anonymous.analyze("three").await.unwrap();
+    let proofs: Vec<Option<String>> = (0..3)
+        .map(|request| server.header(request, "dpop"))
+        .collect();
+
+    assert_eq!(proofs[0].as_ref().unwrap().split('.').count(), 3);
+    assert_ne!(proofs[0], proofs[1], "a new proof for every request");
+    assert_eq!(proofs[2], None);
+    assert_eq!(server.authorization(2), None);
+}
+
+#[tokio::test]
+async fn a_signer_that_fails_is_the_calls_error_and_nothing_is_sent() {
+    let server = Server::start(&[(200, SCORES)]);
+    let detoxify = in_app(&server)
+        .publishable_key("dtxp_first")
+        .device_key(DeviceKey::new([1; 32], [2; 32], |_| {
+            Err::<[u8; 64], _>(std::io::Error::other("the keystore is locked"))
+        }))
+        .build()
+        .unwrap();
+    let error = detoxify.analyze("hello").await.unwrap_err();
+
+    assert!(matches!(error, Error::Callback(_)));
+    assert_eq!(error.message(), "the keystore is locked");
+    assert_eq!(server.count(), 0);
+}
+
+#[cfg(feature = "blocking")]
+#[test]
+fn the_blocking_client_shares_one_fetch_between_threads_and_replaces_an_expired_key() {
+    let server = first_key_expired();
+    let fetches = Arc::new(AtomicUsize::new(0));
+    let counted = fetches.clone();
+    let detoxify = detoxify_sh::blocking::Detoxify::builder()
+        .mode(Mode::Client)
+        .base_url(&server.url)
+        .publishable_key_fn(move || {
+            let fetch = counted.fetch_add(1, Ordering::SeqCst);
+
+            std::thread::sleep(Duration::from_millis(20));
+            Ok::<_, std::io::Error>(format!("dtxp_{}", ["first", "second"][fetch.min(1)]))
+        })
+        .build()
+        .unwrap();
+
+    std::thread::scope(|scope| {
+        for text in ["one", "two"] {
+            let detoxify = detoxify.clone();
+
+            scope.spawn(move || detoxify.analyze(text).unwrap());
+        }
+    });
+    assert_eq!(fetches.load(Ordering::SeqCst), 2);
+    assert_eq!(server.count(), 4);
 }

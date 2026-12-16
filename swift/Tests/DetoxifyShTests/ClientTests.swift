@@ -17,7 +17,7 @@ private func client(
     _ handler: @escaping StubProtocol.Handler
 ) -> DetoxifyClient {
     DetoxifyClient(
-        apiKey: apiKey,
+        apiKey: .given(apiKey),
         baseURL: URL(string: "https://\(host)")!,
         timeout: .seconds(5),
         maxRetries: maxRetries,
@@ -88,7 +88,7 @@ private func ok(_: StubProtocol.Seen) -> (status: Int, headers: [String: String]
     @Test func throwsCancellationWhenTheCallerCancelsDuringAWait() async throws {
         let calls = Locked(0)
         let client = DetoxifyClient(
-            apiKey: nil,
+            apiKey: .given(nil),
             baseURL: URL(string: "https://cancel.test")!,
             timeout: .seconds(5),
             maxRetries: 2,

@@ -14,6 +14,9 @@ import Testing
 // A case's error class is the Node class name; here it is a `DetoxifyError.Kind`
 // (`QuotaExceededError` is `.quotaExceeded`, `NetworkError` is `.network`, and the base
 // `DetoxifyError` is `.other`).
+//
+// This client is made without throwing, and a setup it refuses is thrown by the call, which
+// the rules count as the case's outcome just the same.
 
 struct ConformanceFile: Decodable {
     var apiKey: String
@@ -28,6 +31,18 @@ struct ConformanceCase: Decodable, Sendable, CustomTestStringConvertible {
         var maxRetries: Int?
         var timeoutMs: Int?
         var splitLongTexts: Bool?
+        var mode: String?
+        var publishableKey: String?
+        var publishableKeys: [String]?
+        var deviceKey: Bool?
+    }
+
+    struct Params: Decodable, Sendable {
+        var expiresIn: Int?
+        var allowedOrigins: [String]?
+        var deviceKey: String?
+        var maxUnits: Int?
+        var label: String?
     }
 
     struct Run: Decodable, Sendable {
@@ -48,6 +63,10 @@ struct ConformanceCase: Decodable, Sendable, CustomTestStringConvertible {
     struct Expect: Decodable, Sendable {
         var result: JSON?
         var results: [JSON]?
+        var publishableKey: JSON?
+        var keyFetches: Int?
+        var authorizations: [String]?
+        var deviceProofs: Int?
         var segments: [Int]?
         var error: ExpectedError?
         var attempts: Int?
@@ -58,9 +77,11 @@ struct ConformanceCase: Decodable, Sendable, CustomTestStringConvertible {
     var name: String
     var connect: String?
     var env: [String: String]?
+    var requires: [String]?
     var client: Client
     var method: String?
-    var text: String
+    var params: Params?
+    var text: String?
     var `repeat`: [Run]?
     var expect: Expect
 
@@ -68,7 +89,7 @@ struct ConformanceCase: Decodable, Sendable, CustomTestStringConvertible {
 
     /// The case's text: its `text`, then each of its `repeat` runs.
     var wholeText: String {
-        (`repeat` ?? []).reduce(text) { $0 + String(repeating: $1.unit, count: $1.times) }
+        (`repeat` ?? []).reduce(text ?? "") { $0 + String(repeating: $1.unit, count: $1.times) }
     }
 }
 
@@ -87,6 +108,7 @@ let conformanceServer = ProcessInfo.processInfo.environment["DETOXIFY_CONFORMANC
 private let kinds: [String: DetoxifyError.Kind] = [
     "InvalidRequestError": .invalidRequest,
     "AuthenticationError": .authentication,
+    "PermissionDeniedError": .permissionDenied,
     "QuotaExceededError": .quotaExceeded,
     "AccountSuspendedError": .accountSuspended,
     "RateLimitError": .rateLimit,
@@ -100,6 +122,35 @@ private struct Recorded: Decodable {
     var path: String
     var headers: [String: String]
     var body: String
+    var deviceProof: DeviceProof?
+
+    /// What the server made of a request's DPoP header.
+    struct DeviceProof: Decodable {
+        var valid: Bool
+        var problem: String?
+        var thumbprint: String?
+        var jti: String?
+    }
+}
+
+/// What this client can do beyond the common surface (a case's `requires`).
+private let supported: Set<String> = ["deviceProof"]
+
+private func json(_ strings: [String]?) -> JSON {
+    strings.map { .array($0.map(JSON.string)) } ?? .null
+}
+
+/// A minted key under the names the cases use, null where it has nothing.
+private func json(_ key: PublishableKey) -> JSON {
+    .object([
+        "id": .string(key.id),
+        "key": .string(key.key),
+        "expiresAt": .string(key.expiresAt),
+        "allowedOrigins": json(key.allowedOrigins),
+        "deviceKey": key.deviceKey.map(JSON.string) ?? .null,
+        "maxUnits": key.maxUnits.map { .number(Double($0)) } ?? .null,
+        "label": key.label.map(JSON.string) ?? .null,
+    ])
 }
 
 @Test func carriesTheAPIsLongestText() {
@@ -117,6 +168,7 @@ extension UsesEnvironment {
         @Test("case", arguments: conformanceFile.cases)
         func play(_ entry: ConformanceCase) async throws {
             let server = try #require(conformanceServer)
+            guard Set(entry.requires ?? []).isSubset(of: supported) else { return }
             let requestsURL = URL(string: "\(server)/_requests/\(entry.name)")!
             var clear = URLRequest(url: requestsURL)
             clear.httpMethod = "DELETE"
@@ -135,41 +187,79 @@ extension UsesEnvironment {
             let split = entry.client.splitLongTexts ?? true
             let text = entry.wholeText
             let bySegment = entry.method == "analyzeSegments"
+            let minting = entry.method == "createPublishableKey"
+            // A case without a mode means server mode, except one that gives a publishable key:
+            // there the mode is left unsaid, for the client to work out.
+            let givesPublishableKey =
+                entry.client.publishableKey != nil || entry.client.publishableKeys != nil
+            let mode: Mode? =
+                switch entry.client.mode {
+                case "client": .client
+                case "server": .server
+                default: givesPublishableKey ? nil : .server
+                }
+            // The app's own helper, as an app would make one.
+            let deviceKey = entry.client.deviceKey == true ? DeviceKey() : nil
+            let keyFetches = Locked(0)
+            let keys = entry.client.publishableKeys
+            let provider: PublishableKeyProvider? =
+                if let keys {
+                    { @Sendable in
+                        let fetch = keyFetches.withValue { count in
+                            count += 1
+                            return count
+                        }
+                        return keys[min(fetch, keys.count) - 1]
+                    }
+                } else {
+                    nil
+                }
 
-            let outcome: Result<[AnalyzeResult], any Error> = await withEnvironmentKey(
+            // Each result is reduced to the JSON the case states it in.
+            let outcome: Result<JSON, any Error> = await withEnvironmentKey(
                 entry.env?["DETOXIFY_API_KEY"]
             ) {
-                // Omitting the key, rather than passing nil, is what reads the environment.
-                let client =
-                    if let apiKey = entry.client.apiKey {
-                        DetoxifyClient(
-                            apiKey: apiKey, baseURL: baseURL, timeout: timeout,
-                            maxRetries: maxRetries,
-                            cache: nil, splitLongTexts: split, session: .shared, sleep: sleep,
-                            now: monotonicNow)
-                    } else {
-                        DetoxifyClient(
-                            baseURL: baseURL, timeout: timeout, maxRetries: maxRetries,
-                            cache: nil, splitLongTexts: split, session: .shared, sleep: sleep,
-                            now: monotonicNow)
-                    }
+                // Omitting the key, rather than passing nil, is what reads the environment, and
+                // only a client in server mode does: a case in client mode checks it is not read.
+                let client = DetoxifyClient(
+                    mode: mode,
+                    apiKey: entry.client.apiKey == nil
+                        ? .environment : .given(entry.client.apiKey),
+                    publishableKey: entry.client.publishableKey,
+                    publishableKeyProvider: provider, deviceKey: deviceKey,
+                    baseURL: baseURL, timeout: timeout, maxRetries: maxRetries,
+                    cache: nil, splitLongTexts: split, session: .shared, sleep: sleep,
+                    now: monotonicNow)
                 do {
+                    if minting {
+                        let params = entry.params
+                        return .success(
+                            json(
+                                try await client.createPublishableKey(
+                                    expiresIn: params?.expiresIn.map { .seconds($0) },
+                                    allowedOrigins: params?.allowedOrigins,
+                                    deviceKey: params?.deviceKey,
+                                    maxUnits: params?.maxUnits,
+                                    label: params?.label)))
+                    }
                     return .success(
                         bySegment
-                            ? try await client.analyzeSegments(text)
-                            : [try await client.analyze(text)])
+                            ? try JSON.from(try await client.analyzeSegments(text))
+                            : try JSON.from(try await client.analyze(text)))
                 } catch {
                     return .failure(error)
                 }
             }
+            let secrets =
+                [conformanceFile.apiKey] + [entry.client.publishableKey].compactMap { $0 }
+                + (entry.client.publishableKeys ?? [])
 
             switch (outcome, entry.expect.error) {
-            case (.success(let results), nil):
-                if bySegment {
-                    #expect(try JSON.from(results) == entry.expect.results.map(JSON.array))
-                } else {
-                    #expect(try JSON.from(results[0]) == entry.expect.result)
-                }
+            case (.success(let result), nil):
+                #expect(
+                    result
+                        == entry.expect.results.map(JSON.array) ?? entry.expect.publishableKey
+                        ?? entry.expect.result)
             case (.failure(let thrown), let expected?):
                 let error = try #require(thrown as? DetoxifyError, "threw \(thrown)")
                 #expect(error.kind == kinds[expected.class])
@@ -192,7 +282,9 @@ extension UsesEnvironment {
                 for form in [
                     "\(error)", String(reflecting: error), error.localizedDescription, dumped,
                 ] {
-                    #expect(!form.contains(conformanceFile.apiKey), "the key is in: \(form)")
+                    for secret in secrets {
+                        #expect(!form.contains(secret), "a key is in: \(form)")
+                    }
                 }
             case (.success(let result), let expected?):
                 Issue.record("expected \(expected.class), got \(result)")
@@ -219,15 +311,35 @@ extension UsesEnvironment {
                 let sent = requests.first?.headers["authorization"]
                 #expect(sent.map(JSON.string) ?? .null == authorization)
             }
+            if let fetches = entry.expect.keyFetches { #expect(keyFetches.current == fetches) }
+            if let authorizations = entry.expect.authorizations {
+                #expect(requests.map { $0.headers["authorization"] } == authorizations)
+            }
+            if let proofs = entry.expect.deviceProofs {
+                #expect(requests.count == proofs)
+                for request in requests {
+                    let proof = try #require(request.deviceProof, "a request has no DPoP header")
+                    #expect(proof.valid, "the proof is not valid: \(proof.problem ?? "")")
+                    #expect(proof.thumbprint == deviceKey?.thumbprint)
+                }
+                #expect(Set(requests.compactMap { $0.deviceProof?.jti }).count == proofs)
+            } else {
+                #expect(requests.allSatisfy { $0.headers["dpop"] == nil })
+            }
+
             let userAgent = try Regex(conformanceFile.userAgent)
             var sent: [String] = []
             for request in requests {
                 #expect(request.method == "POST")
-                #expect(request.path == "/v1/analyze")
+                #expect(request.path == (minting ? "/v1/publishable-keys" : "/v1/analyze"))
                 #expect(request.headers["content-type"]?.hasPrefix("application/json") == true)
                 let agent = request.headers["user-agent"] ?? ""
                 #expect(agent.wholeMatch(of: userAgent) != nil, "user-agent: \(agent)")
                 let body = try JSONDecoder().decode(JSON.self, from: Data(request.body.utf8))
+                if minting {
+                    #expect(body == entry.expect.request?["body"] ?? .object([:]))
+                    continue
+                }
                 guard case .object(let fields) = body, case .string(let segment)? = fields["text"]
                 else {
                     Issue.record("the body is not {text}: \(request.body.prefix(200))")
@@ -236,6 +348,7 @@ extension UsesEnvironment {
                 #expect(Array(fields.keys) == ["text"])
                 sent.append(segment)
             }
+            if minting { return }
             // By code units, because Strings that differ only in normalization are equal.
             if let segments = entry.expect.segments {
                 #expect(sent.map(\.utf16.count) == segments)

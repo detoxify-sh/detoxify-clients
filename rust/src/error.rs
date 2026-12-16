@@ -7,7 +7,9 @@ use serde::{Deserialize, Serialize};
 ///
 /// Match a variant to handle one kind of problem, or use the accessors for what every kind
 /// carries. `Api` is any other error the API answered with, including codes newer than this
-/// client and `unexpected_response` (an answer that was not the API's, such as a proxy's page).
+/// client and `unexpected_response` (an answer that was not the API's, such as a proxy's page),
+/// and `invalid_configuration`: a client set up in a way it refuses (an API key in client
+/// mode, say), found before anything is sent.
 ///
 /// ```no_run
 /// # async fn run(detoxify: detoxify_sh::Detoxify) -> Result<(), detoxify_sh::Error> {
@@ -28,11 +30,18 @@ pub enum Error {
     /// (`payload_too_large`).
     #[error(transparent)]
     InvalidRequest(ApiError),
-    /// The API key was not accepted (`unauthorized`).
+    /// The key was not accepted (`unauthorized`), or a publishable key has expired
+    /// (`publishable_key_expired`): fetch a new one from your server.
     #[error(transparent)]
     Authentication(ApiError),
-    /// The allowance is used up: the free plan's month (`quota_exceeded`) or the day's calls
-    /// without a key (`anonymous_quota_exceeded`). `help_url` says where to get more.
+    /// The key is genuine and may not be used this way (`key_not_allowed`): a publishable key
+    /// from an origin or device it is not locked to, or used for anything but analyzing.
+    #[error(transparent)]
+    PermissionDenied(ApiError),
+    /// The allowance is used up: the free plan's month (`quota_exceeded`), the day's calls
+    /// without a key (`anonymous_quota_exceeded`), or the units a publishable key was given
+    /// (`publishable_key_exhausted`). `help_url` says where to get more, when there is
+    /// somewhere.
     #[error(transparent)]
     QuotaExceeded(ApiError),
     /// The account is suspended until its unpaid usage is paid (`account_suspended`).
@@ -48,7 +57,12 @@ pub enum Error {
     /// The API could not be reached, or did not answer in time. Retried automatically first.
     #[error(transparent)]
     Network(NetworkError),
-    /// Any other error: a code this client does not know, or `unexpected_response`.
+    /// What your own code returned: the function that fetches a publishable key
+    /// (`publishable_key_fn`), or a device key's signer. Nothing was sent.
+    #[error(transparent)]
+    Callback(CallbackError),
+    /// Any other error: a code this client does not know, `unexpected_response`, or
+    /// `invalid_configuration` (which has no HTTP status: nothing was sent).
     #[error(transparent)]
     Api(ApiError),
 }
@@ -58,8 +72,11 @@ impl Error {
     pub(crate) fn from_api(error: ApiError) -> Self {
         match error.code.as_str() {
             "invalid_request" | "payload_too_large" => Self::InvalidRequest(error),
-            "unauthorized" => Self::Authentication(error),
-            "quota_exceeded" | "anonymous_quota_exceeded" => Self::QuotaExceeded(error),
+            "unauthorized" | "publishable_key_expired" => Self::Authentication(error),
+            "key_not_allowed" => Self::PermissionDenied(error),
+            "quota_exceeded" | "anonymous_quota_exceeded" | "publishable_key_exhausted" => {
+                Self::QuotaExceeded(error)
+            }
             "account_suspended" => Self::AccountSuspended(error),
             "rate_limited" => Self::RateLimit(error),
             "overloaded"
@@ -72,22 +89,45 @@ impl Error {
         }
     }
 
-    /// The API error, unless this is a network error.
+    /// A mistake in how the client was set up, found before anything is sent. The message is
+    /// fixed text: a refused key is never repeated in it.
+    pub(crate) fn configuration(message: impl Into<String>) -> Self {
+        Self::Api(ApiError {
+            code: "invalid_configuration".to_string(),
+            status: NO_STATUS,
+            message: message.into(),
+            details: None,
+            help_url: None,
+            retry_after: None,
+        })
+    }
+
+    /// What the caller's own function returned, passed on as it is.
+    pub(crate) fn callback(source: BoxError) -> Self {
+        Self::Callback(CallbackError {
+            message: source.to_string(),
+            source,
+        })
+    }
+
+    /// The API error, unless this is a network error or came from your own function.
     pub fn api_error(&self) -> Option<&ApiError> {
         match self {
             Self::InvalidRequest(error)
             | Self::Authentication(error)
+            | Self::PermissionDenied(error)
             | Self::QuotaExceeded(error)
             | Self::AccountSuspended(error)
             | Self::RateLimit(error)
             | Self::ServiceUnavailable(error)
             | Self::Api(error) => Some(error),
-            Self::Network(_) => None,
+            Self::Network(_) | Self::Callback(_) => None,
         }
     }
 
     /// The API's stable error code (a string, so a code newer than this client still
-    /// arrives); `unexpected_response` when the answer was not the API's; `None` for a
+    /// arrives); `unexpected_response` when the answer was not the API's;
+    /// `invalid_configuration` when the client was set up in a way it refuses; `None` for a
     /// network error. Branch on this or on the variant, not on the message.
     pub fn code(&self) -> Option<&str> {
         self.api_error().map(ApiError::code)
@@ -95,13 +135,16 @@ impl Error {
 
     /// The HTTP status, or `None` if no response arrived.
     pub fn status(&self) -> Option<u16> {
-        self.api_error().map(ApiError::status)
+        self.api_error()
+            .map(ApiError::status)
+            .filter(|&status| status != NO_STATUS)
     }
 
     /// For people, and it may change.
     pub fn message(&self) -> &str {
         match self {
             Self::Network(error) => error.message(),
+            Self::Callback(error) => error.message(),
             _ => self.api_error().map(ApiError::message).unwrap_or_default(),
         }
     }
@@ -122,7 +165,14 @@ impl Error {
     }
 }
 
-/// An error the API answered with.
+/// What a function of the caller's may fail with.
+pub(crate) type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+/// The status an `ApiError` holds when no response arrived (`invalid_configuration`).
+const NO_STATUS: u16 = 0;
+
+/// An error the API answered with, or one of the client's own under the same shape
+/// (`unexpected_response`, `invalid_configuration`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApiError {
     pub(crate) code: String,
@@ -139,7 +189,8 @@ impl ApiError {
         &self.code
     }
 
-    /// The HTTP status.
+    /// The HTTP status. 0 for `invalid_configuration`, where nothing was sent;
+    /// [`Error::status`] says `None` for that.
     pub fn status(&self) -> u16 {
         self.status
     }
@@ -167,11 +218,53 @@ impl ApiError {
 
 impl fmt::Display for ApiError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} ({}, HTTP {})", self.message, self.code, self.status)
+        if self.status == NO_STATUS {
+            write!(f, "{} ({})", self.message, self.code)
+        } else {
+            write!(f, "{} ({}, HTTP {})", self.message, self.code, self.status)
+        }
     }
 }
 
 impl std::error::Error for ApiError {}
+
+/// An error from the caller's own code: the function that fetches a publishable key, or a
+/// device key's signer. It reads as that error does, and holds it unchanged.
+#[derive(Debug)]
+pub struct CallbackError {
+    message: String,
+    source: BoxError,
+}
+
+impl CallbackError {
+    /// The error's own text.
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
+    /// The error your function returned. Downcast it to get your own type back.
+    pub fn get_ref(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+        &*self.source
+    }
+
+    /// The error your function returned, given back.
+    pub fn into_inner(self) -> Box<dyn std::error::Error + Send + Sync> {
+        self.source
+    }
+}
+
+impl fmt::Display for CallbackError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for CallbackError {
+    // This stands in for the error it holds, so the chain continues with that error's cause.
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.source.source()
+    }
+}
 
 /// One problem with one field of a request, on `invalid_request`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

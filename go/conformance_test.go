@@ -35,27 +35,55 @@ type conformanceCase struct {
 	Name    string            `json:"name"`
 	Connect string            `json:"connect"`
 	Env     map[string]string `json:"env"`
-	Client  struct {
-		APIKey         *string `json:"apiKey"`
-		MaxRetries     *int    `json:"maxRetries"`
-		TimeoutMs      *int    `json:"timeoutMs"`
-		SplitLongTexts *bool   `json:"splitLongTexts"`
+	// What the case needs of a client beyond the common surface. This client has all of it.
+	Requires []string `json:"requires"`
+	Client   struct {
+		APIKey          *string  `json:"apiKey"`
+		MaxRetries      *int     `json:"maxRetries"`
+		TimeoutMs       *int     `json:"timeoutMs"`
+		SplitLongTexts  *bool    `json:"splitLongTexts"`
+		Mode            *string  `json:"mode"`
+		PublishableKey  *string  `json:"publishableKey"`
+		PublishableKeys []string `json:"publishableKeys"`
+		DeviceKey       bool     `json:"deviceKey"`
 	} `json:"client"`
 	Method string `json:"method"`
+	Params struct {
+		ExpiresIn      int      `json:"expiresIn"`
+		AllowedOrigins []string `json:"allowedOrigins"`
+		DeviceKey      string   `json:"deviceKey"`
+		MaxUnits       int      `json:"maxUnits"`
+		Label          string   `json:"label"`
+	} `json:"params"`
 	Text   string `json:"text"`
 	Repeat []struct {
 		Unit  string `json:"unit"`
 		Times int    `json:"times"`
 	} `json:"repeat"`
 	Expect struct {
-		Result   *AnalyzeResult             `json:"result"`
-		Results  []AnalyzeResult            `json:"results"`
-		Segments []int                      `json:"segments"`
-		Error    *expectedError             `json:"error"`
-		Attempts *int                       `json:"attempts"`
-		Delays   []any                      `json:"delays"`
-		Request  map[string]json.RawMessage `json:"request"`
+		Result         *AnalyzeResult             `json:"result"`
+		Results        []AnalyzeResult            `json:"results"`
+		PublishableKey *expectedKey               `json:"publishableKey"`
+		KeyFetches     *int                       `json:"keyFetches"`
+		Authorizations []string                   `json:"authorizations"`
+		DeviceProofs   *int                       `json:"deviceProofs"`
+		Segments       []int                      `json:"segments"`
+		Error          *expectedError             `json:"error"`
+		Attempts       *int                       `json:"attempts"`
+		Delays         []any                      `json:"delays"`
+		Request        map[string]json.RawMessage `json:"request"`
 	} `json:"expect"`
+}
+
+// A publishable key as the cases spell it. Their nulls are Go's zero values.
+type expectedKey struct {
+	ID             string   `json:"id"`
+	Key            string   `json:"key"`
+	ExpiresAt      string   `json:"expiresAt"`
+	AllowedOrigins []string `json:"allowedOrigins"`
+	DeviceKey      string   `json:"deviceKey"`
+	MaxUnits       int      `json:"maxUnits"`
+	Label          string   `json:"label"`
 }
 
 // text is the case's text: its text, then each of its repeat runs.
@@ -89,6 +117,13 @@ type recordedRequest struct {
 	Path    string         `json:"path"`
 	Headers map[string]any `json:"headers"`
 	Body    string         `json:"body"`
+	// What the server made of the request's DPoP header, when it had one.
+	DeviceProof *struct {
+		Valid      bool    `json:"valid"`
+		Problem    *string `json:"problem"`
+		Thumbprint string  `json:"thumbprint"`
+		JTI        string  `json:"jti"`
+	} `json:"deviceProof"`
 }
 
 // The cases name classes as Node does; here each is a type, and the base class is *Error.
@@ -110,6 +145,9 @@ func asKind(err error, class string) bool {
 		return errors.As(err, &target)
 	case "AuthenticationError":
 		var target *AuthenticationError
+		return errors.As(err, &target)
+	case "PermissionDeniedError":
+		var target *PermissionDeniedError
 		return errors.As(err, &target)
 	case "QuotaExceededError":
 		var target *QuotaExceededError
@@ -213,8 +251,34 @@ func TestConformance(t *testing.T) {
 			if entry.Client.SplitLongTexts != nil {
 				options = append(options, WithSplitLongTexts(*entry.Client.SplitLongTexts))
 			}
+			secrets := []string{file.APIKey}
+			if entry.Client.Mode != nil {
+				options = append(options, WithMode(Mode(*entry.Client.Mode)))
+			}
+			if entry.Client.PublishableKey != nil {
+				options = append(options, WithPublishableKey(*entry.Client.PublishableKey))
+				secrets = append(secrets, *entry.Client.PublishableKey)
+			}
+			keyFetches := 0
+			if keys := entry.Client.PublishableKeys; keys != nil {
+				secrets = append(secrets, keys...)
+				// The keys in order, the last repeating. Each case calls from one goroutine.
+				options = append(options, WithPublishableKeyFunc(func(context.Context) (string, error) {
+					keyFetches++
+					return keys[min(keyFetches, len(keys))-1], nil
+				}))
+			}
+			var deviceKey *DeviceKey
+			if entry.Client.DeviceKey {
+				var err error
+				if deviceKey, err = NewDeviceKey(); err != nil {
+					t.Fatal(err)
+				}
+				options = append(options, WithDeviceKey(deviceKey))
+			}
 			text := entry.text()
 
+			// New returns no error: a setup the client refuses is the error of its first call.
 			var got, wanted any
 			var err error
 			switch entry.Method {
@@ -224,12 +288,29 @@ func TestConformance(t *testing.T) {
 			case "analyzeSegments":
 				got, err = New(options...).AnalyzeSegments(context.Background(), text)
 				wanted = entry.Expect.Results
+			case "createPublishableKey":
+				var key *PublishableKey
+				key, err = New(options...).CreatePublishableKey(context.Background(), PublishableKeyParams{
+					ExpiresIn:      time.Duration(entry.Params.ExpiresIn) * time.Second,
+					AllowedOrigins: entry.Params.AllowedOrigins,
+					DeviceKey:      entry.Params.DeviceKey,
+					MaxUnits:       entry.Params.MaxUnits,
+					Label:          entry.Params.Label,
+				})
+				if key != nil {
+					got = &expectedKey{
+						ID: key.ID, Key: key.Key, ExpiresAt: key.ExpiresAt,
+						AllowedOrigins: key.AllowedOrigins, DeviceKey: key.DeviceKey,
+						MaxUnits: key.MaxUnits, Label: key.Label,
+					}
+				}
+				wanted = entry.Expect.PublishableKey
 			default:
 				t.Fatalf("this runner has no method %q", entry.Method)
 			}
 
 			if want := entry.Expect.Error; want != nil {
-				checkError(t, err, want, file.APIKey)
+				checkError(t, err, want, secrets)
 			} else if err != nil {
 				t.Fatalf("error %v, want a result", err)
 			} else if !reflect.DeepEqual(got, wanted) {
@@ -256,6 +337,47 @@ func TestConformance(t *testing.T) {
 					t.Errorf("authorization %v, want %v", deref(got), deref(want))
 				}
 			}
+			if want := entry.Expect.KeyFetches; want != nil && keyFetches != *want {
+				t.Errorf("%d key fetches, want %d", keyFetches, *want)
+			}
+			if want := entry.Expect.Authorizations; want != nil {
+				got := []string{}
+				for _, request := range requests {
+					value, _ := request.Headers["authorization"].(string)
+					got = append(got, value)
+				}
+				if !reflect.DeepEqual(got, want) {
+					t.Errorf("authorizations %q, want %q", got, want)
+				}
+			}
+			checkDeviceProofs(t, requests, entry.Expect.DeviceProofs, deviceKey)
+
+			if entry.Method == "createPublishableKey" {
+				wantBody := any(map[string]any{})
+				if raw, ok := entry.Expect.Request["body"]; ok {
+					json.Unmarshal(raw, &wantBody)
+				}
+				for i, request := range requests {
+					var body any
+					if err := json.Unmarshal([]byte(request.Body), &body); err != nil {
+						t.Errorf("request %d: body is not JSON: %q", i, request.Body)
+					}
+					contentType, _ := request.Headers["content-type"].(string)
+					agent, _ := request.Headers["user-agent"].(string)
+					switch {
+					case request.Method != "POST" || request.Path != "/v1/publishable-keys":
+						t.Errorf("request %d: %s %s, want POST /v1/publishable-keys", i, request.Method, request.Path)
+					case !strings.HasPrefix(contentType, "application/json"):
+						t.Errorf("request %d: content-type %q", i, contentType)
+					case !userAgent.MatchString(agent):
+						t.Errorf("request %d: user-agent %q does not match %s", i, agent, file.UserAgent)
+					case !reflect.DeepEqual(body, wantBody):
+						t.Errorf("request %d: body %s, want exactly %v", i, request.Body, wantBody)
+					}
+				}
+				return
+			}
+
 			var sent []string
 			for i, request := range requests {
 				var body any
@@ -299,7 +421,40 @@ func TestConformance(t *testing.T) {
 	}
 }
 
-func checkError(t *testing.T, err error, want *expectedError, apiKey string) {
+// checkDeviceProofs checks that every request carried a valid proof of its own, signed by
+// the device key, when the case has one; and that none carried a DPoP header otherwise.
+func checkDeviceProofs(t *testing.T, requests []recordedRequest, want *int, deviceKey *DeviceKey) {
+	t.Helper()
+	if want == nil {
+		for i, request := range requests {
+			if _, sent := request.Headers["dpop"]; sent {
+				t.Errorf("request %d: a DPoP header, with no device key", i)
+			}
+		}
+		return
+	}
+	if len(requests) != *want {
+		t.Errorf("%d requests, want %d with a device proof", len(requests), *want)
+	}
+	seen := map[string]bool{}
+	for i, request := range requests {
+		proof := request.DeviceProof
+		switch {
+		case proof == nil:
+			t.Errorf("request %d: no device proof", i)
+		case !proof.Valid || proof.Problem != nil:
+			t.Errorf("request %d: the device proof is not valid: %s", i, deref(proof.Problem))
+		case proof.Thumbprint != deviceKey.Thumbprint():
+			t.Errorf("request %d: thumbprint %q, want %q", i, proof.Thumbprint, deviceKey.Thumbprint())
+		case proof.JTI == "" || seen[proof.JTI]:
+			t.Errorf("request %d: jti %q is empty or was used before", i, proof.JTI)
+		default:
+			seen[proof.JTI] = true
+		}
+	}
+}
+
+func checkError(t *testing.T, err error, want *expectedError, secrets []string) {
 	t.Helper()
 	if err == nil {
 		t.Fatalf("no error, want %s", want.Class)
@@ -345,8 +500,10 @@ func checkError(t *testing.T, err error, want *expectedError, apiKey string) {
 		t.Errorf("retry after %s, want %s", base.RetryAfter, wantRetryAfter)
 	}
 	for _, form := range []string{err.Error(), fmt.Sprint(err), fmt.Sprintf("%+v", err), fmt.Sprintf("%#v", err)} {
-		if strings.Contains(form, apiKey) {
-			t.Errorf("the error's string form contains the API key: %s", form)
+		for _, secret := range secrets {
+			if strings.Contains(form, secret) {
+				t.Errorf("the error's string form contains a key: %s", form)
+			}
 		}
 	}
 }

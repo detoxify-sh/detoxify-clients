@@ -8,11 +8,15 @@ defmodule DetoxifySh.Application do
   # leaves it out.
   @impl true
   def start(_type, _args) do
-    children =
+    cache =
       case Application.get_env(:detoxify_sh, :cache, []) do
         false -> []
         options -> [{DetoxifySh.Cache, Keyword.put(options, :name, DetoxifySh.Cache)}]
       end
+
+    # Always started, whatever the cache's setting: a client is plain data, so a publishable
+    # key its function fetched has nowhere else to be kept between calls.
+    children = cache ++ [{DetoxifySh.KeyStore, name: DetoxifySh.KeyStore}]
 
     Supervisor.start_link(children, strategy: :one_for_one, name: DetoxifySh.Supervisor)
   end

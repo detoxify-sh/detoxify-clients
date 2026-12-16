@@ -60,6 +60,8 @@ To use your application's own connection pool, pass it to Req:
 ```elixir
 DetoxifySh.new(
   api_key: "dtx_…", # default: config, then DETOXIFY_API_KEY; nil calls without a key
+  publishable_key: nil, # client mode: a publishable key, or a function that fetches one
+  mode: :server, # or :client; default: :client with a publishable_key, else :server
   base_url: "https://api.detoxify.sh", # the default
   timeout: 30_000, # milliseconds, per attempt
   max_retries: 2,
@@ -73,8 +75,94 @@ Each option left out is read from `config :detoxify_sh, <option>: …` before it
 another address, such as your own proxy.
 
 Get an API key from the [console](https://console.detoxify.sh/keys/). Without one, calls are
-anonymous and limited to a few a day. Keep the key on your server. Neither the client's inspected
-form nor any error shows it.
+anonymous and limited to a few a day. Keep the key on your server; for a browser or an app, mint
+a publishable key instead: see the next section. Neither the client's inspected form nor any
+error shows a key.
+
+## For a browser or an app
+
+Your API key must never be in a page or an app, where anyone can read it. Your server mints a
+short-lived **publishable key** with it, and the page or app calls the API directly with that.
+What the publishable key uses counts against your account exactly as your own calls do.
+
+On your server, in a route only your signed-in users can reach:
+
+```elixir
+client = DetoxifySh.new() # reads DETOXIFY_API_KEY
+
+{:ok, %DetoxifySh.PublishableKey{key: key}} =
+  DetoxifySh.create_publishable_key(client,
+    expires_in: 600, # seconds; default 3600, at most 86400
+    allowed_origins: ["https://app.example.com"], # only pages of yours may use it
+    max_units: 200, # the most it may use
+    label: session.id # shown beside its usage in the console; no personal data
+  )
+
+send_resp(conn, 200, key)
+```
+
+The page or app then uses `key` with the client library for its own language, in client mode.
+`create_publishable_key!/2` returns the key's struct and raises the error instead. The struct
+also has `id`, `expires_at` (as the API wrote it) and the locks; its inspected form leaves out
+`key`.
+
+What each lock does:
+
+- `expires_in` always applies. Keep it short and let the app fetch a new key.
+- `allowed_origins` stops other websites using the key: browsers say which page is calling and a
+  page cannot change that. A program can claim any origin, so it does not stop a determined
+  copier; the expiry and `max_units` limit what one gets.
+- `max_units` caps what one key can use.
+- `device_key` locks the key to one device, and does stop a copier. The app makes a device key,
+  sends your server its thumbprint, and signs each request with it; pass the thumbprint on:
+  `create_publishable_key(client, device_key: thumbprint)`.
+
+A publishable key cannot be revoked alone. Deleting the API key that minted them stops all of
+them within five minutes. The console's Usage page lists each publishable key, what it used and
+how often it was refused.
+
+### An Elixir program on someone's device
+
+An Elixir program that runs where its user could read an API key (a Nerves device, a desktop or
+command-line tool, a Livebook you hand out) is a client too. Give it a publishable key from your
+server:
+
+```elixir
+defmodule MyApp.Backend do
+  # Your own server's route that mints a key for this user.
+  def detoxify_key do
+    case Req.get("https://app.example.com/detoxify-key") do
+      {:ok, %{status: 200, body: key}} -> {:ok, key}
+      {:ok, response} -> {:error, {:detoxify_key, response.status}}
+      {:error, exception} -> {:error, exception}
+    end
+  end
+end
+
+client = DetoxifySh.new(publishable_key: &MyApp.Backend.detoxify_key/0)
+
+{:ok, result} = DetoxifySh.analyze(client, comment)
+```
+
+Given a function, the client fetches a key when it first needs one and again when the API says
+the key has expired, then repeats the request. The function returns the key, `{:ok, key}` or
+`{:error, reason}`; an `{:error, reason}` is what the call returns, and what it raises the call
+raises. The key is kept by a process the `:detoxify_sh` application starts, for every client with
+the same `base_url` and the same function, and calls made together share one fetch. So pass a
+named function, as above, or one closure you keep: a new closure over new values on each call is
+a different function, and fetches a key each time. Given a string, an expired key is a
+`DetoxifySh.AuthenticationError` (`publishable_key_expired`).
+
+A client given a publishable key is in client mode without being told; `mode` exists to say
+otherwise. In client mode the client protects you from the mistake that matters. It never reads
+`DETOXIFY_API_KEY`, it refuses an API key wherever one is given to it (a `DetoxifySh.Error` with
+the code `"invalid_configuration"`, raised by `new/1` before anything is sent, or returned by
+the call if the key function returned one), and it cannot mint. In server mode it refuses a
+publishable key the same way. An `api_key` in `config :detoxify_sh` is refused in client mode
+too; pass `api_key: nil` if the same application really does both.
+
+This client does not sign requests with a device key, so it cannot use a publishable key locked
+to a device, and refuses the `device_key` option.
 
 ## Long texts
 
@@ -104,10 +192,12 @@ text is sent whole and the API refuses it with a `DetoxifySh.InvalidRequestError
 
 ## Errors
 
-`analyze/2` and `analyze_segments/2` return `{:error, exception}`, and `analyze!/2` and
-`analyze_segments!/2` raise it. Every exception has:
+`analyze/2`, `analyze_segments/2` and `create_publishable_key/2` return `{:error, exception}`,
+and `analyze!/2`, `analyze_segments!/2` and `create_publishable_key!/2` raise it. Every exception
+has:
 
-- `code`: the API's stable error code;
+- `code`: the API's stable error code, or `"invalid_configuration"` for a client set up in a way
+  it refuses;
 - `status`: the HTTP status;
 - `message`: for people, and it may change;
 - `details`: per-field problems, on `invalid_request`;
@@ -116,16 +206,17 @@ text is sent whole and the API refuses it with a `DetoxifySh.InvalidRequestError
 
 Match on the exception to handle one kind of problem:
 
-| Exception                            | When                                                                     |
-| ------------------------------------ | ------------------------------------------------------------------------ |
-| `DetoxifySh.InvalidRequestError`     | The text is empty or too long (`invalid_request`, `payload_too_large`).  |
-| `DetoxifySh.AuthenticationError`     | The API key was not accepted.                                            |
-| `DetoxifySh.QuotaExceededError`      | The free plan's month, or the anonymous day, is used up. See `help_url`. |
-| `DetoxifySh.AccountSuspendedError`   | Unpaid usage must be paid first. See `help_url`.                         |
-| `DetoxifySh.RateLimitError`          | Too many requests in a short time.                                       |
-| `DetoxifySh.ServiceUnavailableError` | The service could not answer right now.                                  |
-| `DetoxifySh.NetworkError`            | The API could not be reached, or did not answer in time.                 |
-| `DetoxifySh.Error`                   | Anything else, including codes newer than this client.                   |
+| Exception                            | When                                                                    |
+| ------------------------------------ | ----------------------------------------------------------------------- |
+| `DetoxifySh.InvalidRequestError`     | The text is empty or too long (`invalid_request`, `payload_too_large`). |
+| `DetoxifySh.AuthenticationError`     | The key was not accepted, or a publishable key has expired.             |
+| `DetoxifySh.PermissionDeniedError`   | A publishable key used from an origin or device it is not locked to.    |
+| `DetoxifySh.QuotaExceededError`      | The month, the anonymous day or a publishable key's units are used up.  |
+| `DetoxifySh.AccountSuspendedError`   | Unpaid usage must be paid first. See `help_url`.                        |
+| `DetoxifySh.RateLimitError`          | Too many requests in a short time.                                      |
+| `DetoxifySh.ServiceUnavailableError` | The service could not answer right now.                                 |
+| `DetoxifySh.NetworkError`            | The API could not be reached, or did not answer in time.                |
+| `DetoxifySh.Error`                   | Anything else, including codes newer than this client.                  |
 
 ```elixir
 case DetoxifySh.analyze(client, text) do

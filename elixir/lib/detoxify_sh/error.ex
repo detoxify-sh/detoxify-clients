@@ -4,8 +4,9 @@ defmodule DetoxifySh.Error do
   this client. Every exception the client returns has the same fields:
 
     * `:code` - the API's stable error code, a string (so a code newer than this client still
-      arrives); `"unexpected_response"` when the answer was not the API's; `nil` for a network
-      problem.
+      arrives); `"unexpected_response"` when the answer was not the API's;
+      `"invalid_configuration"` when the client was set up in a way it refuses (an API key in
+      client mode, say), which is found before anything is sent; `nil` for a network problem.
     * `:status` - the HTTP status, or `nil` if no response arrived.
     * `:message` - for people, and it may change: match on the module or `:code`, not on it.
     * `:details` - per-field problems on `invalid_request`, as a list of
@@ -15,9 +16,10 @@ defmodule DetoxifySh.Error do
     * `:retry_after` - seconds the API asked us to wait before trying again, if it said.
 
   The exceptions are `DetoxifySh.InvalidRequestError`, `DetoxifySh.AuthenticationError`,
-  `DetoxifySh.QuotaExceededError`, `DetoxifySh.AccountSuspendedError`,
-  `DetoxifySh.RateLimitError`, `DetoxifySh.ServiceUnavailableError`, `DetoxifySh.NetworkError`
-  and this one. None holds the API key, so none can print it.
+  `DetoxifySh.PermissionDeniedError`, `DetoxifySh.QuotaExceededError`,
+  `DetoxifySh.AccountSuspendedError`, `DetoxifySh.RateLimitError`,
+  `DetoxifySh.ServiceUnavailableError`, `DetoxifySh.NetworkError` and this one. None holds a
+  key, so none can print it.
   """
   defexception [:code, :status, :message, :details, :help_url, :retry_after]
 
@@ -40,6 +42,9 @@ defmodule DetoxifySh.Error do
     "invalid_request" => DetoxifySh.InvalidRequestError,
     "payload_too_large" => DetoxifySh.InvalidRequestError,
     "unauthorized" => DetoxifySh.AuthenticationError,
+    "publishable_key_expired" => DetoxifySh.AuthenticationError,
+    "key_not_allowed" => DetoxifySh.PermissionDeniedError,
+    "publishable_key_exhausted" => DetoxifySh.QuotaExceededError,
     "quota_exceeded" => DetoxifySh.QuotaExceededError,
     "anonymous_quota_exceeded" => DetoxifySh.QuotaExceededError,
     "account_suspended" => DetoxifySh.AccountSuspendedError,
@@ -58,6 +63,21 @@ defmodule DetoxifySh.Error do
   def for_code(code, fields) do
     Map.get(@modules, code, __MODULE__) |> struct!([{:code, code} | fields])
   end
+
+  @doc false
+  # A mistake in how the client was set up, found before anything is sent. The message never
+  # names the key that was refused.
+  @spec configuration(String.t()) :: t()
+  def configuration(message) do
+    %__MODULE__{
+      message: message,
+      code: "invalid_configuration",
+      status: nil,
+      details: nil,
+      help_url: nil,
+      retry_after: nil
+    }
+  end
 end
 
 defmodule DetoxifySh.InvalidRequestError do
@@ -66,14 +86,26 @@ defmodule DetoxifySh.InvalidRequestError do
 end
 
 defmodule DetoxifySh.AuthenticationError do
-  @moduledoc "The API key was not accepted (`unauthorized`)."
+  @moduledoc """
+  The key was not accepted (`unauthorized`), or a publishable key has expired
+  (`publishable_key_expired`): fetch a new one from your server.
+  """
+  defexception [:code, :status, :message, :details, :help_url, :retry_after]
+end
+
+defmodule DetoxifySh.PermissionDeniedError do
+  @moduledoc """
+  The key is genuine and may not be used this way (`key_not_allowed`): a publishable key from
+  an origin or device it is not locked to, or used for anything but analyzing.
+  """
   defexception [:code, :status, :message, :details, :help_url, :retry_after]
 end
 
 defmodule DetoxifySh.QuotaExceededError do
   @moduledoc """
-  The allowance is used up: the free plan's month (`quota_exceeded`) or the day's calls without a
-  key (`anonymous_quota_exceeded`). `:help_url` says where to get more.
+  The allowance is used up: the free plan's month (`quota_exceeded`), the day's calls without a
+  key (`anonymous_quota_exceeded`), or the units a publishable key was given
+  (`publishable_key_exhausted`). `:help_url` says where to get more, when there is somewhere.
   """
   defexception [:code, :status, :message, :details, :help_url, :retry_after]
 end

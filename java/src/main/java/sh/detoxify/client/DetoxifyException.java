@@ -8,9 +8,10 @@ import java.util.List;
  * client throws; catch a subclass for one kind of problem.
  *
  * <p>{@link #getCode()} is the API's stable error code (a string, so a code newer than this
- * client still arrives); {@code "unexpected_response"} when the answer was not the API's; null
- * for a network problem. The message is for people and may change: branch on the code or the
- * class, not on it.
+ * client still arrives); {@code "unexpected_response"} when the answer was not the API's;
+ * {@code "invalid_configuration"} when the client was set up in a way it refuses (an API key in
+ * client mode, say), which is found before anything is sent; null for a network problem. The
+ * message is for people and may change: branch on the code or the class, not on it.
  */
 public class DetoxifyException extends RuntimeException {
   private static final long serialVersionUID = 1L;

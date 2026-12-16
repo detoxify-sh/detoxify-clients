@@ -13,6 +13,7 @@ func className(_ kind: DetoxifyError.Kind) -> String {
     switch kind {
     case .invalidRequest: "InvalidRequestError"
     case .authentication: "AuthenticationError"
+    case .permissionDenied: "PermissionDeniedError"
     case .quotaExceeded: "QuotaExceededError"
     case .accountSuspended: "AccountSuspendedError"
     case .rateLimit: "RateLimitError"

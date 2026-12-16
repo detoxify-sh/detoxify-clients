@@ -8,8 +8,9 @@ module DetoxifySh
   # everything the client raises; rescue a subclass for one kind of problem.
   #
   # `code` is the API's stable error code (a string, so a code newer than this client still
-  # arrives); "unexpected_response" when the answer was not the API's; nil for a network
-  # problem. The message is for people and may change: branch on `code` or the class.
+  # arrives); "unexpected_response" when the answer was not the API's; "invalid_configuration"
+  # when the client was set up in a way it refuses (an API key in client mode, say), which is
+  # found before anything is sent; nil for a network problem. The message is for people and may change: branch on `code` or the class.
   class DetoxifyError < StandardError
     # The HTTP status, or nil if no response arrived.
     attr_reader :code, :status
@@ -36,10 +37,16 @@ module DetoxifySh
   # The request was not valid (`invalid_request`), or the text too long (`payload_too_large`).
   class InvalidRequestError < DetoxifyError; end
 
-  # The API key was not accepted (`unauthorized`).
+  # The key was not accepted (`unauthorized`), or a publishable key has expired
+  # (`publishable_key_expired`): fetch a new one from your server.
   class AuthenticationError < DetoxifyError; end
 
-  # The allowance is used up: the free plan's month, or the day's calls without a key.
+  # The key is genuine and may not be used this way (`key_not_allowed`): a publishable key
+  # from an origin or device it is not locked to, or used for anything but analyzing.
+  class PermissionDeniedError < DetoxifyError; end
+
+  # The allowance is used up: the free plan's month, the day's calls without a key, or the
+  # units a publishable key was given (`publishable_key_exhausted`).
   class QuotaExceededError < DetoxifyError; end
 
   # The account is suspended until its unpaid usage is paid.
@@ -58,6 +65,9 @@ module DetoxifySh
     "invalid_request" => InvalidRequestError,
     "payload_too_large" => InvalidRequestError,
     "unauthorized" => AuthenticationError,
+    "publishable_key_expired" => AuthenticationError,
+    "key_not_allowed" => PermissionDeniedError,
+    "publishable_key_exhausted" => QuotaExceededError,
     "quota_exceeded" => QuotaExceededError,
     "anonymous_quota_exceeded" => QuotaExceededError,
     "account_suspended" => AccountSuspendedError,
@@ -73,5 +83,10 @@ module DetoxifySh
 
   def self.error_class_for(code)
     ERROR_CLASSES.fetch(code, DetoxifyError)
+  end
+
+  # A mistake in how the client was set up, found before anything is sent.
+  def self.configuration_error(message)
+    DetoxifyError.new(message, code: "invalid_configuration", status: nil)
   end
 end

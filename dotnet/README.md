@@ -47,7 +47,10 @@ Keep one client for the life of the app rather than one per call.
 
 `DetoxifyOptions`, or the same names in configuration:
 
-- `ApiKey`: starts as `DETOXIFY_API_KEY`; null calls without a key.
+- `Mode`: `Server` or `Client`. Unset, it is `Client` when a publishable key is given and
+  `Server` otherwise; see In an app.
+- `ApiKey`: `DETOXIFY_API_KEY` until it is set; null calls without a key. Server mode only.
+- `PublishableKey`, `PublishableKeyProvider`, `DeviceKey`: client mode only; see In an app.
 - `BaseUrl`: defaults to `https://api.detoxify.sh`.
 - `Timeout`: per attempt, default 30 seconds (`"00:00:30"` in configuration).
 - `MaxRetries`: default 2.
@@ -56,8 +59,91 @@ Keep one client for the life of the app rather than one per call.
 - `SplitLongTexts`: default true; see Long texts.
 
 Get an API key from the [console](https://console.detoxify.sh/keys/). Without one, calls are
-anonymous and limited to a few a day. `AnalyzeAsync` takes a `CancellationToken`, which also
+anonymous and limited to a few a day. Keep the key on your server. In an app on someone's device,
+use a publishable key instead: see the next section. `AnalyzeAsync` takes a `CancellationToken`, which also
 cancels any wait before a retry.
+
+## In an app
+
+Your API key must never be in an app on someone's device (.NET MAUI, a desktop app, Blazor
+WebAssembly), where anyone can read it. Your server mints a short-lived **publishable key** with
+it, and the app calls the API directly with that. What the publishable key uses counts against
+your account exactly as your own calls do.
+
+On your server (`Mode = DetoxifyMode.Server`, the default):
+
+```csharp
+// In a route only your signed-in users can reach:
+app.MapGet("/detoxify-key", async (IDetoxifyClient detoxify, CancellationToken cancellationToken) =>
+{
+    var publishable = await detoxify.CreatePublishableKeyAsync(new PublishableKeyOptions
+    {
+        ExpiresIn = TimeSpan.FromMinutes(10), // default an hour, at most a day
+        AllowedOrigins = new[] { "https://app.example.com" }, // for a web page: only yours may use it
+        MaxUnits = 200, // the most it may use
+        Label = "session 42", // shown beside its usage in the console; no personal data
+    }, cancellationToken);
+
+    return publishable.Key;
+}).RequireAuthorization();
+```
+
+In the app:
+
+```csharp
+var detoxify = new DetoxifyClient(new DetoxifyOptions
+{
+    PublishableKeyProvider = cancellationToken =>
+        http.GetStringAsync("https://app.example.com/detoxify-key", cancellationToken),
+});
+
+var result = await detoxify.AnalyzeAsync(comment);
+```
+
+Given a `PublishableKeyProvider`, the client fetches a key when it first needs one and again when
+the API says the key has expired, then repeats the request. Calls made together share one fetch,
+and what the provider throws reaches your call unchanged. Given only a `PublishableKey` string, an
+expired key is an `AuthenticationException` (`publishable_key_expired`). With `AddDetoxify`, every
+client the container makes shares the fetched key, a singleton `DetoxifyPublishableKeys`.
+
+A client given a publishable key (the string, the provider, or a `DeviceKey`) is in client mode
+without being told; `Mode` is there to say otherwise.
+
+In client mode the client protects you from the mistake that matters. It never reads
+`DETOXIFY_API_KEY`, it refuses an API key wherever one is given to it (a `DetoxifyException` with
+code `invalid_configuration`, before anything is sent), and it cannot mint. In server mode it
+refuses a publishable key the same way.
+
+What each lock does:
+
+- `ExpiresIn` always applies. Keep it short and let the client fetch a new key.
+- `AllowedOrigins` stops other websites using the key: browsers say which page is calling and a
+  page cannot change that. A program can claim any origin, so it does not stop a determined
+  copier; the expiry and `MaxUnits` limit what one gets.
+- `MaxUnits` caps what one key can use.
+- `DeviceKey` locks the key to one device, and does stop a copier:
+
+```csharp
+var device = DeviceKey.Create();
+var key = await http.GetStringAsync($"https://app.example.com/detoxify-key?device={device.Thumbprint}");
+// on your server: new PublishableKeyOptions { DeviceKey = thumbprintFromTheRequest }
+
+var detoxify = new DetoxifyClient(new DetoxifyOptions
+{
+    PublishableKey = key,
+    DeviceKey = device,
+});
+```
+
+Each request is signed with the device's private key (a `DPoP` header), so a copy of the
+publishable key is useless anywhere else. `DeviceKey.Create()` keeps the private key in memory, for
+as long as the app runs. To keep one device key across launches, pass `new DeviceKey(ecdsa)` an
+`ECDsa` on the P-256 curve that the platform's key store holds, where the private key cannot be
+read out.
+
+A publishable key cannot be revoked alone. Deleting the API key that minted them stops all of
+them within five minutes. The console's Usage page lists each publishable key, what it used and
+how often it was refused.
 
 ## Long texts
 
@@ -84,7 +170,8 @@ sent whole and the API refuses it with an `InvalidRequestException`.
 
 Everything the client throws is a `DetoxifyException`, with:
 
-- `Code`: the API's stable error code;
+- `Code`: the API's stable error code, or `invalid_configuration` for a client set up in a way it
+  refuses;
 - `Status`: the HTTP status;
 - `Message`: for people, and it may change;
 - `Details`: per-field problems, on `invalid_request`;
@@ -96,8 +183,9 @@ Catch a subclass to handle one kind of problem:
 | Class                         | When                                                                    |
 | ----------------------------- | ----------------------------------------------------------------------- |
 | `InvalidRequestException`     | The text is empty or too long (`invalid_request`, `payload_too_large`). |
-| `AuthenticationException`     | The API key was not accepted.                                           |
-| `QuotaExceededException`      | The free plan's month, or the anonymous day, is used up. See `HelpUrl`. |
+| `AuthenticationException`     | The key was not accepted, or a publishable key has expired.             |
+| `PermissionDeniedException`   | A publishable key used from an origin or device it is not locked to.    |
+| `QuotaExceededException`      | The month, the anonymous day or a publishable key's units are used up.  |
 | `AccountSuspendedException`   | Unpaid usage must be paid first. See `HelpUrl`.                         |
 | `RateLimitException`          | Too many requests in a short time.                                      |
 | `ServiceUnavailableException` | The service could not answer right now.                                 |

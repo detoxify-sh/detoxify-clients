@@ -6,6 +6,8 @@ from ._client import (
     AnalyzeResult,
     AsyncDetoxify,
     Detoxify,
+    Mode,
+    PublishableKey,
     Scores,
 )
 from ._segments import MAX_TEXT_LENGTH
@@ -17,6 +19,7 @@ from ._errors import (
     ErrorDetail,
     InvalidRequestError,
     NetworkError,
+    PermissionDeniedError,
     QuotaExceededError,
     RateLimitError,
     ServiceUnavailableError,
@@ -38,7 +41,10 @@ __all__ = [
     "DetoxifyError",
     "ErrorDetail",
     "InvalidRequestError",
+    "Mode",
     "NetworkError",
+    "PermissionDeniedError",
+    "PublishableKey",
     "QuotaExceededError",
     "RateLimitError",
     "Scores",

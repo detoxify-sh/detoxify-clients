@@ -9,7 +9,7 @@
 
 set -u
 
-VERSION="1.0.4"
+VERSION="1.1.0"
 PROGRAM="detoxify.sh"
 
 DEFAULT_BASE_URL="https://api.detoxify.sh"
@@ -32,12 +32,26 @@ Usage:
   $PROGRAM [options] "some text"
   $PROGRAM [options] -f comment.txt
   some-command | $PROGRAM [options]
+  $PROGRAM [options] --create-publishable-key [--expires-in SECS] ...
 
 Prints the scores as JSON:
   {"model":"original","scores":{"toxicity":0.0007,"severe_toxicity":0.0001,...}}
 
 Options (each one overrides its environment variable):
   -k, --api-key KEY     Your API key. Empty means no key.        DETOXIFY_API_KEY
+      --mode MODE       server, or client: on a device you do    DETOXIFY_MODE
+                        not control, where an API key must never
+                        be. Unsaid, it is client when a
+                        publishable key or a command that prints
+                        one is given, and server otherwise.
+      --publishable-key KEY                                      DETOXIFY_PUBLISHABLE_KEY
+                        Client mode: the publishable key your
+                        server minted (dtxp_...).
+      --publishable-key-command COMMAND                          DETOXIFY_PUBLISHABLE_KEY_COMMAND
+                        Client mode: a command that prints a
+                        publishable key. It is run when a key is
+                        first needed, and again when the key has
+                        expired.
   -u, --base-url URL    The API's address.                       DETOXIFY_BASE_URL
       --json            Print JSON (the default).                DETOXIFY_FORMAT=json
       --table           Print a table for reading.               DETOXIFY_FORMAT=table
@@ -58,17 +72,31 @@ Options (each one overrides its environment variable):
   -h, --help            Show this help.
   -V, --version         Show the version.
 
+Minting a publishable key (server mode, with your API key):
+      --create-publishable-key
+                        Mint a key for a browser or device to call the API
+                        with, print it as JSON (--table: for reading), and exit.
+      --expires-in SECS       How long it lasts (the API's default is an hour).
+      --allowed-origin ORIGIN Only pages of this origin may use it. Repeat
+                              the option for several.
+      --device-key THUMBPRINT Only the device holding this key may use it.
+      --max-units N           The most it may use.
+      --label TEXT            Shown beside its usage. No personal data.
+
 Examples:
   export DETOXIFY_API_KEY=dtx_...
   $PROGRAM "You are a wonderful person"
   $PROGRAM --table -f comment.txt
   if ! $PROGRAM -q -t 0.8 "\$comment"; then echo "Hold it for review"; fi
+  $PROGRAM --create-publishable-key --expires-in 600 --max-units 200
+  $PROGRAM --publishable-key-command "curl -fsS https://app.example.com/detoxify-key" "\$comment"
 
 Exit status:
   0 scored    1 at or above --threshold    2 used wrongly
   10 other API error     11 invalid request    12 authentication
   13 quota exceeded      14 account suspended  15 rate limit
-  16 service unavailable 17 network
+  16 service unavailable 17 network            18 permission denied
+  19 the publishable key command failed
 EOF
 }
 
@@ -79,6 +107,65 @@ misuse() {
   exit 2
 }
 
+# --- errors --------------------------------------------------------------------------------
+
+# What went wrong on the last try: e_kind, e_exit, e_code, e_status, e_message and the rest.
+# The exit status tells the kinds apart, as an error class does in the other clients.
+kind_of_code() {
+  case $1 in
+    invalid_request | payload_too_large) e_kind=InvalidRequest e_exit=11 ;;
+    unauthorized | publishable_key_expired) e_kind=Authentication e_exit=12 ;;
+    key_not_allowed) e_kind=PermissionDenied e_exit=18 ;;
+    quota_exceeded | anonymous_quota_exceeded | publishable_key_exhausted)
+      e_kind=QuotaExceeded e_exit=13
+      ;;
+    account_suspended) e_kind=AccountSuspended e_exit=14 ;;
+    rate_limited) e_kind=RateLimit e_exit=15 ;;
+    internal_error | analysis_failed | overloaded | auth_unavailable | metering_unavailable | analysis_timeout)
+      e_kind=ServiceUnavailable e_exit=16
+      ;;
+    *) e_kind=Detoxify e_exit=10 ;;
+  esac
+}
+
+no_error() {
+  e_kind="" e_exit="" e_code="" e_code_json="" e_status="" e_message="" e_message_json=""
+  e_help="" e_help_json="" e_retry_after="" e_details="" e_details_json=""
+}
+
+fail() {
+  if [ "$format" = json ]; then
+    printf '{"error":{"kind":"%s","code":%s,"status":%s,"message":%s,"help_url":%s,"retry_after":%s,"details":%s}}\n' \
+      "$e_kind" "${e_code_json:-null}" "${e_status:-null}" "$e_message_json" \
+      "${e_help_json:-null}" "${e_retry_after:-null}" "${e_details_json:-null}" >&2
+  else
+    if [ -n "$e_code" ] && [ -n "$e_status" ]; then
+      printf '%s: %s (%s, HTTP %s)\n' "$PROGRAM" "$e_message" "$e_code" "$e_status" >&2
+    elif [ -n "$e_code" ]; then
+      printf '%s: %s (%s)\n' "$PROGRAM" "$e_message" "$e_code" >&2
+    else
+      printf '%s: %s\n' "$PROGRAM" "$e_message" >&2
+    fi
+    if [ -n "$e_details" ]; then
+      printf '%s\n' "$e_details" | sed 's/^/  /' >&2
+    fi
+    [ -z "$e_help" ] || printf '  More at %s\n' "$e_help" >&2
+    [ -z "$e_retry_after" ] || printf '  Try again in %s seconds.\n' "$e_retry_after" >&2
+  fi
+  exit "$e_exit"
+}
+
+# refuse MESSAGE: the settings contradict each other in a way that could expose an API key
+# or send the wrong kind of key. Unlike a misuse it is reported as an error of code
+# invalid_configuration, as the other clients report it, and before anything is sent. The
+# message is written into JSON as it is, so it holds no quote or backslash, and never a key.
+refuse() {
+  no_error
+  e_kind=Detoxify e_exit=10 e_code=invalid_configuration e_code_json='"invalid_configuration"'
+  e_message=$1 e_message_json="\"$1\""
+  fail
+}
+
 # --- options ---------------------------------------------------------------------------
 
 text=""
@@ -87,6 +174,10 @@ from_file=""
 quiet=""
 segments=""
 clear_cache=""
+create_key=""
+# The origins a new publishable key is locked to, one on each line.
+origins=""
+have_origins=""
 
 # need NAME COUNT INLINE: an option's value must follow it.
 need() {
@@ -132,6 +223,25 @@ while [ $# -gt 0 ]; do
     --retries) need "$1" $# && o_retries=$2 && shift ;;
     --cache-dir) need "$1" $# && o_cache_dir=$2 && shift ;;
     --cache-size) need "$1" $# && o_cache_size=$2 && shift ;;
+    --mode) need "$1" $# && o_mode=$2 && shift ;;
+    --publishable-key) need "$1" $# && o_publishable_key=$2 && shift ;;
+    --publishable-key-command) need "$1" $# && o_key_command=$2 && shift ;;
+    --expires-in) need "$1" $# && o_expires_in=$2 && shift ;;
+    --max-units) need "$1" $# && o_max_units=$2 && shift ;;
+    --device-key) need "$1" $# && o_device_key=$2 && shift ;;
+    --label) need "$1" $# && o_label=$2 && shift ;;
+    --allowed-origin)
+      need "$1" $#
+      case $2 in
+        *"
+"*) misuse "--allowed-origin: an origin cannot contain a line break" ;;
+      esac
+      origins="${origins}${have_origins:+
+}$2"
+      have_origins=1
+      shift
+      ;;
+    --create-publishable-key) flag "$1" "$inline" && create_key=1 ;;
     --json) flag "$1" "$inline" && o_format=json ;;
     --table) flag "$1" "$inline" && o_format=table ;;
     -q | --quiet) flag "$1" "$inline" && quiet=1 ;;
@@ -167,12 +277,6 @@ done
 # --- settings: the option, else the environment variable, else the default ---------------
 
 # Each setting remembers where its value came from, so a bad one can be named.
-if [ -n "${o_api_key+set}" ]; then
-  api_key=$o_api_key
-else
-  api_key=${DETOXIFY_API_KEY-}
-fi
-
 # pick OPTION-NAME OPTION-VALUE-OR-UNSET ENV-NAME ENV-VALUE DEFAULT: sets $picked and $source.
 pick() {
   if [ "$2" != "$UNSET" ]; then
@@ -207,6 +311,44 @@ decimal() {
     '' | . | *[!0-9.]* | *.*.*) misuse "$source: expected a number, got '$picked'" ;;
   esac
 }
+
+pick --publishable-key "${o_publishable_key-$UNSET}" \
+  DETOXIFY_PUBLISHABLE_KEY "${DETOXIFY_PUBLISHABLE_KEY-}" ""
+publishable_key=$picked
+publishable_key_source=$source
+pick --publishable-key-command "${o_key_command-$UNSET}" \
+  DETOXIFY_PUBLISHABLE_KEY_COMMAND "${DETOXIFY_PUBLISHABLE_KEY_COMMAND-}" ""
+key_command=$picked
+if [ -n "$publishable_key" ] && [ -n "$key_command" ]; then
+  # An option overrides a variable, the other setting's variable too.
+  case "$publishable_key_source $source" in
+    "--publishable-key DETOXIFY_PUBLISHABLE_KEY_COMMAND") key_command="" ;;
+    "DETOXIFY_PUBLISHABLE_KEY --publishable-key-command") publishable_key="" ;;
+    *) misuse "give a publishable key or a command that prints one, not both" ;;
+  esac
+fi
+
+pick --mode "${o_mode-$UNSET}" DETOXIFY_MODE "${DETOXIFY_MODE-}" ""
+mode=$picked
+if [ -z "$source" ]; then
+  # Unsaid, the mode is what the keys say: a publishable key, or a command that prints one,
+  # is only ever given to a device.
+  if [ -n "$publishable_key$key_command" ]; then mode=client; else mode=server; fi
+fi
+case $mode in
+  server | client) ;;
+  *) misuse "$source: expected server or client, got '$mode'" ;;
+esac
+
+if [ -n "${o_api_key+set}" ]; then
+  api_key=$o_api_key
+elif [ "$mode" = client ]; then
+  # Client mode never reads the variable: on a device it could only be there by mistake,
+  # and using it would send a server's key from a place it must not be.
+  api_key=""
+else
+  api_key=${DETOXIFY_API_KEY-}
+fi
 
 pick --base-url "${o_base_url-$UNSET}" DETOXIFY_BASE_URL "${DETOXIFY_BASE_URL-}" "$DEFAULT_BASE_URL"
 base_url=$picked
@@ -289,6 +431,44 @@ case $api_key in
   *"
 "* | *"$(printf '\r')"*) misuse "the API key cannot contain a line break" ;;
 esac
+case $publishable_key in
+  *"
+"* | *"$(printf '\r')"*) misuse "the publishable key cannot contain a line break" ;;
+esac
+
+if [ -n "$create_key" ]; then
+  [ -z "$have_text" ] && [ -z "$from_file" ] || misuse "--create-publishable-key takes no text"
+  # Each goes into the request as a JSON number, which cannot start with a spare zero.
+  for source in --expires-in --max-units; do
+    if [ "$source" = --expires-in ]; then picked=${o_expires_in-1}; else picked=${o_max_units-1}; fi
+    whole_number
+    case $picked in
+      0?*) misuse "$source: expected a whole number, got '$picked'" ;;
+    esac
+  done
+elif [ -n "${o_expires_in+set}${o_max_units+set}${o_device_key+set}${o_label+set}$have_origins" ]; then
+  misuse "--expires-in, --allowed-origin, --device-key, --max-units and --label go with --create-publishable-key"
+fi
+
+# The two kinds of key are never mixed: each of these would put an API key where anyone
+# could read it, or send a key the API cannot take.
+if [ "$mode" = client ]; then
+  [ -z "$api_key" ] ||
+    refuse "An API key must not be used in client mode: anyone using the device could read it. Mint a publishable key on your server (--create-publishable-key) and pass it with --publishable-key."
+  case $publishable_key in
+    dtx_*) refuse "That is an API key, not a publishable key. An API key must never reach a browser or device: have your server mint a publishable key (--create-publishable-key) and send that." ;;
+  esac
+  [ -z "$create_key" ] ||
+    refuse "Client mode cannot mint publishable keys: do it on your server."
+else
+  case $api_key in
+    dtxp_*) refuse "A publishable key is for client mode: pass it with --publishable-key." ;;
+  esac
+  [ -z "$publishable_key$key_command" ] ||
+    refuse "A publishable key, or a command that prints one, is for client mode: leave --mode out, or set --mode client."
+  [ -z "$create_key" ] || [ -n "$api_key" ] ||
+    refuse "Minting a publishable key needs your API key."
+fi
 
 command -v curl >/dev/null 2>&1 || misuse "curl is needed and was not found"
 
@@ -308,7 +488,9 @@ trap 'exit 143' TERM
 # --- the text ------------------------------------------------------------------------------
 
 # A NUL cannot travel through the shell or JSON-encode usefully, so it is dropped.
-if [ -n "$from_file" ]; then
+if [ -n "$create_key" ]; then
+  : >"$work/text"
+elif [ -n "$from_file" ]; then
   [ -z "$have_text" ] || misuse "give the text as arguments or with --file, not both"
   if [ "$from_file" = - ]; then
     tr -d '\000' >"$work/text"
@@ -380,13 +562,13 @@ END {
 # A text as a JSON request body. Backslashes and quotes were escaped by sed before this;
 # here the lines are joined with \n and control characters escaped. The input ends with a
 # marker character and a newline, so that whether the text itself ended with a newline
-# survives awk reading it as lines.
+# survives awk reading it as lines. With bare set it prints the JSON string alone.
 AWK_BODY='
 BEGIN {
   ORS = ""
   for (i = 1; i < 32; i++) escape[sprintf("%c", i)] = sprintf("\\u%04x", i)
   escape["\t"] = "\\t"; escape["\r"] = "\\r"; escape["\b"] = "\\b"; escape["\f"] = "\\f"
-  print "{\"text\":\""
+  print (bare ? "\"" : "{\"text\":\"")
 }
 function emit(line,   i, c, out) {
   if (line !~ /[\001-\037]/) { print line; return }
@@ -399,12 +581,12 @@ function emit(line,   i, c, out) {
 }
 NR > 1 { emit(previous); print "\\n" }
 { previous = $0 }
-END { emit(substr(previous, 1, length(previous) - 1)); print "\"}" }'
+END { emit(substr(previous, 1, length(previous) - 1)); print (bare ? "\"" : "\"}") }'
 
 # Reads a response body (JSON) given its HTTP status, and prints what it holds as
-# name=value lines: a result, the API error, or "unexpected" for anything else. Values that
-# go back out as JSON are kept as the JSON they arrived as (the _json names); the plain ones
-# are decoded for people.
+# name=value lines: a result (with mint set, a new publishable key), the API error, or
+# "unexpected" for anything else. Values that go back out as JSON are kept as the JSON they
+# arrived as (the _json names); the plain ones are decoded for people.
 AWK_READ='
 function skip_space(   c) {
   while (pos <= n) {
@@ -544,6 +726,40 @@ END {
   names = "toxicity severe_toxicity obscene threat insult identity_attack"
   count = split(names, name, " ")
 
+  if (status == 200 && mint) {
+    if (bad || kind_of[".id"] != "string" || kind_of[".publishable_key"] != "string" \
+      || kind_of[".expires_at"] != "string") { unexpected(); exit }
+    # A lock the API did not set, or did not send as what it should be, is null.
+    json = "null"; shown = "-"
+    if (kind_of[".allowed_origins"] == "array") {
+      json = ""; shown = ""; kept = 0
+      for (i = 0; i < length_of[".allowed_origins"]; i++) {
+        path = ".allowed_origins." i
+        if (kind_of[path] != "string") continue
+        json = json (kept ? "," : "") value_of[path]
+        shown = shown (kept++ ? " " : "") plain(value_of[path])
+      }
+      json = "[" json "]"
+    }
+    device = (kind_of[".device_key"] == "string")
+    units = (kind_of[".max_units"] == "number")
+    label = (kind_of[".label"] == "string")
+    print "kind=key"
+    print "result={\"id\":" value_of[".id"] ",\"key\":" value_of[".publishable_key"] \
+      ",\"expires_at\":" value_of[".expires_at"] ",\"allowed_origins\":" json \
+      ",\"device_key\":" (device ? value_of[".device_key"] : "null") \
+      ",\"max_units\":" (units ? value_of[".max_units"] : "null") \
+      ",\"label\":" (label ? value_of[".label"] : "null") "}"
+    printf "row=%-16s %s\n", "id", plain(value_of[".id"])
+    printf "row=%-16s %s\n", "key", plain(value_of[".publishable_key"])
+    printf "row=%-16s %s\n", "expires_at", plain(value_of[".expires_at"])
+    printf "row=%-16s %s\n", "allowed_origins", shown
+    printf "row=%-16s %s\n", "device_key", (device ? plain(value_of[".device_key"]) : "-")
+    printf "row=%-16s %s\n", "max_units", (units ? value_of[".max_units"] : "-")
+    printf "row=%-16s %s\n", "label", (label ? plain(value_of[".label"]) : "-")
+    exit
+  }
+
   if (status == 200) {
     ok = !bad && kind_of[".model"] == "string" && kind_of[".scores"] == "object"
     for (i = 1; i <= count; i++) if (kind_of[".scores." name[i]] != "number") ok = 0
@@ -638,67 +854,76 @@ BEGIN { split("toxicity severe_toxicity obscene threat insult identity_attack", 
   for (i = 1; i <= 6; i++) printf "%-16s %s\n", name[i], $i
 }'
 
-# --- errors --------------------------------------------------------------------------------
-
-# What went wrong on the last try: e_kind, e_exit, e_code, e_status, e_message and the rest.
-# The exit status tells the kinds apart, as an error class does in the other clients.
-kind_of_code() {
-  case $1 in
-    invalid_request | payload_too_large) e_kind=InvalidRequest e_exit=11 ;;
-    unauthorized) e_kind=Authentication e_exit=12 ;;
-    quota_exceeded | anonymous_quota_exceeded) e_kind=QuotaExceeded e_exit=13 ;;
-    account_suspended) e_kind=AccountSuspended e_exit=14 ;;
-    rate_limited) e_kind=RateLimit e_exit=15 ;;
-    internal_error | analysis_failed | overloaded | auth_unavailable | metering_unavailable | analysis_timeout)
-      e_kind=ServiceUnavailable e_exit=16
-      ;;
-    *) e_kind=Detoxify e_exit=10 ;;
-  esac
-}
-
-fail() {
-  if [ "$format" = json ]; then
-    printf '{"error":{"kind":"%s","code":%s,"status":%s,"message":%s,"help_url":%s,"retry_after":%s,"details":%s}}\n' \
-      "$e_kind" "${e_code_json:-null}" "${e_status:-null}" "$e_message_json" \
-      "${e_help_json:-null}" "${e_retry_after:-null}" "${e_details_json:-null}" >&2
-  else
-    if [ -n "$e_code" ]; then
-      printf '%s: %s (%s, HTTP %s)\n' "$PROGRAM" "$e_message" "$e_code" "$e_status" >&2
-    else
-      printf '%s: %s\n' "$PROGRAM" "$e_message" >&2
-    fi
-    if [ -n "$e_details" ]; then
-      printf '%s\n' "$e_details" | sed 's/^/  /' >&2
-    fi
-    [ -z "$e_help" ] || printf '  More at %s\n' "$e_help" >&2
-    [ -z "$e_retry_after" ] || printf '  Try again in %s seconds.\n' "$e_retry_after" >&2
-  fi
-  exit "$e_exit"
-}
-
 # --- one request ---------------------------------------------------------------------------
 
 curl_version=$(curl --version 2>/dev/null | sed -n '1s/^curl \([^ ]*\).*/\1/p')
 
+# The key requests are sent with: the API key, or in client mode the publishable key, which
+# a key command replaces as it goes.
+if [ "$mode" = client ]; then
+  credential=$publishable_key
+else
+  credential=$api_key
+fi
+# Which of the API's two routes is being called, and so how its answer is read.
+endpoint=/v1/analyze
+minting=""
+
 # curl reads its headers from this file. In its quoted strings a backslash and a quote are
 # escaped with a backslash.
-{
-  printf 'user-agent = "detoxify-sh-shell/%s (curl/%s)"\n' "$VERSION" "${curl_version:-unknown}"
-  printf 'header = "Accept: application/json"\n'
-  printf 'header = "Content-Type: application/json"\n'
-  # Without this curl waits a second for the server to agree to a body over a kilobyte.
-  printf 'header = "Expect:"\n'
-  if [ -n "$api_key" ]; then
-    printf 'header = "Authorization: Bearer %s"\n' \
-      "$(printf '%s' "$api_key" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')"
+write_config() {
+  {
+    printf 'user-agent = "detoxify-sh-shell/%s (curl/%s)"\n' "$VERSION" "${curl_version:-unknown}"
+    printf 'header = "Accept: application/json"\n'
+    printf 'header = "Content-Type: application/json"\n'
+    # Without this curl waits a second for the server to agree to a body over a kilobyte.
+    printf 'header = "Expect:"\n'
+    if [ -n "$credential" ]; then
+      printf 'header = "Authorization: Bearer %s"\n' \
+        "$(printf '%s' "$credential" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')"
+    fi
+  } >"$work/config"
+}
+write_config
+
+# json_string TEXT: prints the text as a JSON string.
+json_string() {
+  {
+    printf '%s' "$1"
+    printf 'X\n'
+  } | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' | awk -v bare=1 "$AWK_BODY"
+}
+
+# fetch_key: runs the key command and makes what it prints the key to send. The command
+# runs in a shell of its own with nothing on its standard input, and what it writes to
+# standard error is shown only if it fails. Its failure ends the run with status 19, its
+# own status and words in the message: it is the only one who knows what went wrong.
+fetch_key() {
+  credential=$(sh -c "$key_command" </dev/null 2>"$work/key-errors")
+  command_status=$?
+  if [ "$command_status" -ne 0 ]; then
+    said=$(head -c 500 "$work/key-errors" | tr '\000-\037' ' ' | sed -e 's/  */ /g' -e 's/^ //' -e 's/ $//')
+    no_error
+    e_kind=KeyCommand e_exit=19
+    e_message="The publishable key command failed with status $command_status${said:+: $said}"
+    e_message_json=$(json_string "$e_message")
+    fail
   fi
-} >"$work/config"
+  # A Windows program ends its line with a carriage return as well.
+  credential=$(printf '%s' "$credential" | tr -d '\r')
+  case $credential in
+    '' | *"
+"*) refuse "The publishable key command must print one publishable key (dtxp_...), on one line." ;;
+    dtx_*) refuse "The publishable key command printed an API key, not a publishable key. An API key must never reach a browser or device: have your server mint a publishable key (--create-publishable-key) and send that." ;;
+  esac
+  write_config
+}
 
 # read_answer FILE STATUS: reads a response body into the p_ variables.
 read_answer() {
   p_kind="" p_model_json="" p_scores="" p_result="" p_code="" p_code_json="" p_message=""
-  p_message_json="" p_help="" p_help_json="" p_details="" p_details_json=""
-  awk -v status="$2" "$AWK_READ" "$1" >"$work/answer"
+  p_message_json="" p_help="" p_help_json="" p_details="" p_details_json="" p_rows=""
+  awk -v status="$2" -v mint="$minting" "$AWK_READ" "$1" >"$work/answer"
   while IFS= read -r line; do
     case $line in
       kind=*) p_kind=${line#kind=} ;;
@@ -714,6 +939,8 @@ read_answer() {
       details_json=*) p_details_json=${line#details_json=} ;;
       detail=*) p_details="${p_details}${p_details:+
 }${line#detail=}" ;;
+      row=*) p_rows="${p_rows}${p_rows:+
+}${line#row=}" ;;
     esac
   done <"$work/answer"
 }
@@ -721,8 +948,7 @@ read_answer() {
 # attempt: sends $work/request once. Returns 0 with a result in the p_ variables, or 1 with
 # the error in the e_ variables and $retryable saying whether another try may succeed.
 attempt() {
-  e_kind="" e_exit="" e_code="" e_code_json="" e_status="" e_message="" e_message_json=""
-  e_help="" e_help_json="" e_retry_after="" e_details="" e_details_json=""
+  no_error
   retryable=""
   rm -f "$work/body" "$work/headers"
 
@@ -731,7 +957,7 @@ attempt() {
   # add output this cannot read.
   http=$(cd "$work" && curl -q -sS -K config --max-time "$timeout" --max-filesize 1048576 \
     --data-binary @request -o body -D headers -w '%{http_code}' \
-    "$base_url/v1/analyze" 2>curl-errors)
+    "$base_url$endpoint" 2>curl-errors)
   curl_status=$?
 
   if [ "$curl_status" -ne 0 ]; then
@@ -752,7 +978,7 @@ attempt() {
   read_answer "$work/body" "$http"
 
   case $p_kind in
-    result)
+    result | key)
       e_retry_after=""
       return 0
       ;;
@@ -781,6 +1007,47 @@ attempt() {
       ;;
   esac
   return 1
+}
+
+# send: sends $work/request until it is answered, with retries. Returns with the answer in
+# the p_ variables, or exits with the error.
+send() {
+  retry=0
+  refreshed=""
+  while :; do
+    # The key command is not run until a request is about to need its key: a text answered
+    # from the cache never runs it.
+    if [ -n "$key_command" ] && [ -z "$credential" ]; then
+      fetch_key
+    fi
+    if attempt; then
+      return 0
+    fi
+    # An expired publishable key is not a failure to wait out: with a command to ask, get
+    # another and send the same request at once. Once only, so that a command which keeps
+    # printing expired keys ends as the error it is.
+    if [ "$e_code" = publishable_key_expired ] && [ -n "$key_command" ] && [ -z "$refreshed" ]; then
+      refreshed=1
+      fetch_key
+      continue
+    fi
+    if [ -z "$retryable" ] || [ "$retry" -ge "$max_retries" ]; then
+      fail
+    fi
+    # The server's Retry-After if it gave one, else a backoff that doubles, with jitter.
+    wait=$(awk -v given="$e_retry_after" -v retry="$retry" -v most="$MAX_RETRY_AFTER" -v salt="$$" '
+      BEGIN {
+        if (given != "") wait = given + 0
+        else {
+          srand(); srand(srand() % 100000 * 31 + salt + retry)
+          wait = 0.5 * 2 ^ retry * (0.5 + rand())
+        }
+        if (wait > most) wait = most
+        printf (wait == int(wait) ? "%d" : "%.3f"), wait
+      }')
+    wait_for "$wait"
+    retry=$((retry + 1))
+  done
 }
 
 # wait_for SECONDS. Tests set DETOXIFY_SH_TEST_WAITS to a file: each wait is then written
@@ -880,30 +1147,44 @@ analyze_one() {
     printf 'X\n'
   } | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' | awk "$AWK_BODY" >"$work/request"
 
-  retry=0
-  while :; do
-    if attempt; then
-      [ -z "$key" ] || cache_write "$key"
-      return 0
-    fi
-    if [ -z "$retryable" ] || [ "$retry" -ge "$max_retries" ]; then
-      fail
-    fi
-    # The server's Retry-After if it gave one, else a backoff that doubles, with jitter.
-    wait=$(awk -v given="$e_retry_after" -v retry="$retry" -v most="$MAX_RETRY_AFTER" -v salt="$$" '
-      BEGIN {
-        if (given != "") wait = given + 0
-        else {
-          srand(); srand(srand() % 100000 * 31 + salt + retry)
-          wait = 0.5 * 2 ^ retry * (0.5 + rand())
-        }
-        if (wait > most) wait = most
-        printf (wait == int(wait) ? "%d" : "%.3f"), wait
-      }')
-    wait_for "$wait"
-    retry=$((retry + 1))
-  done
+  send
+  [ -z "$key" ] || cache_write "$key"
+  return 0
 }
+
+# --- a new publishable key -----------------------------------------------------------------
+
+# Mints a key, prints it and ends the run. The body holds only the locks asked for, under
+# the API's names. It is never cached: every key is a new one.
+if [ -n "$create_key" ]; then
+  body=""
+  [ -z "${o_expires_in+set}" ] || body="\"expires_in\":$o_expires_in"
+  if [ -n "$have_origins" ]; then
+    list=""
+    printf '%s\n' "$origins" >"$work/origins"
+    while IFS= read -r origin; do
+      list="${list}${list:+,}$(json_string "$origin")"
+    done <"$work/origins"
+    body="${body}${body:+,}\"allowed_origins\":[$list]"
+  fi
+  [ -z "${o_device_key+set}" ] ||
+    body="${body}${body:+,}\"device_key\":$(json_string "$o_device_key")"
+  [ -z "${o_max_units+set}" ] || body="${body}${body:+,}\"max_units\":$o_max_units"
+  [ -z "${o_label+set}" ] || body="${body}${body:+,}\"label\":$(json_string "$o_label")"
+  printf '{%s}' "$body" >"$work/request"
+
+  endpoint=/v1/publishable-keys
+  minting=1
+  send
+  if [ -z "$quiet" ]; then
+    if [ "$format" = table ]; then
+      printf '%s\n' "$p_rows"
+    else
+      printf '%s\n' "$p_result"
+    fi
+  fi
+  exit 0
+fi
 
 # --- the whole text ------------------------------------------------------------------------
 

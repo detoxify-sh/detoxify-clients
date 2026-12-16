@@ -8,12 +8,16 @@
 //! Everything runs in this one test, in order, because a case may set `DETOXIFY_API_KEY` and
 //! the environment is shared by every thread of the process.
 
+use std::convert::Infallible;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use detoxify_sh::Error;
+use detoxify_sh::{DeviceKey, Error, Mode, PublishableKey, PublishableKeyParams};
+use p256::ecdsa::signature::Signer;
+use p256::ecdsa::{Signature, SigningKey};
 use serde_json::{Value, json};
 
 #[derive(Clone, Copy, Debug)]
@@ -100,7 +104,7 @@ fn play(
     let options = &case["client"];
     let expect = &case["expect"];
     // A case's text: its `text`, then each of its `repeat` runs.
-    let mut text = case["text"].as_str().unwrap().to_string();
+    let mut text = case["text"].as_str().unwrap_or_default().to_string();
 
     for run in case["repeat"].as_array().into_iter().flatten() {
         text.push_str(
@@ -112,6 +116,32 @@ fn play(
     }
     let text = text.as_str();
     let by_segment = case["method"] == "analyzeSegments";
+    let minting = case["method"] == "createPublishableKey";
+    let params = PublishableKeyParams {
+        expires_in: case["params"]["expiresIn"].as_u64(),
+        allowed_origins: case["params"]["allowedOrigins"].as_array().map(|origins| {
+            origins
+                .iter()
+                .map(|origin| origin.as_str().unwrap().to_string())
+                .collect()
+        }),
+        device_key: case["params"]["deviceKey"].as_str().map(str::to_string),
+        max_units: case["params"]["maxUnits"].as_u64(),
+        label: case["params"]["label"].as_str().map(str::to_string),
+    };
+    // The keys a key function hands out, in order, the last repeating, and how often it ran.
+    let keys: Option<Vec<String>> = options["publishableKeys"].as_array().map(|keys| {
+        keys.iter()
+            .map(|key| key.as_str().unwrap().to_string())
+            .collect()
+    });
+    let key_fetches = Arc::new(AtomicUsize::new(0));
+    let next_key = {
+        let (keys, fetches) = (keys.clone().unwrap_or_default(), key_fetches.clone());
+
+        move || keys[fetches.fetch_add(1, Ordering::SeqCst).min(keys.len() - 1)].clone()
+    };
+    let device_key = (options["deviceKey"] == true).then(device_key);
     let mut problems = Vec::new();
 
     control(server, "DELETE", name);
@@ -132,6 +162,19 @@ fn play(
         ($builder:expr) => {{
             let mut builder = $builder.base_url(base_url.as_str());
 
+            // A case that names no mode is left for the client to work out: client mode
+            // when it gives a publishable key, server mode otherwise.
+            match options["mode"].as_str() {
+                Some("client") => builder = builder.mode(Mode::Client),
+                Some("server") => builder = builder.mode(Mode::Server),
+                _ => {}
+            }
+            if let Some(key) = options["publishableKey"].as_str() {
+                builder = builder.publishable_key(key);
+            }
+            if let Some(device_key) = device_key.clone() {
+                builder = builder.device_key(device_key);
+            }
             if let Some(key) = options["apiKey"].as_str() {
                 builder = builder.api_key(key);
             }
@@ -148,46 +191,75 @@ fn play(
         }};
     }
 
-    // What the call returned, as the JSON the case states it in.
+    // What the call returned, as the JSON the case states it in. Building the client is part
+    // of the case: a setup the client refuses is its outcome, as the error a call would give.
     let outcome: Result<Value, Error> = match flavor {
         Flavor::Async => {
             let recorded = delays.clone();
-            let client = configure!(detoxify_sh::Detoxify::builder())
-                .sleep(move |duration| {
-                    recorded.lock().unwrap().push(duration.as_secs_f64());
-                    async {}
-                })
-                .build()
-                .unwrap();
+            let mut builder = configure!(detoxify_sh::Detoxify::builder()).sleep(move |duration| {
+                recorded.lock().unwrap().push(duration.as_secs_f64());
+                async {}
+            });
 
-            runtime.block_on(async {
-                if by_segment {
-                    client.analyze_segments(text).await.map(|list| json!(list))
-                } else {
-                    client.analyze(text).await.map(|result| json!(result))
-                }
-            })
+            if keys.is_some() {
+                builder = builder.publishable_key_fn(move || {
+                    let key = next_key();
+
+                    async move { Ok::<_, Infallible>(key) }
+                });
+            }
+            match builder.build() {
+                Err(refused) => Err(refused.into()),
+                Ok(client) => runtime.block_on(async {
+                    if minting {
+                        client.create_publishable_key(params).await.map(minted)
+                    } else if by_segment {
+                        client.analyze_segments(text).await.map(|list| json!(list))
+                    } else {
+                        client.analyze(text).await.map(|result| json!(result))
+                    }
+                }),
+            }
         }
         #[cfg(feature = "blocking")]
         Flavor::Blocking => {
             let recorded = delays.clone();
-            let client = configure!(detoxify_sh::blocking::Detoxify::builder())
-                .sleep(move |duration| recorded.lock().unwrap().push(duration.as_secs_f64()))
-                .build()
-                .unwrap();
+            let mut builder = configure!(detoxify_sh::blocking::Detoxify::builder())
+                .sleep(move |duration| recorded.lock().unwrap().push(duration.as_secs_f64()));
 
-            if by_segment {
-                client.analyze_segments(text).map(|list| json!(list))
-            } else {
-                client.analyze(text).map(|result| json!(result))
+            if keys.is_some() {
+                builder = builder.publishable_key_fn(move || Ok::<_, Infallible>(next_key()));
+            }
+            match builder.build() {
+                Err(refused) => Err(refused.into()),
+                Ok(client) => {
+                    if minting {
+                        client.create_publishable_key(params).map(minted)
+                    } else if by_segment {
+                        client.analyze_segments(text).map(|list| json!(list))
+                    } else {
+                        client.analyze(text).map(|result| json!(result))
+                    }
+                }
             }
         }
     };
+    // No key the case uses may appear in an error.
+    let mut secrets = vec![api_key.to_string()];
+
+    secrets.extend(options["publishableKey"].as_str().map(str::to_string));
+    secrets.extend(keys.clone().unwrap_or_default());
 
     // The outcome.
     match (&outcome, &expect["error"]) {
         (Ok(actual), Value::Null) => {
-            let expected = &expect[if by_segment { "results" } else { "result" }];
+            let expected = &expect[if minting {
+                "publishableKey"
+            } else if by_segment {
+                "results"
+            } else {
+                "result"
+            }];
 
             if !same(actual, expected) {
                 problems.push(format!("result {actual}, expected {expected}"));
@@ -213,8 +285,8 @@ fn play(
             if !same(&actual, expected) {
                 problems.push(format!("error {actual}, expected {expected}"));
             }
-            if leaks(error, api_key) {
-                problems.push("the error's string form holds the API key".to_string());
+            if secrets.iter().any(|secret| leaks(error, secret)) {
+                problems.push("the error's string form holds a key".to_string());
             }
         }
     }
@@ -266,7 +338,62 @@ fn play(
             problems.push(format!("authorization {sent}, expected {wanted}"));
         }
     }
+    if let Some(wanted) = expect["keyFetches"].as_u64() {
+        let fetched = key_fetches.load(Ordering::SeqCst) as u64;
+
+        if fetched != wanted {
+            problems.push(format!("{fetched} key fetches, expected {wanted}"));
+        }
+    }
+    if let Some(wanted) = expect["authorizations"].as_array() {
+        let sent: Vec<Value> = requests
+            .iter()
+            .map(|request| request["headers"]["authorization"].clone())
+            .collect();
+
+        if &sent != wanted {
+            problems.push(format!("authorizations {sent:?}, expected {wanted:?}"));
+        }
+    }
+    // Device proofs: one the server found valid on every request, all from this device key
+    // and each with an id of its own; or no DPoP header at all.
+    match (expect["deviceProofs"].as_u64(), &device_key) {
+        (Some(wanted), Some(device_key)) => {
+            let mut ids = std::collections::HashSet::new();
+
+            if requests.len() as u64 != wanted {
+                problems.push(format!(
+                    "{} requests, expected {wanted} with proofs",
+                    requests.len()
+                ));
+            }
+            for (index, request) in requests.iter().enumerate() {
+                let proof = &request["deviceProof"];
+
+                if proof["valid"] != true || proof["thumbprint"] != device_key.thumbprint() {
+                    problems.push(format!("request {index}: device proof {proof}"));
+                }
+                ids.insert(proof["jti"].to_string());
+            }
+            if ids.len() != requests.len() {
+                problems.push("two device proofs share a jti".to_string());
+            }
+        }
+        _ => {
+            if requests
+                .iter()
+                .any(|request| !request["headers"]["dpop"].is_null())
+            {
+                problems.push("a DPoP header was sent without a device key".to_string());
+            }
+        }
+    }
     let mut sent = Vec::new();
+    let path = if minting {
+        "/v1/publishable-keys"
+    } else {
+        "/v1/analyze"
+    };
 
     for (index, request) in requests.iter().enumerate() {
         let headers = &request["headers"];
@@ -275,7 +402,7 @@ fn play(
             .and_then(|body| serde_json::from_str(body).ok());
         let agent = headers["user-agent"].as_str().unwrap_or_default();
 
-        if request["method"] != "POST" || request["path"] != "/v1/analyze" {
+        if request["method"] != "POST" || request["path"] != path {
             problems.push(format!(
                 "request {index}: {} {}",
                 request["method"], request["path"]
@@ -292,6 +419,15 @@ fn play(
         }
         if !user_agent.is_match(agent) {
             problems.push(format!("request {index}: user-agent {agent:?}"));
+        }
+        if minting {
+            // The body is exactly the params given, under the API's names.
+            let wanted = expect["request"].get("body").cloned().unwrap_or(json!({}));
+
+            if !body.as_ref().is_some_and(|body| same(body, &wanted)) {
+                problems.push(format!("request {index}: body {}", request["body"]));
+            }
+            continue;
         }
         // The body is exactly {text}: the case's text, or with `segments` one piece of it.
         match body.as_ref().and_then(Value::as_object) {
@@ -323,11 +459,39 @@ fn play(
     problems
 }
 
+/// A device key made the way an app would make one: the public key's two coordinates, and a
+/// function that signs with the private key and answers r then s.
+fn device_key() -> DeviceKey {
+    let signing = SigningKey::from_slice(&[0x5a; 32]).unwrap();
+    let public = signing.verifying_key().to_encoded_point(false);
+
+    DeviceKey::from_sec1_bytes(public.as_bytes(), move |message| {
+        let signature: Signature = signing.sign(message);
+
+        Ok::<[u8; 64], Infallible>(signature.to_bytes().into())
+    })
+    .unwrap()
+}
+
+/// A minted key as the cases state one.
+fn minted(key: PublishableKey) -> Value {
+    json!({
+        "id": key.id,
+        "key": key.key,
+        "expiresAt": key.expires_at,
+        "allowedOrigins": key.allowed_origins,
+        "deviceKey": key.device_key,
+        "maxUnits": key.max_units,
+        "label": key.label,
+    })
+}
+
 /// The case's class name for a variant.
 fn class_of(error: &Error) -> &'static str {
     match error {
         Error::InvalidRequest(_) => "InvalidRequestError",
         Error::Authentication(_) => "AuthenticationError",
+        Error::PermissionDenied(_) => "PermissionDeniedError",
         Error::QuotaExceeded(_) => "QuotaExceededError",
         Error::AccountSuspended(_) => "AccountSuspendedError",
         Error::RateLimit(_) => "RateLimitError",

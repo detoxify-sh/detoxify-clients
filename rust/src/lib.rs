@@ -15,6 +15,10 @@
 //! # }
 //! ```
 //!
+//! That is for your server, which holds the API key. An app on someone's device never gets
+//! the API key: the server mints a short-lived publishable key
+//! ([`Detoxify::create_publishable_key`]) and the app uses it in [`Mode::Client`].
+//!
 //! [`Detoxify`] is async and runs on Tokio. With the `blocking` feature,
 //! `detoxify_sh::blocking::Detoxify` does the same on the calling thread.
 #![forbid(unsafe_code)]
@@ -26,7 +30,9 @@
 pub mod blocking;
 mod client;
 mod config;
+mod device;
 mod error;
+mod keys;
 mod lru;
 mod segments;
 
@@ -36,7 +42,9 @@ pub use client::Detoxify;
 pub use config::{
     BuildError, Builder, CacheOptions, DEFAULT_BASE_URL, DEFAULT_MAX_RETRIES, DEFAULT_TIMEOUT,
 };
-pub use error::{ApiError, Error, ErrorDetail, NetworkError};
+pub use device::DeviceKey;
+pub use error::{ApiError, CallbackError, Error, ErrorDetail, NetworkError};
+pub use keys::{Mode, PublishableKey, PublishableKeyParams};
 pub use segments::MAX_TEXT_LENGTH;
 
 /// This client's version.

@@ -1,14 +1,15 @@
 # DetoxifySh
 
 The Swift client for the [Detoxify API](https://detoxify.sh): toxicity scores for any text, from
-one call. For server-side Swift (Vapor, Hummingbird) and any other Swift 6 code, on macOS 13 and
-later and on Linux. It uses `URLSession` and async/await, and has no dependencies.
+one call. For apps on iOS 16, macOS 13, tvOS 16 and watchOS 9 or later, and for server-side Swift
+(Vapor, Hummingbird) on macOS and Linux. It is Swift 6 code that uses `URLSession` and
+async/await, and has no dependencies.
 
 Add it to your `Package.swift`:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/detoxify-sh/detoxify-clients", from: "1.0.4"),
+    .package(url: "https://github.com/detoxify-sh/detoxify-clients", from: "1.1.0"),
 ],
 targets: [
     .target(name: "App", dependencies: [
@@ -16,6 +17,139 @@ targets: [
     ]),
 ]
 ```
+
+## In an app
+
+Your API key must never be in an app, where anyone who has the app can read it. Your server mints
+a short-lived **publishable key** with it, and the app calls the API directly with that. What the
+publishable key uses counts against your account exactly as your own calls do.
+
+In the app, tell the client how to fetch a key from your server:
+
+```swift
+import DetoxifySh
+
+let detoxify = DetoxifyClient(
+    publishableKey: {
+        // A route of your own, which only your signed-in users can reach.
+        let url = URL(string: "https://app.example.com/detoxify-key")!
+        let (data, _) = try await URLSession.shared.data(from: url)
+        return String(decoding: data, as: UTF8.self)
+    })
+
+let result = try await detoxify.analyze(comment)
+
+if result.scores.toxicity > 0.8 {
+    // ask them to think again
+}
+```
+
+`result.scores` has six probabilities from 0 to 1: `toxicity`, `severeToxicity`, `obscene`,
+`threat`, `insult` and `identityAttack`. Your application chooses the thresholds.
+
+Given a function, the client fetches a key when it first needs one and again when the API says the
+key has expired, then repeats the request. Calls made together share one fetch, and what the
+function throws is thrown by `analyze` unchanged. Given a string
+(`publishableKey: "dtxp_…"`), an expired key is an `.authentication` error
+(`publishable_key_expired`). Keep one client for the life of the app, so it keeps its key and its
+cache.
+
+A client given a publishable key is in **client mode**, on every platform. Given no key, it is in
+client mode on iOS, tvOS, watchOS and visionOS, where the code can only be in an app on someone's
+device, and in **server mode** on macOS and Linux (`Mode.platformDefault`). Naming a mode
+(`mode: .server`, `mode: .client`) always wins; a Mac app that calls without a key names
+`mode: .client`.
+
+On your server, any of the clients mints the key. In Swift (server mode, which is what
+`DetoxifyClient()` is on macOS and Linux):
+
+```swift
+let detoxify = DetoxifyClient() // reads DETOXIFY_API_KEY
+
+// In a route only your signed-in users can reach:
+let publishable = try await detoxify.createPublishableKey(
+    expiresIn: .seconds(600), // default an hour, at most 24 hours
+    allowedOrigins: ["https://app.example.com"], // for keys used from web pages
+    maxUnits: 200, // the most it may use
+    label: session.id // shown beside its usage in the console; no personal data
+)
+
+return publishable.key
+```
+
+In client mode the client protects you from the mistake that matters. It never reads
+`DETOXIFY_API_KEY`, it refuses an API key wherever one is given to it, and it cannot mint. So on
+iOS, tvOS, watchOS and visionOS `DetoxifyClient(apiKey: "dtx_…")` is refused. In
+server mode it refuses a publishable key the same way. Making a client never throws, so a client
+set up in a way it refuses throws from every call instead, before anything is sent: a
+`DetoxifyError` with code `invalid_configuration`.
+
+What each lock does:
+
+- `expiresIn` always applies. Keep it short and let the client fetch a new key.
+- `maxUnits` caps what one key can use.
+- `allowedOrigins` stops other websites using a key meant for your web pages: browsers say which
+  page is calling and a page cannot change that. An app sends no origin, so do not set it on a
+  key for an app.
+- `deviceKey` locks the key to one device, so a copy of it is useless anywhere else.
+
+### Device keys
+
+A device key is a P-256 key pair the device makes. The app sends its server the key's
+`thumbprint`, the server mints a publishable key locked to it, and the client then signs every
+request with the private key (a `DPoP` header). Give the client a function that takes the device
+key, and it makes the key and does the signing itself:
+
+```swift
+import DetoxifySh
+
+let detoxify = DetoxifyClient(
+    publishableKey: { device in
+        // Your server calls createPublishableKey(deviceKey: thumbprintFromTheRequest).
+        var url = URLComponents(string: "https://app.example.com/detoxify-key")!
+        url.queryItems = [URLQueryItem(name: "device", value: device.thumbprint)]
+        let (data, _) = try await URLSession.shared.data(from: url.url!)
+        return String(decoding: data, as: UTF8.self)
+    })
+```
+
+The function is given the same device key every time it is called. That key is held in memory, so
+the app has a new one each time it starts, and asks your server for a publishable key locked to
+it. To keep one device key for good, make it in the Secure Enclave and give it to the client,
+which then passes that one to your function:
+
+```swift
+import CryptoKit
+import DetoxifySh
+
+let detoxify = DetoxifyClient(
+    publishableKey: { device in try await myServer.detoxifyKey(device: device.thumbprint) },
+    deviceKey: DeviceKey(try SecureEnclave.P256.Signing.PrivateKey()))
+```
+
+A private key made in the Secure Enclave cannot be read out, even by your own app. To use the same
+device key the next time the app starts, store the private key's `dataRepresentation` in the
+keychain and load it with `SecureEnclave.P256.Signing.PrivateKey(dataRepresentation:)`. Other ways
+to make a `DeviceKey`:
+
+- `DeviceKey()` makes a key held in memory, new each time the app starts (and the only kind the
+  simulator can make, having no Secure Enclave). It is what the client makes when you give none.
+- `DeviceKey(privateKey)` takes a CryptoKit `P256.Signing.PrivateKey` you made or loaded.
+- `try DeviceKey(publicKey: data) { message in … }` is for a key held elsewhere, such as a `SecKey`
+  in the keychain: the public key as 64 bytes (x then y) or 65 (starting with 4), and a function
+  that signs a message with ES256 and returns the signature as 64 bytes or DER. This is the only
+  form on Linux, which has no CryptoKit; there the client cannot make a device key, so give this
+  one as `deviceKey` beside a function that takes no parameter.
+
+With a `deviceKey` and a string or a function that takes no parameter, the client signs every
+request with that key all the same. With neither a `deviceKey` nor a function that takes one, it
+signs nothing.
+
+A publishable key cannot be revoked alone. Deleting the API key that minted them stops all of them
+within five minutes. The console's Usage page lists each publishable key, what it used and how
+often it was refused.
+
+## On your server
 
 ```swift
 import DetoxifySh
@@ -28,11 +162,10 @@ if result.scores.toxicity > 0.8 {
 }
 ```
 
-`result.scores` has six probabilities from 0 to 1: `toxicity`, `severeToxicity`, `obscene`,
-`threat`, `insult` and `identityAttack`. Your application chooses the thresholds. `AnalyzeResult`
-and `Scores` are `Codable`, with the API's names (`severe_toxicity`, `identity_attack`).
+`AnalyzeResult` and `Scores` are `Codable`, with the API's names (`severe_toxicity`,
+`identity_attack`).
 
-## Vapor
+### Vapor
 
 Make one client when the app starts and keep it; it is `Sendable`, so every request can use it:
 
@@ -59,7 +192,7 @@ Hummingbird is the same: make the client once and call `analyze` from your handl
 
 ```swift
 DetoxifyClient(
-    apiKey: "dtx_…", // default: DETOXIFY_API_KEY; nil calls without a key
+    apiKey: "dtx_…", // left out: DETOXIFY_API_KEY, in server mode; nil calls without a key
     baseURL: URL(string: "https://api.detoxify.sh")!, // the default
     timeout: .seconds(30), // per attempt
     maxRetries: 2,
@@ -69,10 +202,22 @@ DetoxifyClient(
 )
 ```
 
+In an app, the first arguments are these instead (the rest are the same):
+
+```swift
+DetoxifyClient(
+    publishableKey: "dtxp_…", // or a function that fetches one, with or without the device key
+    deviceKey: device // signs each request; see Device keys
+)
+```
+
+Every form also takes `mode:` first. Its default is `.client` with a publishable key and otherwise
+the platform's: `.client` on iOS, tvOS, watchOS and visionOS, `.server` on macOS and Linux.
+
 Get an API key from the [console](https://console.detoxify.sh/keys/). Without one, calls are
-anonymous and limited to a few a day. Leaving `apiKey` out reads `DETOXIFY_API_KEY`; passing `nil`
-sends no key whatever the environment holds. Keep the key on your server: this client is for
-server-side code, not for apps you ship to people's devices.
+anonymous and limited to a few a day. In server mode, leaving `apiKey` out reads
+`DETOXIFY_API_KEY`; passing `nil` sends no key whatever the environment holds. Keep the key on your server. In an app you ship to
+people's devices, use a publishable key instead: see [In an app](#in-an-app).
 
 Cancelling the task that calls `analyze` cancels the call, including any wait before a retry; it
 then throws `CancellationError`.
@@ -103,10 +248,12 @@ sent whole and the API refuses it with an `.invalidRequest` error.
 
 ## Errors
 
-Everything else `analyze` and `analyzeSegments` throw is a `DetoxifyError`, with:
+Everything else `analyze`, `analyzeSegments` and `createPublishableKey` throw is a
+`DetoxifyError` (apart from what your own key function or signing function throws), with:
 
 - `kind`: what sort of problem it is (below);
-- `code`: the API's stable error code;
+- `code`: the API's stable error code, or `invalid_configuration` for a client set up in a way it
+  refuses;
 - `status`: the HTTP status;
 - `message`: for people, and it may change;
 - `details`: per-field problems, on `invalid_request`;
@@ -118,8 +265,9 @@ Branch on `kind` to handle one kind of problem:
 | Kind                  | When                                                                    |
 | --------------------- | ----------------------------------------------------------------------- |
 | `.invalidRequest`     | The text is empty or too long (`invalid_request`, `payload_too_large`). |
-| `.authentication`     | The API key was not accepted.                                           |
-| `.quotaExceeded`      | The free plan's month, or the anonymous day, is used up. See `helpURL`. |
+| `.authentication`     | The key was not accepted, or a publishable key has expired.             |
+| `.permissionDenied`   | A publishable key used from an origin or device it is not locked to.    |
+| `.quotaExceeded`      | The month, the anonymous day or a publishable key's units are used up.  |
 | `.accountSuspended`   | Unpaid usage must be paid first. See `helpURL`.                         |
 | `.rateLimit`          | Too many requests in a short time.                                      |
 | `.serviceUnavailable` | The service could not answer right now.                                 |
@@ -144,7 +292,9 @@ These are retried up to `maxRetries` times:
 - network failures.
 
 The client waits as long as the API asks, up to 60 seconds, or else backs off exponentially from
-half a second. Quota, suspension, key and validation errors are not retried.
+half a second. Quota, suspension, key and validation errors are not retried. An expired
+publishable key is not a retry: with a key function, the client fetches a new key and sends the
+request again at once.
 
 A call the API served, but whose answer was lost on the way back, is charged again when it is
 retried.

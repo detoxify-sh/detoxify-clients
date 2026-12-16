@@ -1,4 +1,11 @@
-import { DetoxifyError, errorFor, NetworkError, type ErrorDetail } from "./errors.js";
+import { deviceProof, type DeviceKey } from "./device.js";
+import {
+  configurationError,
+  DetoxifyError,
+  errorFor,
+  NetworkError,
+  type ErrorDetail,
+} from "./errors.js";
 import { LRUCache, type CacheOptions } from "./lru.js";
 import { segmentsOf } from "./segments.js";
 import { VERSION } from "./version.js";
@@ -19,12 +26,75 @@ export interface AnalyzeResult {
   scores: Scores;
 }
 
+/**
+ * Where the client runs. `server`: on your server, with your API key. `client`: in a browser
+ * or on a device, where an API key must never be, with a publishable key your server minted.
+ */
+export type Mode = "server" | "client";
+
+/**
+ * How a client in client mode gets a publishable key: usually a `fetch` of a route on your
+ * own server that calls `createPublishableKey`. Called before the first request, and again
+ * when the API says the key has expired.
+ */
+export type PublishableKeyProvider = () => string | Promise<string>;
+
+/** A publishable key, as `createPublishableKey` returns it. */
+export interface PublishableKey {
+  /** The key's id, which its usage is listed under. Not a credential. */
+  id: string;
+  /** The key itself (`dtxp_…`): what you send to the browser or device. */
+  key: string;
+  /** When it stops working, ISO 8601. */
+  expiresAt: string;
+  allowedOrigins: string[] | null;
+  deviceKey: string | null;
+  maxUnits: number | null;
+  label: string | null;
+}
+
+export interface CreatePublishableKeyOptions {
+  /** Seconds until the key expires, 60 to 86400. Default 3600. */
+  expiresIn?: number;
+  /**
+   * Origins the key may be used from, such as `https://app.example.com` or
+   * `https://*.example.com`. Browsers enforce this; a program can send any origin, so also
+   * keep the key short-lived or capped.
+   */
+  allowedOrigins?: string[];
+  /** Locks the key to one device: the `thumbprint` of the device key it made. */
+  deviceKey?: string;
+  /** The most units the key may use in its life. */
+  maxUnits?: number;
+  /** Your own name for whoever the key is for, shown beside its usage. No personal data. */
+  label?: string;
+}
+
 export interface DetoxifyOptions {
   /**
-   * Your API key (`dtx_…`). Defaults to the `DETOXIFY_API_KEY` environment variable. With
-   * neither, or with `null`, calls are anonymous and get the small anonymous allowance.
+   * `server` or `client` (see `Mode`). Default: `client` in a browser, in React Native, and
+   * wherever a publishable key or a device key is given; `server` anywhere else. In client
+   * mode the client refuses an API key instead of using one where it could leak. Set it only
+   * to say otherwise.
+   */
+  mode?: Mode;
+  /**
+   * Server mode. Your API key (`dtx_…`). Defaults to the `DETOXIFY_API_KEY` environment
+   * variable. With neither, or with `null`, calls are anonymous and get the small anonymous
+   * allowance.
    */
   apiKey?: string | null;
+  /**
+   * Client mode. A publishable key (`dtxp_…`) from your server, or a function that fetches
+   * one; with a function the client replaces an expired key by itself. With neither, calls
+   * are anonymous.
+   */
+  publishableKey?: string | PublishableKeyProvider | null;
+  /**
+   * Client mode. The device key the publishable key is locked to (`createDeviceKey`); each
+   * request is then signed with it.
+   */
+  deviceKey?: DeviceKey | null;
   /** Defaults to https://api.detoxify.sh. */
   baseUrl?: string;
   /** How long one attempt may take, in milliseconds. Default 30000. */
@@ -66,6 +136,22 @@ const SCORE_FIELDS: readonly (keyof Scores)[] = [
   "identity_attack",
 ];
 
+const API_KEY_PREFIX = "dtx_";
+const PUBLISHABLE_KEY_PREFIX = "dtxp_";
+
+/** Whether this is a web page. */
+const inBrowser = () =>
+  typeof (globalThis as { window?: unknown }).window !== "undefined" &&
+  typeof (globalThis as { document?: unknown }).document !== "undefined";
+
+/**
+ * Whether this is a web page or a React Native app: where the code is on someone else's
+ * device, so client mode is chosen without being asked for.
+ */
+const onDevice = () =>
+  inBrowser() ||
+  (globalThis as { navigator?: { product?: unknown } }).navigator?.product === "ReactNative";
+
 /** Codes that may succeed if the same call is made again. */
 const RETRIED_CODES = new Set([
   "rate_limited",
@@ -95,23 +181,84 @@ const sleepFor = (milliseconds: number) =>
  * served but whose answer was lost on the way back is charged again when retried.
  *
  * Results are cached in memory (see `DetoxifyOptions.cache`); errors never are.
+ *
+ * In a browser or an app, never use your API key. Your server mints a short-lived
+ * publishable key (`createPublishableKey`), and the page uses that:
+ *
+ * ```ts
+ * const detoxify = new Detoxify({
+ *   mode: "client",
+ *   publishableKey: () => fetch("/detoxify-key").then((response) => response.text()),
+ * });
+ * ```
  */
 export class Detoxify {
+  readonly mode: Mode;
   readonly baseUrl: string;
   readonly timeoutMs: number;
   readonly maxRetries: number;
   readonly splitLongTexts: boolean;
   readonly #apiKey: string | null;
+  /** Client mode: the key in use, and how to get another. */
+  #publishableKey: string | null;
+  readonly #provider: PublishableKeyProvider | null;
+  #fetchingKey: Promise<string> | null = null;
+  readonly #deviceKey: DeviceKey | null;
   readonly #fetch: typeof fetch;
   readonly #sleep: (milliseconds: number) => Promise<void>;
   readonly #cache: LRUCache<string, AnalyzeResult> | null;
 
   constructor(options: DetoxifyOptions = {}) {
-    const fromEnvironment = (
-      globalThis as { process?: { env?: Record<string, string | undefined> } }
-    ).process?.env?.DETOXIFY_API_KEY;
+    // Not asked for, it is client mode where nothing else makes sense: with a publishable or
+    // device key, which only client mode takes, and on someone else's device.
+    this.mode =
+      options.mode ??
+      (options.publishableKey || options.deviceKey || onDevice() ? "client" : "server");
 
-    this.#apiKey = options.apiKey === undefined ? fromEnvironment || null : options.apiKey || null;
+    if (this.mode !== "server" && this.mode !== "client") {
+      throw configurationError('mode must be "server" or "client".');
+    }
+
+    if (this.mode === "client") {
+      // The environment is not read at all: a bundler may have inlined a server's variable.
+      if (options.apiKey) {
+        throw configurationError(
+          "An API key must not be used in client mode: anyone using the page or app could read it. " +
+            "Mint a publishable key on your server (createPublishableKey) and pass it as publishableKey.",
+        );
+      }
+
+      const given = options.publishableKey ?? null;
+
+      this.#apiKey = null;
+      this.#provider = typeof given === "function" ? given : null;
+      this.#publishableKey = typeof given === "string" ? checkedPublishableKey(given) : null;
+      this.#deviceKey = options.deviceKey ?? null;
+    } else {
+      const fromEnvironment = (
+        globalThis as { process?: { env?: Record<string, string | undefined> } }
+      ).process?.env?.DETOXIFY_API_KEY;
+
+      this.#apiKey =
+        options.apiKey === undefined ? fromEnvironment || null : options.apiKey || null;
+
+      if (this.#apiKey?.startsWith(PUBLISHABLE_KEY_PREFIX)) {
+        throw configurationError(
+          'A publishable key is for client mode: pass it as publishableKey with mode: "client".',
+        );
+      }
+
+      if (options.publishableKey || options.deviceKey) {
+        throw configurationError(
+          'publishableKey and deviceKey are for client mode: set mode: "client".',
+        );
+      }
+
+      this.#provider = null;
+      this.#publishableKey = null;
+      this.#deviceKey = null;
+    }
+
     this.baseUrl = (options.baseUrl ?? DEFAULT_BASE_URL).replace(/\/+$/, "");
     this.timeoutMs = options.timeoutMs ?? 30_000;
     this.maxRetries = options.maxRetries ?? 2;
@@ -120,6 +267,41 @@ export class Detoxify {
     this.#sleep = options.sleep ?? sleepFor;
     this.#cache =
       options.cache === false || options.cache === null ? null : new LRUCache(options.cache);
+  }
+
+  /**
+   * Server mode. Mints a publishable key for a browser or device to call the API with, so
+   * your API key never leaves your server. Send `key` to the client. Its calls count
+   * against your account exactly as your own do. Minting is free.
+   */
+  async createPublishableKey(
+    options: CreatePublishableKeyOptions = {},
+    callOptions: AnalyzeOptions = {},
+  ): Promise<PublishableKey> {
+    if (this.mode !== "server") {
+      throw configurationError(
+        "A client in client mode cannot mint publishable keys: do it on your server.",
+      );
+    }
+
+    if (!this.#apiKey) {
+      throw configurationError("Minting a publishable key needs your API key.");
+    }
+
+    const body: Record<string, unknown> = {};
+
+    if (options.expiresIn !== undefined) body.expires_in = options.expiresIn;
+    if (options.allowedOrigins !== undefined) body.allowed_origins = options.allowedOrigins;
+    if (options.deviceKey !== undefined) body.device_key = options.deviceKey;
+    if (options.maxUnits !== undefined) body.max_units = options.maxUnits;
+    if (options.label !== undefined) body.label = options.label;
+
+    return this.#call(
+      "/v1/publishable-keys",
+      JSON.stringify(body),
+      readPublishableKey,
+      callOptions,
+    );
   }
 
   /**
@@ -166,16 +348,43 @@ export class Detoxify {
     const cached = this.#cache?.get(text);
 
     if (cached) return copyOf(cached);
-    const body = JSON.stringify({ text });
 
-    for (let retry = 0; ; retry++) {
-      const outcome = await this.#attempt(body, options.signal);
+    const result = await this.#call("/v1/analyze", JSON.stringify({ text }), readResult, options);
 
-      if ("result" in outcome) {
-        this.#cache?.set(text, copyOf(outcome.result));
+    this.#cache?.set(text, copyOf(result));
 
-        return outcome.result;
+    return result;
+  }
+
+  /** One call to the API: its attempts, the waits between them, and one change of key. */
+  async #call<T>(
+    path: string,
+    body: string,
+    read: (json: unknown) => T | null,
+    options: AnalyzeOptions,
+  ): Promise<T> {
+    let refreshed = false;
+
+    for (let retry = 0; ;) {
+      const credential = await this.#credential();
+      const outcome = await this.#attempt(path, body, read, credential, options.signal);
+
+      if ("result" in outcome) return outcome.result;
+
+      // An expired publishable key is not a failure to wait out: get another and send the
+      // request again at once. Once for each call, so a server handing out dead keys ends
+      // in its error, not in a loop.
+      if (
+        outcome.error.code === "publishable_key_expired" &&
+        this.#provider &&
+        credential &&
+        !refreshed
+      ) {
+        refreshed = true;
+        await this.#replaceKey(credential);
+        continue;
       }
+
       if (!outcome.retry || retry >= this.maxRetries) throw outcome.error;
 
       const retryAfter = outcome.error.retryAfter;
@@ -187,14 +396,55 @@ export class Detoxify {
       options.signal?.throwIfAborted();
       await this.#sleep(seconds * 1000);
       options.signal?.throwIfAborted();
+      retry++;
     }
   }
 
-  async #attempt(
+  /** The key to send: the API key, or the publishable key, fetched if there is none yet. */
+  async #credential(): Promise<string | null> {
+    if (this.mode === "server") return this.#apiKey;
+    if (this.#publishableKey || !this.#provider) return this.#publishableKey;
+
+    return this.#fetchKey();
+  }
+
+  /** Fetches a key to replace `stale`, unless a call in flight beside this one already has. */
+  async #replaceKey(stale: string): Promise<void> {
+    if (this.#publishableKey === stale) this.#publishableKey = null;
+    if (!this.#publishableKey) await this.#fetchKey();
+  }
+
+  /** Asks the provider for a key. Calls in flight together share one fetch. */
+  #fetchKey(): Promise<string> {
+    if (this.#fetchingKey) return this.#fetchingKey;
+
+    // Started a tick later, so a provider that throws at once rejects this promise like one
+    // that fails later, and the promise is in place before anything can clear it.
+    const fetching = Promise.resolve()
+      .then(() => this.#provider!())
+      .then((key) => (this.#publishableKey = checkedPublishableKey(key)));
+    const done = () => {
+      if (this.#fetchingKey === fetching) this.#fetchingKey = null;
+    };
+
+    this.#fetchingKey = fetching;
+    // A failed fetch is not kept: the next call asks again.
+    fetching.then(done, done);
+
+    return fetching;
+  }
+
+  async #attempt<T>(
+    path: string,
     body: string,
+    read: (json: unknown) => T | null,
+    credential: string | null,
     signal: AbortSignal | undefined,
-  ): Promise<{ result: AnalyzeResult } | { error: DetoxifyError; retry: boolean }> {
+  ): Promise<{ result: T } | { error: DetoxifyError; retry: boolean }> {
     signal?.throwIfAborted();
+    const url = `${this.baseUrl}${path}`;
+    // Signed before the timer starts: it is ours to do, not the API's to answer.
+    const headers = await this.#headers(url, credential);
     const controller = new AbortController();
     const onAbort = () => controller.abort(signal?.reason);
     let timedOut = false;
@@ -210,9 +460,9 @@ export class Detoxify {
     let text: string;
 
     try {
-      const response = await this.#fetch(`${this.baseUrl}/v1/analyze`, {
+      const response = await this.#fetch(url, {
         method: "POST",
-        headers: this.#headers(),
+        headers,
         body,
         signal: controller.signal,
       });
@@ -241,7 +491,7 @@ export class Detoxify {
     const json = parseJson(text);
 
     if (status === 200) {
-      const result = readResult(json);
+      const result = read(json);
 
       return result ? { result } : { error: unexpected(status, retryAfter), retry: false };
     }
@@ -264,16 +514,70 @@ export class Detoxify {
     };
   }
 
-  #headers(): Record<string, string> {
+  async #headers(url: string, credential: string | null): Promise<Record<string, string>> {
     const runtime = (globalThis as { process?: { version?: string } }).process?.version;
 
     return {
       accept: "application/json",
       "content-type": "application/json",
-      "user-agent": `detoxify-sh-node/${VERSION} (${runtime ? `node/${runtime}` : "javascript"})`,
-      ...(this.#apiKey ? { authorization: `Bearer ${this.#apiKey}` } : {}),
+      // Not from a web page: a browser sends its own, and asking to set it would add a
+      // header the API's cross-origin rules have no need to allow.
+      ...(inBrowser()
+        ? {}
+        : {
+            "user-agent": `detoxify-sh-node/${VERSION} (${runtime ? `node/${runtime}` : "javascript"})`,
+          }),
+      ...(credential ? { authorization: `Bearer ${credential}` } : {}),
+      ...(credential && this.#deviceKey
+        ? {
+            dpop: await deviceProof(this.#deviceKey, {
+              method: "POST",
+              publishableKey: credential,
+              url,
+            }),
+          }
+        : {}),
     };
   }
+}
+
+/** A publishable key as given or fetched, or the reason it cannot be one. */
+function checkedPublishableKey(key: unknown): string {
+  if (typeof key !== "string" || key === "") {
+    throw configurationError("The publishable key must be a string (dtxp_…).");
+  }
+
+  if (key.startsWith(API_KEY_PREFIX)) {
+    throw configurationError(
+      "That is an API key, not a publishable key. An API key must never reach a browser or device: " +
+        "have your server mint a publishable key (createPublishableKey) and send that.",
+    );
+  }
+
+  return key;
+}
+
+function readPublishableKey(json: unknown): PublishableKey | null {
+  if (
+    !isObject(json) ||
+    typeof json.id !== "string" ||
+    typeof json.publishable_key !== "string" ||
+    typeof json.expires_at !== "string"
+  ) {
+    return null;
+  }
+
+  return {
+    id: json.id,
+    key: json.publishable_key,
+    expiresAt: json.expires_at,
+    allowedOrigins: Array.isArray(json.allowed_origins)
+      ? json.allowed_origins.filter((origin): origin is string => typeof origin === "string")
+      : null,
+    deviceKey: typeof json.device_key === "string" ? json.device_key : null,
+    maxUnits: typeof json.max_units === "number" ? json.max_units : null,
+    label: typeof json.label === "string" ? json.label : null,
+  };
 }
 
 function unexpected(status: number, retryAfter: number | null): DetoxifyError {

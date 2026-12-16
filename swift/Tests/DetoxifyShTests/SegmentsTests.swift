@@ -97,7 +97,7 @@ private func units(_ segments: [String]) -> [[UInt16]] { segments.map { Array($0
             return (200, [:], try JSONEncoder().encode(result))
         }
         let client = DetoxifyClient(
-            apiKey: nil,
+            apiKey: .given(nil),
             baseURL: URL(string: "https://\(host)")!,
             timeout: .seconds(5),
             maxRetries: 0,
@@ -143,7 +143,7 @@ private func units(_ segments: [String]) -> [[UInt16]] { segments.map { Array($0
     @Test func stopsAtTheFirstError() async throws {
         let calls = Locked(0)
         let client = DetoxifyClient(
-            apiKey: nil,
+            apiKey: .given(nil),
             baseURL: URL(string: "https://long-error.test")!,
             timeout: .seconds(5),
             maxRetries: 0,

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
@@ -33,6 +34,13 @@ namespace DetoxifySh
         /// the first error is thrown and nothing more is sent.
         /// </summary>
         Task<IReadOnlyList<AnalyzeResult>> AnalyzeSegmentsAsync(string text, CancellationToken cancellationToken = default);
+
+        /// <summary>
+        /// Server mode. Mints a publishable key for an app or a page to call the API with, so your
+        /// API key never leaves your server. Send its <see cref="PublishableKey.Key"/> to the client.
+        /// Its calls count against your account exactly as your own do. Minting is free.
+        /// </summary>
+        Task<PublishableKey> CreatePublishableKeyAsync(PublishableKeyOptions? options = null, CancellationToken cancellationToken = default);
     }
 
     /// <summary>
@@ -53,11 +61,16 @@ namespace DetoxifySh
     ///
     /// Results are kept in memory (see <see cref="DetoxifyOptions.Cache"/>), so analyzing the same
     /// text again neither calls the API nor is charged. Errors are never kept.
+    ///
+    /// In an app on a person's device, never use your API key. Your server mints a short-lived
+    /// publishable key (<see cref="CreatePublishableKeyAsync"/>), and the app uses that: give it a
+    /// <see cref="DetoxifyOptions.PublishableKeyProvider"/>, which also puts the client in
+    /// client mode (<see cref="DetoxifyOptions.Mode"/> is there to say otherwise).
     /// </remarks>
     public sealed class DetoxifyClient : IDetoxifyClient, IDisposable
     {
         /// <summary>This library's version, sent in its User-Agent: the one in the repository's VERSION.</summary>
-        public const string Version = "1.0.4";
+        public const string Version = "1.1.0";
 
         /// <summary>The longest text the API takes in one request, in UTF-16 code units (a string's <c>Length</c>).</summary>
         public const int MaxTextLength = 20_000;
@@ -80,8 +93,13 @@ namespace DetoxifySh
 
         private readonly HttpClient _http;
         private readonly bool _ownsHttp;
+        private readonly DetoxifyMode _mode;
         private readonly string? _apiKey;
+        // Client mode: the publishable key in use and how to get another, and what signs each request.
+        private readonly DetoxifyPublishableKeys _keys;
+        private readonly DeviceKey? _deviceKey;
         private readonly Uri _endpoint;
+        private readonly Uri _publishableKeysEndpoint;
         private readonly TimeSpan _timeout;
         private readonly int _maxRetries;
         private readonly bool _splitLongTexts;
@@ -89,42 +107,103 @@ namespace DetoxifySh
 
         /// <summary>A client with its own connection pool. Dispose it when done, or keep one for the app's life.</summary>
         public DetoxifyClient(DetoxifyOptions? options = null)
-            : this(new HttpClient { Timeout = System.Threading.Timeout.InfiniteTimeSpan }, options ?? new DetoxifyOptions(), null, ownsHttp: true)
+            : this(new HttpClient { Timeout = System.Threading.Timeout.InfiniteTimeSpan }, options ?? new DetoxifyOptions(), null, null, ownsHttp: true)
         {
         }
 
         /// <summary>A client on an <see cref="HttpClient"/> of your own, which it does not dispose.</summary>
         public DetoxifyClient(HttpClient httpClient, DetoxifyOptions options)
-            : this(httpClient, options, null, ownsHttp: false)
+            : this(httpClient, options, null, null, ownsHttp: false)
         {
         }
 
         /// <summary>A client of <c>IHttpClientFactory</c> with a cache of its own.</summary>
         public DetoxifyClient(HttpClient httpClient, IOptions<DetoxifyOptions> options)
-            : this(httpClient, options.Value, null, ownsHttp: false)
+            : this(httpClient, options.Value, null, null, ownsHttp: false)
+        {
+        }
+
+        /// <summary>A client of <c>IHttpClientFactory</c> that shares a cache, with publishable keys of its own.</summary>
+        public DetoxifyClient(HttpClient httpClient, IOptions<DetoxifyOptions> options, DetoxifyResultCache cache)
+            : this(httpClient, options.Value, cache ?? throw new ArgumentNullException(nameof(cache)), null, ownsHttp: false)
         {
         }
 
         /// <summary>
         /// The constructor <c>AddDetoxify</c> uses, through <c>IHttpClientFactory</c>. The factory makes a
-        /// client per use, so the cache is a singleton they share.
+        /// client per use, so the cache is a singleton they share, and so is the publishable key
+        /// a client in client mode has fetched.
         /// </summary>
         [ActivatorUtilitiesConstructor]
-        public DetoxifyClient(HttpClient httpClient, IOptions<DetoxifyOptions> options, DetoxifyResultCache cache)
-            : this(httpClient, options.Value, cache ?? throw new ArgumentNullException(nameof(cache)), ownsHttp: false)
+        public DetoxifyClient(HttpClient httpClient, IOptions<DetoxifyOptions> options, DetoxifyResultCache cache, DetoxifyPublishableKeys publishableKeys)
+            : this(
+                httpClient,
+                options.Value,
+                cache ?? throw new ArgumentNullException(nameof(cache)),
+                publishableKeys ?? throw new ArgumentNullException(nameof(publishableKeys)),
+                ownsHttp: false)
         {
         }
 
-        private DetoxifyClient(HttpClient httpClient, DetoxifyOptions options, DetoxifyResultCache? cache, bool ownsHttp)
+        private DetoxifyClient(HttpClient httpClient, DetoxifyOptions options, DetoxifyResultCache? cache, DetoxifyPublishableKeys? keys, bool ownsHttp)
         {
             _http = httpClient ?? throw new ArgumentNullException(nameof(httpClient));
             _ownsHttp = ownsHttp;
-            _apiKey = string.IsNullOrEmpty(options.ApiKey) ? null : options.ApiKey;
-            _endpoint = new Uri(options.BaseUrl.TrimEnd('/') + "/v1/analyze");
-            _timeout = options.Timeout;
-            _maxRetries = options.MaxRetries;
-            _splitLongTexts = options.SplitLongTexts;
-            _cache = cache ?? new DetoxifyResultCache(options.Cache);
+            try
+            {
+                _mode = options.ResolvedMode;
+                _apiKey = CheckedApiKey(options);
+                _keys = keys ?? new DetoxifyPublishableKeys(options);
+                _deviceKey = options.DeviceKey;
+                var baseUrl = options.BaseUrl.TrimEnd('/');
+                _endpoint = new Uri(baseUrl + "/v1/analyze");
+                _publishableKeysEndpoint = new Uri(baseUrl + "/v1/publishable-keys");
+                _timeout = options.Timeout;
+                _maxRetries = options.MaxRetries;
+                _splitLongTexts = options.SplitLongTexts;
+                _cache = cache ?? new DetoxifyResultCache(options.Cache);
+            }
+            catch
+            {
+                // Settings this client refuses leave nothing behind, its own connection pool included.
+                if (ownsHttp) httpClient.Dispose();
+                throw;
+            }
+        }
+
+        // The API key these settings give, or the reason they are refused. No message names a key.
+        private static string? CheckedApiKey(DetoxifyOptions options)
+        {
+            var mode = options.ResolvedMode;
+            if (mode != DetoxifyMode.Server && mode != DetoxifyMode.Client)
+            {
+                throw DetoxifyException.Configuration("Mode must be DetoxifyMode.Server or DetoxifyMode.Client.");
+            }
+
+            // In client mode this reads only what was set: the options never look at the environment there.
+            var apiKey = string.IsNullOrEmpty(options.ApiKey) ? null : options.ApiKey;
+            if (mode == DetoxifyMode.Client)
+            {
+                if (apiKey is not null)
+                {
+                    throw DetoxifyException.Configuration(
+                        "An API key must not be used in client mode: anyone using the app could read it. "
+                        + "Mint a publishable key on your server (CreatePublishableKeyAsync) and give it as PublishableKey.");
+                }
+                return null;
+            }
+
+            if (apiKey is not null && apiKey.StartsWith(DetoxifyPublishableKeys.PublishableKeyPrefix, StringComparison.Ordinal))
+            {
+                throw DetoxifyException.Configuration(
+                    "A publishable key is for client mode: give it as PublishableKey, not as ApiKey.");
+            }
+            if (!string.IsNullOrEmpty(options.PublishableKey) || options.PublishableKeyProvider is not null || options.DeviceKey is not null)
+            {
+                throw DetoxifyException.Configuration(
+                    "PublishableKey, PublishableKeyProvider and DeviceKey are for client mode: do not set Mode = DetoxifyMode.Server with them.");
+            }
+            return apiKey;
         }
 
         /// <summary>How to wait before a retry. Replaced in tests so that no real time passes.</summary>
@@ -132,6 +211,9 @@ namespace DetoxifySh
 
         /// <summary>The address calls go to.</summary>
         public Uri Endpoint => _endpoint;
+
+        /// <summary>Whether this client runs on your server or on a person's device.</summary>
+        public DetoxifyMode Mode => _mode;
 
         /// <inheritdoc />
         public override string ToString() => $"DetoxifyClient {{ Endpoint = {_endpoint} }}";
@@ -169,43 +251,102 @@ namespace DetoxifySh
             return results;
         }
 
-        // One request's worth of text: from the cache, or from the API with retries.
+        /// <inheritdoc />
+        public async Task<PublishableKey> CreatePublishableKeyAsync(PublishableKeyOptions? options = null, CancellationToken cancellationToken = default)
+        {
+            if (_mode != DetoxifyMode.Server)
+            {
+                throw DetoxifyException.Configuration("A client in client mode cannot mint publishable keys: do it on your server.");
+            }
+            if (_apiKey is null)
+            {
+                throw DetoxifyException.Configuration("Minting a publishable key needs your API key.");
+            }
+
+            // Only what was asked for is sent, so the API's own defaults apply to the rest.
+            using var stream = new MemoryStream();
+            using (var writer = new Utf8JsonWriter(stream))
+            {
+                writer.WriteStartObject();
+                if (options?.ExpiresIn is TimeSpan expiresIn) writer.WriteNumber("expires_in", (long)Math.Ceiling(expiresIn.TotalSeconds));
+                if (options?.AllowedOrigins is { } origins)
+                {
+                    writer.WriteStartArray("allowed_origins");
+                    foreach (var origin in origins) writer.WriteStringValue(origin);
+                    writer.WriteEndArray();
+                }
+                if (options?.DeviceKey is { } deviceKey) writer.WriteString("device_key", deviceKey);
+                if (options?.MaxUnits is long maxUnits) writer.WriteNumber("max_units", maxUnits);
+                if (options?.Label is { } label) writer.WriteString("label", label);
+                writer.WriteEndObject();
+            }
+            return await CallAsync(_publishableKeysEndpoint, Encoding.UTF8.GetString(stream.ToArray()), ReadPublishableKey, cancellationToken).ConfigureAwait(false);
+        }
+
+        // One request's worth of text: from the cache, or from the API.
         private async Task<AnalyzeResult> AnalyzeOneAsync(string text, CancellationToken cancellationToken)
         {
             if (_cache.Get(text) is { } cached) return cached;
             var body = JsonSerializer.Serialize(new Dictionary<string, string> { ["text"] = text });
+            var result = await CallAsync(_endpoint, body, ReadResult, cancellationToken).ConfigureAwait(false);
+            _cache.Set(text, result);
+            return result;
+        }
 
-            for (var retry = 0; ; retry++)
+        // One call to the API: its attempts, the waits between them, and one change of key.
+        private async Task<T> CallAsync<T>(Uri url, string body, Func<JsonElement?, T?> read, CancellationToken cancellationToken)
+            where T : class
+        {
+            var refreshed = false;
+            for (var retry = 0; ;)
             {
-                var (result, error, retried) = await AttemptAsync(body, cancellationToken).ConfigureAwait(false);
-                if (result is not null)
+                var credential = _mode == DetoxifyMode.Server ? _apiKey : await _keys.GetAsync(cancellationToken).ConfigureAwait(false);
+                var (result, error, retried) = await AttemptAsync(url, body, read, credential, cancellationToken).ConfigureAwait(false);
+                if (result is not null) return result;
+
+                // An expired publishable key is not a failure to wait out: get another and send the
+                // request again at once. Once for each call, so a server handing out dead keys ends
+                // in its error, not in a loop.
+                if (error!.Code == "publishable_key_expired" && _mode == DetoxifyMode.Client && _keys.CanRefresh && credential is not null && !refreshed)
                 {
-                    _cache.Set(text, result);
-                    return result;
+                    refreshed = true;
+                    await _keys.ReplaceAsync(credential, cancellationToken).ConfigureAwait(false);
+                    continue;
                 }
-                if (!retried || retry >= _maxRetries) throw error!;
-                await Delay(WaitBefore(error!, retry), cancellationToken).ConfigureAwait(false);
+
+                if (!retried || retry >= _maxRetries) throw error;
+                await Delay(WaitBefore(error, retry), cancellationToken).ConfigureAwait(false);
+                retry++;
             }
         }
 
-        private async Task<(AnalyzeResult? Result, DetoxifyException? Error, bool Retry)> AttemptAsync(
-            string body, CancellationToken cancellationToken)
+        private async Task<(T? Result, DetoxifyException? Error, bool Retry)> AttemptAsync<T>(
+            Uri url, string body, Func<JsonElement?, T?> read, string? credential, CancellationToken cancellationToken)
+            where T : class
         {
-            using var attempt = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            attempt.CancelAfter(_timeout);
-            using var request = new HttpRequestMessage(HttpMethod.Post, _endpoint)
+            using var request = new HttpRequestMessage(HttpMethod.Post, url)
             {
                 Content = new StringContent(body, Encoding.UTF8, "application/json"),
             };
             request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
             request.Headers.TryAddWithoutValidation("User-Agent", $"detoxify-sh-dotnet/{Version} (dotnet/{Environment.Version})");
-            if (_apiKey is not null) request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _apiKey);
+            if (credential is not null) request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", credential);
+
+            // A proof is good for one request, so every attempt signs its own. Signed before the
+            // timer starts: it is ours to do, not the API's to answer.
+            if (credential is not null && _deviceKey is not null && _mode == DetoxifyMode.Client)
+            {
+                request.Headers.TryAddWithoutValidation("DPoP", _deviceKey.Proof("POST", url, credential));
+            }
+
+            using var attempt = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            attempt.CancelAfter(_timeout);
 
             try
             {
                 using var response = await _http.SendAsync(request, attempt.Token).ConfigureAwait(false);
                 var content = await response.Content.ReadAsByteArrayAsync().ConfigureAwait(false);
-                return Interpret((int)response.StatusCode, RetryAfterOf(response), content);
+                return Interpret((int)response.StatusCode, RetryAfterOf(response), content, read);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -238,7 +379,8 @@ namespace DetoxifySh
         }
 
         // What one response means: the result, or the error and whether to retry it.
-        internal static (AnalyzeResult? Result, DetoxifyException? Error, bool Retry) Interpret(int status, int? retryAfter, byte[] content)
+        private static (T? Result, DetoxifyException? Error, bool Retry) Interpret<T>(int status, int? retryAfter, byte[] content, Func<JsonElement?, T?> read)
+            where T : class
         {
             JsonElement? json = null;
             try
@@ -252,7 +394,7 @@ namespace DetoxifySh
 
             if (status == 200)
             {
-                var result = ReadResult(json);
+                var result = read(json);
                 return result is not null ? (result, null, false) : (null, Unexpected(status, retryAfter), false);
             }
 
@@ -296,7 +438,11 @@ namespace DetoxifySh
                 case "payload_too_large":
                     return new InvalidRequestException(message, code, status, details, helpUrl, retryAfter);
                 case "unauthorized":
+                case "publishable_key_expired":
                     return new AuthenticationException(message, code, status, details, helpUrl, retryAfter);
+                case "key_not_allowed":
+                    return new PermissionDeniedException(message, code, status, details, helpUrl, retryAfter);
+                case "publishable_key_exhausted":
                 case "quota_exceeded":
                 case "anonymous_quota_exceeded":
                     return new QuotaExceededException(message, code, status, details, helpUrl, retryAfter);
@@ -332,6 +478,29 @@ namespace DetoxifySh
                 values[i] = value.GetDouble();
             }
             return new AnalyzeResult(model.GetString()!, new Scores(values[0], values[1], values[2], values[3], values[4], values[5]));
+        }
+
+        private static PublishableKey? ReadPublishableKey(JsonElement? json)
+        {
+            if (json is not JsonElement root
+                || root.ValueKind != JsonValueKind.Object
+                || !root.TryGetProperty("id", out var id) || id.ValueKind != JsonValueKind.String
+                || !root.TryGetProperty("publishable_key", out var key) || key.ValueKind != JsonValueKind.String
+                || !root.TryGetProperty("expires_at", out var expiresAt) || expiresAt.ValueKind != JsonValueKind.String)
+            {
+                return null;
+            }
+
+            // What the API left unset, or wrote in a form not expected here, is null.
+            string? Text(string name) =>
+                root.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
+            var origins = root.TryGetProperty("allowed_origins", out var list) && list.ValueKind == JsonValueKind.Array
+                ? list.EnumerateArray().Where(origin => origin.ValueKind == JsonValueKind.String).Select(origin => origin.GetString()!).ToList()
+                : null;
+            var maxUnits = root.TryGetProperty("max_units", out var units) && units.ValueKind == JsonValueKind.Number && units.TryGetInt64(out var whole)
+                ? whole
+                : (long?)null;
+            return new PublishableKey(id.GetString()!, key.GetString()!, expiresAt.GetString()!, origins, Text("device_key"), maxUnits, Text("label"));
         }
 
         private static DetoxifyException Unexpected(int status, int? retryAfter) =>

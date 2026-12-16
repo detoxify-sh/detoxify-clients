@@ -6,12 +6,18 @@ use std::time::Duration;
 
 use reqwest::header::RETRY_AFTER;
 
-use crate::config::{BuildError, Builder, Outcome, Settings};
+use serde::de::DeserializeOwned;
+
+use crate::config::{BuildError, Builder, Credential, Outcome, Settings};
+use crate::error::BoxError;
+use crate::keys::MintedKey;
 use crate::segments::worst_of;
-use crate::{AnalyzeResult, Error};
+use crate::{AnalyzeResult, Error, PublishableKey, PublishableKeyParams};
 
 pub(crate) type Sleep =
     Arc<dyn Fn(Duration) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+pub(crate) type KeyFn =
+    Arc<dyn Fn() -> Pin<Box<dyn Future<Output = Result<String, BoxError>> + Send>> + Send + Sync>;
 
 /// The Detoxify API.
 ///
@@ -32,6 +38,19 @@ pub(crate) type Sleep =
 /// Results are cached in memory (see [`CacheOptions`](crate::CacheOptions)); errors never are.
 /// Cloning is cheap, and clones share one connection pool and one cache, so build one client
 /// and clone it into each task or handler.
+///
+/// In an app on someone's device, never use your API key. Your server mints a short-lived
+/// publishable key ([`Detoxify::create_publishable_key`]), and the app uses that:
+///
+/// ```no_run
+/// use detoxify_sh::Detoxify;
+///
+/// # async fn key_from_my_server() -> Result<String, std::io::Error> { Ok(String::new()) }
+/// let detoxify = Detoxify::builder()
+///     .publishable_key_fn(key_from_my_server)
+///     .build()?;
+/// # Ok::<(), detoxify_sh::BuildError>(())
+/// ```
 #[derive(Clone)]
 pub struct Detoxify {
     inner: Arc<Inner>,
@@ -41,6 +60,9 @@ struct Inner {
     settings: Settings,
     http: reqwest::Client,
     sleep: Sleep,
+    key_fn: Option<KeyFn>,
+    /// Held while a publishable key is fetched, so calls in flight together share one fetch.
+    fetching_key: tokio::sync::Mutex<()>,
 }
 
 impl Detoxify {
@@ -75,6 +97,41 @@ impl Detoxify {
         &self.inner.settings.base_url
     }
 
+    /// Server mode. Mints a publishable key for an app or a browser to call the API with, so
+    /// your API key never leaves your server. Send its `key` to the client. Its calls count
+    /// against your account exactly as your own do. Minting is free, is retried like any call
+    /// and is never cached.
+    ///
+    /// ```no_run
+    /// # async fn run(detoxify: detoxify_sh::Detoxify) -> Result<(), detoxify_sh::Error> {
+    /// use detoxify_sh::PublishableKeyParams;
+    ///
+    /// let minted = detoxify
+    ///     .create_publishable_key(PublishableKeyParams {
+    ///         expires_in: Some(600),
+    ///         max_units: Some(200),
+    ///         ..Default::default()
+    ///     })
+    ///     .await?;
+    ///
+    /// println!("{}", minted.key);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn create_publishable_key(
+        &self,
+        params: PublishableKeyParams,
+    ) -> Result<PublishableKey, Error> {
+        let settings = &self.inner.settings;
+
+        settings.may_mint()?;
+        let body = serde_json::to_vec(&params).expect("the params always serialize");
+
+        self.call::<MintedKey>(&settings.mint_url, body)
+            .await
+            .map(Into::into)
+    }
+
     /// Scores one piece of text. The API says whether it is empty ([`Error::InvalidRequest`]).
     ///
     /// A text too long for one request ([`MAX_TEXT_LENGTH`](crate::MAX_TEXT_LENGTH)) is sent
@@ -100,24 +157,42 @@ impl Detoxify {
         Ok(results)
     }
 
-    /// One request's worth of text: from the cache, or from the API with retries.
+    /// One request's worth of text: from the cache, or from the API.
     async fn analyze_one(&self, text: &str) -> Result<AnalyzeResult, Error> {
-        let Inner {
-            settings,
-            http,
-            sleep,
-        } = &*self.inner;
+        let settings = &self.inner.settings;
 
         if let Some(result) = settings.cached(text) {
             return Ok(result);
         }
-        let body = Settings::body(text);
+        let result = self.call(&settings.url, Settings::body(text)).await?;
 
+        settings.store(text, &result);
+
+        Ok(result)
+    }
+
+    /// One call to the API: its attempts, the waits between them, and one change of key.
+    async fn call<T: DeserializeOwned>(
+        &self,
+        url: &reqwest::Url,
+        body: Vec<u8>,
+    ) -> Result<T, Error> {
+        let Inner {
+            settings,
+            http,
+            sleep,
+            key_fn,
+            ..
+        } = &*self.inner;
         let mut retry = 0;
+        let mut refreshed = false;
 
         loop {
+            let credential = self.credential().await?;
+            let headers = settings.headers(credential.as_deref())?;
             let outcome = match http
-                .post(settings.url.clone())
+                .post(url.clone())
+                .headers(headers)
                 .body(body.clone())
                 .send()
                 .await
@@ -134,18 +209,50 @@ impl Detoxify {
                 }
             };
 
-            match outcome {
-                Outcome::Done(result) => {
-                    settings.store(text, &result);
-                    return Ok(result);
+            match (outcome, credential) {
+                (Outcome::Done(result), _) => return Ok(result),
+                // An expired publishable key is not a failure to wait out: drop it, so the
+                // next turn fetches another and sends the request again at once. Once for
+                // each call, so a server handing out dead keys ends in its error, not a loop.
+                (Outcome::Failed { error, .. }, Some(stale))
+                    if error.code() == Some("publishable_key_expired")
+                        && key_fn.is_some()
+                        && !refreshed =>
+                {
+                    refreshed = true;
+                    settings.forget_publishable_key(&stale);
                 }
-                Outcome::Failed { error, retry: true } if retry < settings.max_retries => {
+                (Outcome::Failed { error, retry: true }, _) if retry < settings.max_retries => {
                     sleep(Settings::delay(&error, retry)).await;
                     retry += 1;
                 }
-                Outcome::Failed { error, .. } => return Err(error),
+                (Outcome::Failed { error, .. }, _) => return Err(error),
             }
         }
+    }
+
+    /// The publishable key to send, fetched if there is a way to and none is in use. `None`
+    /// in server mode, where the API key is among the headers every request carries.
+    async fn credential(&self) -> Result<Option<Arc<Credential>>, Error> {
+        let Inner {
+            settings,
+            key_fn,
+            fetching_key,
+            ..
+        } = &*self.inner;
+        let (None, Some(key_fn)) = (settings.publishable_key(), key_fn) else {
+            return Ok(settings.publishable_key());
+        };
+        // Calls that need a key together wait here, and all but the first find the key the
+        // first one fetched. A fetch that fails keeps nothing, so the next call asks again.
+        let _fetching = fetching_key.lock().await;
+
+        if let Some(fetched) = settings.publishable_key() {
+            return Ok(Some(fetched));
+        }
+        let key = key_fn().await.map_err(Error::callback)?;
+
+        settings.keep_publishable_key(&key).map(Some)
     }
 }
 
@@ -183,8 +290,29 @@ impl Builder<Detoxify> {
                 settings,
                 http,
                 sleep,
+                key_fn: self.key_fn,
+                fetching_key: tokio::sync::Mutex::new(()),
             }),
         })
+    }
+
+    /// Client mode. How to fetch a publishable key: usually a request to a route on your own
+    /// server that calls [`Detoxify::create_publishable_key`]. It is called before the first
+    /// request that needs a key, and again when the API says the key has expired; the request
+    /// is then sent again with the new key. Calls in flight together share one fetch. An
+    /// error it returns is the call's error ([`Error::Callback`]), and is not remembered.
+    pub fn publishable_key_fn<F, Fut, E>(mut self, fetch: F) -> Self
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<String, E>> + Send + 'static,
+        E: Into<BoxError>,
+    {
+        self.key_fn = Some(Arc::new(move || {
+            let fetching = fetch();
+
+            Box::pin(async move { fetching.await.map_err(Into::into) })
+        }));
+        self
     }
 
     /// How to wait before a retry. For tests; the default is `tokio::time::sleep`.

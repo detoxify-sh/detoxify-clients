@@ -30,7 +30,7 @@ new Client(
     baseUrl: 'https://api.detoxify.sh', // the default
     timeout: 30.0, // seconds, per attempt
     maxRetries: 2,
-    cache: new CacheOptions(maxSize: 1000, maxAge: 6 * 60 * 60), // the default; false turns it off
+    cache: new CacheOptions(maxSize: 1000, maxAge: 6 * 60 * 60), // the default; false turns it off; or a store
     splitLongTexts: true, // the default; see Long texts
     publishableKey: null, // client mode: a publishable key, or a Closure that fetches one
     mode: null, // 'server' or 'client'; default: 'client' with a publishableKey, else 'server'
@@ -195,3 +195,107 @@ PHP-FPM, or for a worker's life under a long-running server such as RoadRunner, 
 Swoole. Keep one client and reuse it. A request's text can be up to 20,000 characters, so at the
 default size the cache holds a few tens of megabytes at most. Turn it off with `cache: false` (or
 `null`, or `maxSize: 0`).
+
+### A shared cache: Redis, PostgreSQL, MariaDB and others
+
+Memory is per process, and under PHP-FPM a process's memory lasts one request. To share results
+between requests, processes or servers, give `cache` a store. The client then keeps results
+there, in place of memory. You pass a connection you already have; this package depends on no
+driver.
+
+```php
+use DetoxifySh\Cache\RedisStore;
+use DetoxifySh\Client;
+
+$redis = new Redis();
+$redis->connect('127.0.0.1', 6379, 0.25); // seconds to connect
+$redis->setOption(Redis::OPT_READ_TIMEOUT, 0.25); // seconds to answer
+
+$detoxify = new Client(cache: new RedisStore($redis));
+```
+
+`RedisStore` takes the phpredis extension's `Redis` or `RedisCluster`, or a `Predis\Client`, so
+it works with Redis, Valkey, KeyDB and Dragonfly.
+
+```php
+use DetoxifySh\Cache\SqlStore;
+
+$pdo = new PDO('pgsql:host=localhost;dbname=app', 'app', $password);
+$cache = new SqlStore($pdo, SqlStore::POSTGRES); // or SqlStore::MYSQL (MariaDB too), SqlStore::SQLITE
+
+$cache->createTable(); // once; or put SqlStore::statements(SqlStore::POSTGRES)['createTable'] in a migration
+$detoxify = new Client(cache: $cache);
+```
+
+`SqlStore` takes a `PDO` connection. It uses one table, `detoxify_cache` (`table:` names
+another), and never creates it unasked. Rows past their time are never read; call
+`$cache->purgeExpired()` from a scheduled job to delete them.
+
+Your framework's own cache works too, if it is a PSR-16 cache (`Psr\SimpleCache\CacheInterface`:
+Symfony's `Psr16Cache`, Laravel's `Cache::store()`):
+
+```php
+use DetoxifySh\Cache\Psr16Store;
+
+$detoxify = new Client(cache: new Psr16Store($cache));
+```
+
+What a store holds:
+
+- **The key is a hash, never the text**: `detoxify:v1:` and the SHA-256 of the API's address
+  and the text. The value is the scores as JSON.
+- **Every Detoxify client uses the same keys and values**, so services in different languages
+  share one store. `Psr16Store` is the exception: PSR-16 does not allow `:` in a key, so its
+  keys are `detoxify.v1.` and the hash (76 characters), and your cache may add a prefix of its
+  own.
+- **A result is kept six hours** from when it was fetched. `ttlSeconds:` on any store changes
+  that.
+
+A store never fails a call. If a read throws, the client calls the API; if a write throws, the
+result is not kept. Pass `onCacheError` to hear of it:
+
+```php
+$detoxify = new Client(
+    cache: new RedisStore($redis),
+    cacheTimeout: 0.1, // seconds; default 0.25
+    onCacheError: fn (Throwable $error, string $operation) => error_log("detoxify cache $operation: {$error->getMessage()}"),
+);
+```
+
+**The time limit works differently in PHP.** PHP cannot abandon a call that is waiting on a
+socket, so the client cannot cut a slow store short. Give your connection its own timeout, and
+a store that hangs then throws, which is a miss:
+
+- phpredis: the connect timeout, and `Redis::OPT_READ_TIMEOUT`, as above.
+- Predis: the `timeout` and `read_write_timeout` connection parameters.
+- PostgreSQL: `$pdo->exec("SET statement_timeout = '250ms'")`.
+- MariaDB: `$pdo->exec('SET max_statement_time = 0.25')`. MySQL has no limit for writes.
+- SQLite: `$pdo->setAttribute(PDO::ATTR_TIMEOUT, 1)`, whole seconds to wait for a lock.
+- `PDO::ATTR_TIMEOUT` for PostgreSQL and MariaDB limits connecting only.
+
+`cacheTimeout` is what the client itself can do: a read or write that took longer is reported
+to `onCacheError`, so you learn that your store is slow. By then it has answered, and what it
+answered is used.
+
+Anything else is two methods:
+
+```php
+use DetoxifySh\CacheStore;
+
+final class MemcachedStore implements CacheStore
+{
+    public function __construct(private Memcached $memcached) {}
+
+    public function get(string $key): ?string
+    {
+        $value = $this->memcached->get($key);
+
+        return is_string($value) ? $value : null;
+    }
+
+    public function set(string $key, string $value, int $ttlSeconds): void
+    {
+        $this->memcached->set($key, $value, $ttlSeconds);
+    }
+}
+```

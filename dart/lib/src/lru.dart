@@ -1,27 +1,6 @@
-/// How `Detoxify` keeps the results of recent calls.
-///
-/// The default keeps 1,000 results, each for six hours from when it was fetched. Pass
-/// `cache: null` to `Detoxify` (or `maxSize: 0`) to turn it off.
-final class CacheOptions {
-  const CacheOptions({
-    this.maxSize = defaultCacheMaxSize,
-    this.maxAge = defaultCacheMaxAge,
-    this.now,
-  });
+import 'store.dart';
 
-  /// How many results to keep; the least recently used goes first. 0 keeps none.
-  final int maxSize;
-
-  /// How long a result is kept after it was fetched, however often it is read. Null keeps it
-  /// until it is evicted.
-  final Duration? maxAge;
-
-  /// A monotonic clock. For tests; the default is a `Stopwatch` started with the cache.
-  final Duration Function()? now;
-}
-
-const defaultCacheMaxSize = 1000;
-const defaultCacheMaxAge = Duration(hours: 6);
+export 'store.dart' show CacheOptions, defaultCacheMaxAge, defaultCacheMaxSize;
 
 /// A least-recently-used cache with an optional time to live, kept in a `LinkedHashMap` (Dart's
 /// default `Map`), whose iteration order is insertion order: re-inserting a key on every read

@@ -35,7 +35,8 @@ pub(crate) type KeyFn =
 /// network failures) are retried, waiting as the API asks or backing off. A call the API
 /// served but whose answer was lost on the way back is charged again when retried.
 ///
-/// Results are cached in memory (see [`CacheOptions`](crate::CacheOptions)); errors never are.
+/// Results are cached in memory (see [`CacheOptions`](crate::CacheOptions)), or in a store
+/// you give ([`CacheStore`](crate::CacheStore)); errors never are.
 /// Cloning is cheap, and clones share one connection pool and one cache, so build one client
 /// and clone it into each task or handler.
 ///
@@ -161,6 +162,18 @@ impl Detoxify {
     async fn analyze_one(&self, text: &str) -> Result<AnalyzeResult, Error> {
         let settings = &self.inner.settings;
 
+        if let Some(shared) = &settings.shared {
+            let key = settings.store_key(text);
+
+            if let Some(result) = shared.get(&key).await {
+                return Ok(result);
+            }
+            let result = self.call(&settings.url, Settings::body(text)).await?;
+
+            shared.set(&key, &result).await;
+
+            return Ok(result);
+        }
         if let Some(result) = settings.cached(text) {
             return Ok(result);
         }

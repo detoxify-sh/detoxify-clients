@@ -56,6 +56,8 @@ Keep one client for the life of the app rather than one per call.
 - `MaxRetries`: default 2.
 - `Cache`: `MaxSize`, default 1000, and `MaxAge`, default six hours (`"06:00:00"`). Null, or a
   `MaxSize` of 0, turns it off.
+- `CacheStore`: keeps results in Redis or a database in place of memory; see A shared cache.
+  `CacheTimeout` (default 250 ms) and `OnCacheError` go with it.
 - `SplitLongTexts`: default true; see Long texts.
 
 Get an API key from the [console](https://console.detoxify.sh/keys/). Without one, calls are
@@ -225,3 +227,99 @@ With `AddDetoxify`, every client the container makes shares one cache, a singlet
 `DetoxifyResultCache`. A client made with `new` has its own, so keep that client for the life of
 the app. The cache is safe to share between threads. A request's text can be up to 20,000 characters, so
 at the default size the cache holds a few tens of megabytes at most.
+
+## A shared cache: Redis, PostgreSQL, MariaDB and others
+
+Memory is per process. To share results between processes or servers, set `CacheStore`. The
+client then keeps results there, in place of memory. You pass a connection you already have;
+this package depends on no driver.
+
+With [StackExchange.Redis](https://www.nuget.org/packages/StackExchange.Redis):
+
+```csharp
+using DetoxifySh;
+using StackExchange.Redis;
+
+var redis = await ConnectionMultiplexer.ConnectAsync(builder.Configuration["Redis"]!);
+var db = redis.GetDatabase();
+
+builder.Services.AddDetoxify(options => options.CacheStore = new DetoxifyRedisStore(
+    async key => await db.StringGetAsync(key),
+    (key, value, timeToLive) => db.StringSetAsync(key, value, timeToLive)));
+```
+
+`DetoxifyRedisStore` takes the two calls, `GET` and `SET` with an expiry, so it works with any
+Redis client, and with Redis, Valkey, KeyDB and Dragonfly.
+
+With a database, through ADO.NET and the driver you already use (Npgsql, MySqlConnector,
+Microsoft.Data.Sqlite):
+
+```csharp
+using DetoxifySh;
+using Npgsql;
+
+var dataSource = NpgsqlDataSource.Create(builder.Configuration.GetConnectionString("Database")!);
+var cache = new DetoxifySqlStore(dataSource, DetoxifySqlDialect.Postgres); // or MySql (MariaDB too), Sqlite
+
+await cache.CreateTableAsync(); // once; or put cache.Statements.CreateTable in a migration
+builder.Services.AddDetoxify(options => options.CacheStore = cache);
+```
+
+`DetoxifySqlStore` takes a `DbDataSource` (.NET 7 and later), or a function that gives a new
+connection, such as `() => new NpgsqlConnection(connectionString)`. It opens the connection for
+each call and disposes it, which returns it to the driver's pool. It uses one table,
+`detoxify_cache` (the `table` argument names another), and never creates it unasked. Rows past
+their time are never read; call `cache.PurgeExpiredAsync()` from a scheduled job to delete them.
+
+A client made with `new` takes the same option: `new DetoxifyClient(new DetoxifyOptions { CacheStore = cache })`.
+With `AddDetoxify` you can also register the store as a service, when making it needs the
+container; `CacheStore` wins if both are given:
+
+```csharp
+builder.Services.AddSingleton<IDetoxifyCacheStore>(provider =>
+    new DetoxifySqlStore(provider.GetRequiredService<NpgsqlDataSource>(), DetoxifySqlDialect.Postgres));
+builder.Services.AddDetoxify();
+```
+
+What a store holds:
+
+- **The key is a hash, never the text**: `detoxify:v1:` and the SHA-256 of the API's address
+  and the text. The value is the scores as JSON.
+- **Every Detoxify client uses the same keys and values**, so services in different languages
+  share one store.
+- **A result is kept six hours** from when it was fetched. The `timeToLive` argument of either
+  store changes that. `Cache.MaxSize` and `Cache.MaxAge` are for memory only.
+
+A store never fails a call. If a read fails, or takes longer than `CacheTimeout` (default
+250 ms), the client calls the API; if a write does, the result is not kept. The limit holds
+even when a driver ignores cancellation or blocks its thread. Set `OnCacheError` to hear of it:
+
+```csharp
+builder.Services.AddDetoxify(options =>
+{
+    options.CacheStore = cache;
+    options.CacheTimeout = TimeSpan.FromMilliseconds(100);
+    options.OnCacheError = (error, operation) => Console.Error.WriteLine($"detoxify cache {operation}: {error.Message}");
+});
+```
+
+Anything else is two methods. This one keeps results in an `IDistributedCache`
+(Microsoft.Extensions.Caching), whatever is behind it:
+
+```csharp
+using DetoxifySh;
+using Microsoft.Extensions.Caching.Distributed;
+
+public sealed class DistributedCacheStore(IDistributedCache cache) : IDetoxifyCacheStore
+{
+    public async ValueTask<string?> GetAsync(string key, CancellationToken cancellationToken) =>
+        await cache.GetStringAsync(key, cancellationToken);
+
+    public async ValueTask SetAsync(string key, string value, TimeSpan timeToLive, CancellationToken cancellationToken) =>
+        await cache.SetStringAsync(
+            key, value, new DistributedCacheEntryOptions { AbsoluteExpirationRelativeToNow = timeToLive }, cancellationToken);
+}
+
+builder.Services.AddSingleton<IDetoxifyCacheStore, DistributedCacheStore>();
+builder.Services.AddDetoxify();
+```

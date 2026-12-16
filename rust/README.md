@@ -6,7 +6,7 @@ feature, and needs Rust 1.85 or later.
 
 ```toml
 [dependencies]
-detoxify-sh = "1.1.1"
+detoxify-sh = "1.2.0"
 ```
 
 ```rust
@@ -261,13 +261,107 @@ The cache belongs to the client and its clones, so keep one client and reuse it.
 be up to 20,000 characters, so at the default size the cache holds a few tens of megabytes at
 most. Turn it off with `.cache(CacheOptions::disabled())`.
 
+### A shared cache: Redis, PostgreSQL, MariaDB and others
+
+Memory is per process. To share results between processes or servers, give `cache` a store.
+The client then keeps results there, in place of memory. You pass a connection you already
+have. Without the features below, this crate depends on no driver.
+
+For Redis, turn on the `redis-1` feature (`cargo add detoxify-sh --features redis-1`):
+
+```rust
+use detoxify_sh::Detoxify;
+use detoxify_sh::cache::RedisStore;
+
+let redis = redis::Client::open(std::env::var("REDIS_URL")?)?;
+let connection = redis::aio::ConnectionManager::new(redis).await?;
+let detoxify = Detoxify::builder()
+    .cache(RedisStore::new(connection))
+    .build()?;
+```
+
+`RedisStore` takes any async connection of the `redis` crate (1.x): a `ConnectionManager`, a
+`MultiplexedConnection`, a cluster connection. So it works with Redis, Valkey, KeyDB and
+Dragonfly.
+
+For a database, turn on the `sqlx-0_8` feature (`cargo add detoxify-sh --features sqlx-0_8`):
+
+```rust
+use detoxify_sh::Detoxify;
+use detoxify_sh::cache::{SqlDialect, SqlStore};
+
+let pool = sqlx::PgPool::connect(&std::env::var("DATABASE_URL")?).await?;
+let cache = SqlStore::new(pool, SqlDialect::Postgres); // or MySql (MariaDB too), Sqlite
+
+cache.create_table().await?; // once; or put cache.statements().create_table in a migration
+let detoxify = Detoxify::builder().cache(cache.clone()).build()?;
+```
+
+`SqlStore` takes a pool of the `sqlx` crate (0.8): a `PgPool`, a `MySqlPool` or a
+`SqlitePool`. The feature turns on none of `sqlx`'s drivers; your own `sqlx` dependency names
+the database. The store uses one table, `detoxify_cache` (`.table("name")?` names another),
+and never creates it unasked. Rows past their time are never read; call
+`cache.purge_expired().await` from a scheduled job to delete them.
+
+What a store holds:
+
+- **The key is a hash, never the text**: `detoxify:v1:` and the SHA-256 of the API's address
+  and the text. The value is the scores as JSON.
+- **Every Detoxify client uses the same keys and values**, so services in different languages
+  share one store.
+- **A result is kept six hours** from when it was fetched. `.ttl_seconds(n)` on either store
+  changes that.
+
+A store never fails a call. If a read fails, or takes longer than `cache_timeout` (default
+250 ms), the client calls the API; if a write does, the result is not kept. Pass
+`on_cache_error` to hear of it:
+
+```rust
+use std::time::Duration;
+
+let detoxify = Detoxify::builder()
+    .cache(RedisStore::new(connection))
+    .cache_timeout(Duration::from_millis(100))
+    .on_cache_error(|error, operation| eprintln!("detoxify cache {operation}: {error}"))
+    .build()?;
+```
+
+Anything else is a `CacheStore`: two functions, each returning a boxed future.
+
+```rust
+use detoxify_sh::{CacheFuture, CacheStore};
+
+struct Memcached(memcache_client::Client);
+
+impl CacheStore for Memcached {
+    fn get<'a>(&'a self, key: &'a str) -> CacheFuture<'a, Option<String>> {
+        Box::pin(async move { Ok(self.0.get(key).await?) }) // a string, or None
+    }
+
+    fn set<'a>(&'a self, key: &'a str, value: &'a str, ttl_seconds: u64) -> CacheFuture<'a, ()> {
+        Box::pin(async move { Ok(self.0.set(key, value, ttl_seconds).await?) })
+    }
+}
+
+let detoxify = Detoxify::builder().cache(Memcached(client)).build()?;
+```
+
+The same goes for another Redis or SQL driver, or another version of `redis` or `sqlx`:
+`RedisStore` and `SqlStore` work through two small traits, `cache::RedisConnection` (`get`
+and `set_ex`) and `cache::SqlExecutor` (one `run`). Implement one on a type of your own that
+wraps your connection, and no feature is needed.
+
+The blocking client takes a store too. It runs the store's futures on the calling thread, and
+the time limit ends a wait, not code that blocks the thread: give a store that blocks its
+driver's own timeout.
+
 ## Blocking
 
 For code without an async runtime, turn on the `blocking` feature:
 
 ```toml
 [dependencies]
-detoxify-sh = { version = "1.1.1", features = ["blocking"] }
+detoxify-sh = { version = "1.2.0", features = ["blocking"] }
 ```
 
 ```rust

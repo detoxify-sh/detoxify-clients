@@ -9,7 +9,7 @@ Add it to your `Package.swift`:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/detoxify-sh/detoxify-clients", from: "1.1.1"),
+    .package(url: "https://github.com/detoxify-sh/detoxify-clients", from: "1.2.0"),
 ],
 targets: [
     .target(name: "App", dependencies: [
@@ -197,6 +197,7 @@ DetoxifyClient(
     timeout: .seconds(30), // per attempt
     maxRetries: 2,
     cache: CacheOptions(maxSize: 1000, maxAge: .seconds(6 * 60 * 60)), // the default; nil turns it off
+    // or cache: a store of your own, with cacheTimeout: and onCacheError:; see Caching
     splitLongTexts: true, // the default; see Long texts
     session: .shared // the URLSession to send with
 )
@@ -310,6 +311,120 @@ the same moment each call the API.
 The cache belongs to the client (an actor inside it), so keep one client and share it. A request's
 text can be up to 20,000 characters, so at the default size the cache holds a few tens of megabytes
 at most. Turn it off with `cache: nil` (or `maxSize: 0`).
+
+### A cache of your own: files, Redis and others
+
+Memory lasts as long as the app runs, and belongs to one process. To keep results longer, or to
+share them between servers, give `cache` a store. The client then keeps results there, in place
+of memory. A store is two functions:
+
+```swift
+public protocol CacheStore: Sendable {
+    func get(_ key: String) async throws -> String? // nil when there is none
+    func set(_ key: String, value: String, ttlSeconds: Int) async throws
+}
+```
+
+This package has no store of its own and depends on no driver: you write the few lines that
+suit where your code runs.
+
+**In an app**, a file for each result keeps them between runs:
+
+```swift
+import DetoxifySh
+import Foundation
+
+struct FileCacheStore: CacheStore {
+    /// Such as the app's caches folder, which the system empties when space is short.
+    let directory: URL
+
+    private struct Entry: Codable {
+        var value: String
+        var expiresAt: Date
+    }
+
+    func get(_ key: String) async throws -> String? {
+        guard let data = try? Data(contentsOf: file(key)) else { return nil }
+        let entry = try JSONDecoder().decode(Entry.self, from: data)
+        return entry.expiresAt > Date() ? entry.value : nil
+    }
+
+    func set(_ key: String, value: String, ttlSeconds: Int) async throws {
+        let entry = Entry(value: value, expiresAt: Date().addingTimeInterval(Double(ttlSeconds)))
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try JSONEncoder().encode(entry).write(to: file(key), options: .atomic)
+    }
+
+    private func file(_ key: String) -> URL {
+        // A key is "detoxify:v1:" and a hash; a colon is not welcome in every file name.
+        directory.appendingPathComponent(key.replacingOccurrences(of: ":", with: "-"))
+    }
+}
+
+let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+let detoxify = DetoxifyClient(
+    publishableKey: { device in try await myServer.detoxifyKey(device: device.thumbprint) },
+    cache: FileCacheStore(directory: caches.appendingPathComponent("detoxify"))
+)
+```
+
+It never deletes a file past its time; it only stops reading it. The system clears the caches
+folder when it needs the space.
+
+**On your server**, a store over the Redis connection you already have shares results between
+every process, and with the Detoxify clients in other languages. This one is a sketch for
+[RediStack](https://github.com/swift-server/RediStack) (which Vapor's Redis package uses, as
+`app.redis`). It is not compiled as part of this package, so check it against the version you use:
+
+```swift
+import DetoxifySh
+import RediStack
+
+struct RedisCacheStore: CacheStore {
+    let redis: RedisConnectionPool
+
+    func get(_ key: String) async throws -> String? {
+        try await redis.get(RedisKey(key), as: String.self).get()
+    }
+
+    func set(_ key: String, value: String, ttlSeconds: Int) async throws {
+        try await redis.setex(RedisKey(key), to: value, expirationInSeconds: ttlSeconds).get()
+    }
+}
+
+let detoxify = DetoxifyClient(cache: RedisCacheStore(redis: pool))
+```
+
+The same two commands, `GET` and `SET … EX`, work with Valkey, KeyDB and Dragonfly. A database
+table does as well: keep the key, the value and the time it runs out, and read only rows whose
+time has not come.
+
+What a store holds:
+
+- **The key is a hash, never the text**: `detoxify:v1:` and the SHA-256 of the API's address and
+  the text (`DetoxifyClient.cacheKey(baseURL:text:)`). The value is the scores as JSON. A
+  publishable key or an API key is never kept.
+- **Every Detoxify client uses the same keys and values**, so services in different languages
+  share one store.
+- **A result is kept six hours** from when it was fetched: the client passes `ttlSeconds: 21600`.
+  A store that wants another lifetime uses its own number.
+
+A store never fails a call. If a read throws, or takes longer than `cacheTimeout` (default 250
+milliseconds), the client calls the API; if a write does, the result is not kept. The client
+stops waiting even for a store that ignores cancellation. Pass `onCacheError` to hear of it:
+
+```swift
+let detoxify = DetoxifyClient(
+    cache: store,
+    cacheTimeout: .milliseconds(100),
+    onCacheError: { error, operation in
+        logger.warning("detoxify cache \(operation.rawValue): \(error)") // .get or .set
+    }
+)
+```
+
+A read or write that ran out of time is a `CacheTimeoutError`. A value in the store that is not
+a result is a miss, and is replaced.
 
 ## Development
 

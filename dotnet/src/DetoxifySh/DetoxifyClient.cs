@@ -60,7 +60,8 @@ namespace DetoxifySh
     /// register it with <c>services.AddDetoxify(...)</c> rather than constructing it.
     ///
     /// Results are kept in memory (see <see cref="DetoxifyOptions.Cache"/>), so analyzing the same
-    /// text again neither calls the API nor is charged. Errors are never kept.
+    /// text again neither calls the API nor is charged. Errors are never kept. Give a
+    /// <see cref="DetoxifyOptions.CacheStore"/> to keep them where other processes can read them.
     ///
     /// In an app on a person's device, never use your API key. Your server mints a short-lived
     /// publishable key (<see cref="CreatePublishableKeyAsync"/>), and the app uses that: give it a
@@ -70,7 +71,7 @@ namespace DetoxifySh
     public sealed class DetoxifyClient : IDetoxifyClient, IDisposable
     {
         /// <summary>This library's version, sent in its User-Agent: the one in the repository's VERSION.</summary>
-        public const string Version = "1.1.1";
+        public const string Version = "1.2.0";
 
         /// <summary>The longest text the API takes in one request, in UTF-16 code units (a string's <c>Length</c>).</summary>
         public const int MaxTextLength = 20_000;
@@ -104,6 +105,10 @@ namespace DetoxifySh
         private readonly int _maxRetries;
         private readonly bool _splitLongTexts;
         private readonly DetoxifyResultCache _cache;
+        // The address as results are keyed by it in a store, and the store's limits.
+        private readonly string _baseUrl = "";
+        private readonly TimeSpan _cacheTimeout;
+        private readonly Action<Exception, DetoxifyCacheOperation>? _onCacheError;
 
         /// <summary>A client with its own connection pool. Dispose it when done, or keep one for the app's life.</summary>
         public DetoxifyClient(DetoxifyOptions? options = null)
@@ -161,7 +166,14 @@ namespace DetoxifySh
                 _timeout = options.Timeout;
                 _maxRetries = options.MaxRetries;
                 _splitLongTexts = options.SplitLongTexts;
-                _cache = cache ?? new DetoxifyResultCache(options.Cache);
+                _cache = cache ?? new DetoxifyResultCache(options.Cache, options.CacheStore);
+                _baseUrl = baseUrl;
+                _cacheTimeout = options.CacheTimeout;
+                if (_cacheTimeout <= TimeSpan.Zero || _cacheTimeout.TotalMilliseconds > int.MaxValue)
+                {
+                    throw new ArgumentOutOfRangeException(nameof(options), _cacheTimeout, "CacheTimeout must be more than zero.");
+                }
+                _onCacheError = options.OnCacheError;
             }
             catch
             {
@@ -287,11 +299,97 @@ namespace DetoxifySh
         private async Task<AnalyzeResult> AnalyzeOneAsync(string text, CancellationToken cancellationToken)
         {
             if (_cache.Get(text) is { } cached) return cached;
+            var store = _cache.Store;
+            var key = store is null ? "" : CacheCodec.Key(_baseUrl, text);
+            if (store is not null)
+            {
+                var kept = await StoreCallAsync(DetoxifyCacheOperation.Get, token => store.GetAsync(key, token).AsTask(), cancellationToken).ConfigureAwait(false);
+                // Anything that is not a result is a miss, and is replaced below.
+                if (kept is not null && CacheCodec.Decode(kept) is { } shared) return shared;
+            }
+
             var body = JsonSerializer.Serialize(new Dictionary<string, string> { ["text"] = text });
             var result = await CallAsync(_endpoint, body, ReadResult, cancellationToken).ConfigureAwait(false);
             _cache.Set(text, result);
+            if (store is not null)
+            {
+                // Waited for, up to the limit, so the result is kept before this returns.
+                var value = CacheCodec.Encode(result);
+                await StoreCallAsync(
+                    DetoxifyCacheOperation.Set,
+                    async token =>
+                    {
+                        await store.SetAsync(key, value, DetoxifyCacheOptions.DefaultMaxAge, token).ConfigureAwait(false);
+                        return null;
+                    },
+                    cancellationToken).ConfigureAwait(false);
+            }
             return result;
         }
+
+        // One read or write of the store, which may throw, block, or never answer. None of those
+        // fails the call: each is a miss (or a result not kept), told to OnCacheError.
+        private async Task<string?> StoreCallAsync(DetoxifyCacheOperation operation, Func<CancellationToken, Task<string?>> call, CancellationToken cancellationToken)
+        {
+            var limit = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            Task<string?>? task = null;
+            try
+            {
+                limit.CancelAfter(_cacheTimeout);
+                var token = limit.Token;
+                // On another thread, and raced against the limit: a store may ignore the token, and
+                // a driver may block the thread it is called on (Microsoft.Data.Sqlite does).
+                task = Task.Run(() => call(token));
+                var over = Task.Delay(System.Threading.Timeout.InfiniteTimeSpan, token);
+                if (await Task.WhenAny(task, over).ConfigureAwait(false) != task)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    throw TookTooLong(operation, null);
+                }
+                return await task.ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                // The caller gave up. A result already fetched (and charged) is still theirs.
+                if (operation == DetoxifyCacheOperation.Get) throw;
+                return null;
+            }
+            catch (Exception error)
+            {
+                // A store that heeds the token reports the limit as a cancellation.
+                if (error is OperationCanceledException && limit.IsCancellationRequested) error = TookTooLong(operation, error);
+                try
+                {
+                    _onCacheError?.Invoke(error, operation);
+                }
+                catch (Exception)
+                {
+                    // Reporting a failure must not become one.
+                }
+                return null;
+            }
+            finally
+            {
+                // A call left running may still read the token, so it is disposed of when that ends.
+                if (task is null || task.IsCompleted) limit.Dispose();
+                else
+                {
+                    _ = task.ContinueWith(
+                        (done, state) =>
+                        {
+                            _ = done.Exception;
+                            ((IDisposable)state!).Dispose();
+                        },
+                        limit,
+                        CancellationToken.None,
+                        TaskContinuationOptions.ExecuteSynchronously,
+                        TaskScheduler.Default);
+                }
+            }
+        }
+
+        private TimeoutException TookTooLong(DetoxifyCacheOperation operation, Exception? inner) =>
+            new TimeoutException($"The cache store's {(operation == DetoxifyCacheOperation.Get ? "get" : "set")} took longer than {_cacheTimeout.TotalMilliseconds} ms.", inner);
 
         // One call to the API: its attempts, the waits between them, and one change of key.
         private async Task<T> CallAsync<T>(Uri url, string body, Func<JsonElement?, T?> read, CancellationToken cancellationToken)
@@ -462,7 +560,7 @@ namespace DetoxifySh
             }
         }
 
-        private static AnalyzeResult? ReadResult(JsonElement? json)
+        internal static AnalyzeResult? ReadResult(JsonElement? json)
         {
             if (json is not JsonElement root
                 || root.ValueKind != JsonValueKind.Object

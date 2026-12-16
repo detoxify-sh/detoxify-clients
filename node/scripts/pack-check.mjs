@@ -33,19 +33,30 @@ try {
     join(scratch, "esm.mjs"),
     'import { Detoxify, RateLimitError, VERSION } from "detoxify-sh";\n' +
       "if (typeof Detoxify !== 'function' || typeof RateLimitError !== 'function') process.exit(1);\n" +
+      'import { redisStore } from "detoxify-sh/cache/redis";\n' +
+      'import { sqlStore } from "detoxify-sh/cache/sql";\n' +
+      "if (typeof redisStore !== 'function' || typeof sqlStore !== 'function') process.exit(1);\n" +
       "console.log('import', VERSION);\n",
   );
   writeFileSync(
     join(scratch, "cjs.cjs"),
     'const { Detoxify, DetoxifyError, VERSION } = require("detoxify-sh");\n' +
       "if (!(new Detoxify({ apiKey: null }) instanceof Detoxify) || typeof DetoxifyError !== 'function') process.exit(1);\n" +
+      'const { redisStore } = require("detoxify-sh/cache/redis");\n' +
+      'const { sqlStore } = require("detoxify-sh/cache/sql");\n' +
+      "if (typeof redisStore !== 'function' || typeof sqlStore !== 'function') process.exit(1);\n" +
       "console.log('require', VERSION);\n",
   );
   writeFileSync(
     join(scratch, "typed.ts"),
     'import { Detoxify, type AnalyzeResult } from "detoxify-sh";\n' +
       "const pending: Promise<AnalyzeResult> = new Detoxify().analyze('hi');\n" +
-      "void pending;\n",
+      "void pending;\n" +
+      'import { redisStore } from "detoxify-sh/cache/redis";\n' +
+      'import { sqlStore, type SqlStore } from "detoxify-sh/cache/sql";\n' +
+      "const kept: SqlStore = sqlStore({ query: async () => [] }, { dialect: 'postgres' });\n" +
+      "new Detoxify({ cache: kept, cacheTimeoutMs: 100 });\n" +
+      "new Detoxify({ cache: redisStore({ get: async () => null, setEx: async () => 'OK' }) });\n",
   );
   process.stdout.write(run("node", ["esm.mjs"], scratch));
   process.stdout.write(run("node", ["cjs.cjs"], scratch));

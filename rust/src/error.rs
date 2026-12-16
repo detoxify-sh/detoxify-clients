@@ -165,8 +165,8 @@ impl Error {
     }
 }
 
-/// What a function of the caller's may fail with.
-pub(crate) type BoxError = Box<dyn std::error::Error + Send + Sync>;
+/// What a function of the caller's, or a cache store, may fail with.
+pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 /// The status an `ApiError` holds when no response arrived (`invalid_configuration`).
 const NO_STATUS: u16 = 0;

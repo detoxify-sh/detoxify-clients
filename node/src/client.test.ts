@@ -474,7 +474,8 @@ describe("the package", () => {
 
   it("depends on nothing, and imports nothing from this repository's private packages", () => {
     expect(manifest.dependencies).toBeUndefined();
-    for (const file of readdirSync(new URL("src/", root))) {
+    for (const file of readdirSync(new URL("src/", root), { recursive: true }) as string[]) {
+      if (!file.endsWith(".ts")) continue;
       const source = readFileSync(new URL(`src/${file}`, root), "utf8");
 
       expect(source, file).not.toMatch(/from "@detox\//);

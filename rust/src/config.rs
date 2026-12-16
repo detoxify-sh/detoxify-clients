@@ -18,6 +18,9 @@ use crate::error::{ApiError, Error, ErrorDetail, NetworkError};
 use crate::keys::Mode;
 use crate::lru::LruMap;
 use crate::segments::{MAX_TEXT_LENGTH, segments_of};
+use crate::store::{
+    Cache, CacheOperation, DEFAULT_CACHE_TIMEOUT, ErrorHook, StoreCache, cache_key,
+};
 use crate::{AnalyzeResult, Detoxify};
 
 /// The production API.
@@ -91,6 +94,11 @@ pub enum BuildError {
     /// The HTTP client could not be created (its TLS setup failed).
     #[error("the HTTP client could not be created")]
     Http(#[source] reqwest::Error),
+    /// The blocking client could not start what runs its cache store.
+    #[cfg(feature = "blocking")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "blocking")))]
+    #[error("the cache store's runtime could not be created")]
+    Runtime(#[source] std::io::Error),
     /// The settings do not fit the client's mode: an API key in client mode, a publishable key
     /// in server mode, or one kind of key where the other goes. The key is not repeated.
     #[error("{0}")]
@@ -145,7 +153,9 @@ pub struct Builder<C = Detoxify> {
     base_url: String,
     timeout: Duration,
     max_retries: u32,
-    cache: CacheOptions,
+    cache: Cache,
+    cache_timeout: Duration,
+    on_cache_error: Option<ErrorHook>,
     split_long_texts: bool,
     clock: Option<Clock>,
     pub(crate) sleep: Option<crate::client::Sleep>,
@@ -167,7 +177,9 @@ impl<C> Builder<C> {
             base_url: DEFAULT_BASE_URL.to_string(),
             timeout: DEFAULT_TIMEOUT,
             max_retries: DEFAULT_MAX_RETRIES,
-            cache: CacheOptions::DEFAULT,
+            cache: Cache::Memory(CacheOptions::DEFAULT),
+            cache_timeout: DEFAULT_CACHE_TIMEOUT,
+            on_cache_error: None,
             split_long_texts: true,
             clock: None,
             sleep: None,
@@ -237,10 +249,36 @@ impl<C> Builder<C> {
         self
     }
 
-    /// How to keep recent results. Default: 1,000, each for six hours.
+    /// How to keep recent results. Default: 1,000 in memory, each for six hours.
     /// [`CacheOptions::disabled()`] turns it off.
-    pub fn cache(mut self, cache: CacheOptions) -> Self {
-        self.cache = cache;
+    ///
+    /// Or a store ([`CacheStore`](crate::CacheStore), by value or in an `Arc`), to keep
+    /// results somewhere processes can share, such as Redis or a database table: see
+    /// [`cache`](crate::cache). The client then keeps results there and not in memory. A
+    /// store that fails or is slow never fails a call.
+    pub fn cache(mut self, cache: impl Into<Cache>) -> Self {
+        self.cache = cache.into();
+        self
+    }
+
+    /// How long one read or write of a cache store may take. Default 250 ms
+    /// ([`DEFAULT_CACHE_TIMEOUT`](crate::DEFAULT_CACHE_TIMEOUT)). Past it a read is a miss
+    /// and a write is dropped. The memory cache has no use for it.
+    pub fn cache_timeout(mut self, timeout: Duration) -> Self {
+        self.cache_timeout = timeout;
+        self
+    }
+
+    /// Told when a cache store fails or is too slow, with which operation it was. Nothing is
+    /// logged otherwise. The call goes on either way, also if this panics.
+    pub fn on_cache_error(
+        mut self,
+        hook: impl Fn(&(dyn std::error::Error + Send + Sync + 'static), CacheOperation)
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.on_cache_error = Some(Arc::new(hook));
         self
     }
 
@@ -344,11 +382,27 @@ impl<C> Builder<C> {
             value.set_sensitive(true);
             headers.insert(AUTHORIZATION, value);
         }
-        if self.cache.max_age == Some(Duration::ZERO) {
-            return Err(BuildError::InvalidCacheAge);
-        }
-        let cache = (self.cache.max_size > 0)
-            .then(|| Mutex::new(LruMap::new(self.cache.max_size, self.cache.max_age)));
+        let (cache, shared) = match &self.cache {
+            Cache::Memory(options) => {
+                if options.max_age == Some(Duration::ZERO) {
+                    return Err(BuildError::InvalidCacheAge);
+                }
+                let cache = (options.max_size > 0)
+                    .then(|| Mutex::new(LruMap::new(options.max_size, options.max_age)));
+
+                (cache, None)
+            }
+            // In the store and not in memory: two copies would disagree about what is kept.
+            Cache::Store(store) => {
+                let shared = StoreCache {
+                    store: store.clone(),
+                    timeout: self.cache_timeout,
+                    on_error: self.on_cache_error.clone(),
+                };
+
+                (None, Some(shared))
+            }
+        };
         let settings = Settings {
             mode,
             base_url: base.to_string(),
@@ -362,6 +416,7 @@ impl<C> Builder<C> {
             max_retries: self.max_retries,
             split_long_texts: self.split_long_texts,
             cache,
+            shared,
             clock: self.clock.clone().unwrap_or_else(|| Arc::new(Instant::now)),
         };
 
@@ -409,6 +464,8 @@ pub(crate) struct Settings {
     pub(crate) max_retries: u32,
     split_long_texts: bool,
     cache: Option<Mutex<LruMap<String, AnalyzeResult>>>,
+    /// A store given in place of the memory cache.
+    pub(crate) shared: Option<StoreCache>,
     clock: Clock,
 }
 
@@ -481,6 +538,11 @@ impl Settings {
 
             lock(cache).insert(text.to_string(), result.clone(), now);
         }
+    }
+
+    /// The key a store keeps this text's result under.
+    pub(crate) fn store_key(&self, text: &str) -> String {
+        cache_key(&self.base_url, text)
     }
 
     /// The publishable key in use, if there is one yet.
@@ -618,7 +680,7 @@ impl fmt::Debug for Settings {
             .field("has_api_key", &self.has_key)
             .field("timeout", &self.timeout)
             .field("max_retries", &self.max_retries)
-            .field("cache", &self.cache.is_some())
+            .field("cache", &(self.cache.is_some() || self.shared.is_some()))
             .field("split_long_texts", &self.split_long_texts)
             .finish()
     }

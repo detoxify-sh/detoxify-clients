@@ -22,6 +22,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BiConsumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
@@ -40,7 +41,8 @@ import java.util.function.Supplier;
  *
  * <p>Results are kept in memory, so analyzing the same text again neither calls the API nor is
  * charged: by default 1000 of them, each for six hours (see {@link Builder#cache(CacheOptions)}). Errors are
- * never kept.
+ * never kept. To share results between processes, keep them in Redis or a database instead
+ * (see {@link Builder#cacheStore(CacheStore)}).
  *
  * <p>A text longer than {@link #MAX_TEXT_LENGTH} is sent as several requests (see {@link
  * Builder#splitLongTexts(boolean)} and {@link #analyzeSegments(String)}).
@@ -62,7 +64,7 @@ import java.util.function.Supplier;
  */
 public final class Detoxify {
   /** This library's version, sent in its User-Agent: the one in the repository's VERSION. */
-  public static final String VERSION = "1.1.1";
+  public static final String VERSION = "1.2.0";
 
   public static final String DEFAULT_BASE_URL = "https://api.detoxify.sh";
 
@@ -102,7 +104,7 @@ public final class Detoxify {
   }
 
   /** Made when a call first has to wait: most clients never retry. */
-  private static final class Timer {
+  static final class Timer {
     static final ScheduledExecutorService INSTANCE = daemonTimer();
   }
 
@@ -169,6 +171,8 @@ public final class Detoxify {
   private final boolean splitLongTexts;
   /** Null when the client keeps no results. */
   private final LruCache<String, AnalyzeResult> cache;
+  /** Where results are kept in place of memory, or null. */
+  private final StoreCache store;
 
   private Detoxify(Builder builder) {
     if (builder.modeSet && builder.mode == null) {
@@ -241,7 +245,12 @@ public final class Detoxify {
                 : Transport.forThisRuntime();
     this.waiter = builder.waiter;
     this.splitLongTexts = builder.splitLongTexts;
-    this.cache = builder.cache.getMaxSize() == 0 ? null : new LruCache<>(builder.cache);
+    this.store =
+        builder.cacheStore == null
+            ? null
+            : new StoreCache(builder.cacheStore, builder.cacheTimeout, builder.onCacheError);
+    this.cache =
+        store != null || builder.cache.getMaxSize() == 0 ? null : new LruCache<>(builder.cache);
   }
 
   /** A client with every default: the key from {@code DETOXIFY_API_KEY}, the production API. */
@@ -416,6 +425,7 @@ public final class Detoxify {
 
   /** One request's worth of text: from the cache, or from the API with retries. */
   private CompletableFuture<AnalyzeResult> analyzeOne(String text) {
+    if (store != null) return analyzeStored(text);
     if (cache != null) {
       AnalyzeResult cached = cache.get(text);
       if (cached != null) return CompletableFuture.completedFuture(cached);
@@ -428,6 +438,27 @@ public final class Detoxify {
           cache.put(text, analyzed);
           return analyzed;
         });
+  }
+
+  /**
+   * One request's worth of text with a store: what the store holds, or else the API's answer,
+   * kept there before it is returned. The store cannot fail either step.
+   */
+  private CompletableFuture<AnalyzeResult> analyzeStored(String text) {
+    String key = StoreCache.key(baseUrl, text);
+
+    return store
+        .get(key)
+        .thenCompose(
+            cached ->
+                cached != null
+                    ? CompletableFuture.completedFuture(cached)
+                    : call(
+                            "/v1/analyze",
+                            "{\"text\":" + Json.quote(text) + "}",
+                            Detoxify::readResult)
+                        .thenCompose(
+                            result -> store.set(key, result).thenApply(ignored -> result)));
   }
 
   /** One call to the API: its attempts, the waits between them, and one change of key. */
@@ -685,7 +716,7 @@ public final class Detoxify {
     return result;
   }
 
-  private static AnalyzeResult readResult(Object json) {
+  static AnalyzeResult readResult(Object json) {
     if (!(json instanceof Map)) return null;
     Map<?, ?> fields = (Map<?, ?>) json;
     Object model = fields.get("model");
@@ -810,6 +841,9 @@ public final class Detoxify {
     private Function<String, String> property = System::getProperty;
     private Waiter waiter = REAL_TIME;
     private CacheOptions cache = CacheOptions.defaults();
+    private CacheStore cacheStore;
+    private Duration cacheTimeout = StoreCache.DEFAULT_TIMEOUT;
+    private BiConsumer<Throwable, CacheOperation> onCacheError;
     private boolean splitLongTexts = true;
 
     private Builder() {}
@@ -925,10 +959,52 @@ public final class Detoxify {
     /**
      * How many results to keep in memory, and for how long. Default {@link
      * CacheOptions#defaults()}: 1000 results, each kept six hours. {@link
-     * CacheOptions#disabled()} (or null) keeps none.
+     * CacheOptions#disabled()} (or null) keeps none. Takes the place of a store given to {@link
+     * #cacheStore(CacheStore)}.
      */
     public Builder cache(CacheOptions cache) {
       this.cache = cache == null ? CacheOptions.disabled() : cache;
+      this.cacheStore = null;
+      return this;
+    }
+
+    /**
+     * Keeps results in a store, in place of memory, so that every process sharing the store
+     * shares them: {@link RedisCacheStore}, {@link SqlCacheStore}, or a {@link CacheStore} of
+     * your own. Each result is kept six hours unless the store says otherwise. Null goes back
+     * to memory.
+     *
+     * <p>A store never fails a call. If a read throws or takes longer than {@link
+     * #cacheTimeout(Duration)}, the client calls the API; if a write does, the result is not
+     * kept. The store is called on the client's own background threads, never on the thread
+     * that called {@code analyze}.
+     */
+    public Builder cacheStore(CacheStore cacheStore) {
+      this.cacheStore = cacheStore;
+      return this;
+    }
+
+    /**
+     * How long one read or write of a cache store may take. Default 250 milliseconds. Past it
+     * a read is a miss and a write is dropped.
+     *
+     * @throws IllegalArgumentException if {@code cacheTimeout} is not more than 0
+     */
+    public Builder cacheTimeout(Duration cacheTimeout) {
+      if (cacheTimeout == null || cacheTimeout.isZero() || cacheTimeout.isNegative()) {
+        throw new IllegalArgumentException("cacheTimeout must be more than 0.");
+      }
+      this.cacheTimeout = cacheTimeout;
+      return this;
+    }
+
+    /**
+     * Told when a cache store throws or is too slow, with what went wrong and which operation
+     * it was. Nothing is logged otherwise. It runs on a background thread, and what it throws
+     * is ignored.
+     */
+    public Builder onCacheError(BiConsumer<Throwable, CacheOperation> onCacheError) {
+      this.onCacheError = onCacheError;
       return this;
     }
 

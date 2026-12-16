@@ -26,7 +26,9 @@ use DetoxifySh\Exception\ServiceUnavailableException;
  * but whose answer was lost on the way back is charged again when retried.
  *
  * Results are kept in memory, so analyzing the same text again neither calls the API nor is
- * charged: by default 1000 of them, each for six hours. Errors are never kept.
+ * charged: by default 1000 of them, each for six hours. Errors are never kept. Given a
+ * `CacheStore` as `cache` (Redis, a database table), results are kept there instead, and shared
+ * by every process that uses it.
  *
  * An API key must never reach a browser or an app. Mint a short-lived publishable key for one
  * with `createPublishableKey()`, and send it that. A PHP program that itself runs on someone
@@ -35,7 +37,7 @@ use DetoxifySh\Exception\ServiceUnavailableException;
 final class Client
 {
     /** This library's version, sent in its User-Agent: the one in the repository's VERSION. */
-    public const VERSION = '1.1.1';
+    public const VERSION = '1.2.0';
 
     public const DEFAULT_BASE_URL = 'https://api.detoxify.sh';
 
@@ -89,6 +91,15 @@ final class Client
         'analysis_timeout' => ServiceUnavailableException::class,
     ];
 
+    /** What every key in a store starts with. The version is here, so a later format is never read as this one. */
+    public const CACHE_KEY_PREFIX = 'detoxify:v1:';
+
+    /** How long a store is asked to keep a result: six hours, in seconds. */
+    public const CACHE_TTL_SECONDS = 21600;
+
+    /** The default for `$cacheTimeout`, in seconds. */
+    public const DEFAULT_CACHE_TIMEOUT = 0.25;
+
     /** The longest wait a Retry-After can ask for; a longer one is waited this long. */
     private const MAX_RETRY_AFTER_SECONDS = 60;
 
@@ -103,13 +114,17 @@ final class Client
     /** @var \Closure(float): void */
     private readonly \Closure $sleep;
     private readonly ?LruCache $cache;
+    private readonly ?CacheStore $store;
+    /** @var (\Closure(\Throwable, string): mixed)|null */
+    private readonly ?\Closure $onCacheError;
 
     /**
      * @param string|null $apiKey Server mode. Your API key (`dtx_…`). Defaults to
      *     DETOXIFY_API_KEY; null calls without a key, with the small anonymous allowance.
      * @param float $timeout Seconds one attempt may take.
-     * @param CacheOptions|false|null $cache How many results to keep, and for how long; false
-     *     or null keeps none.
+     * @param CacheOptions|CacheStore|false|null $cache How many results to keep in memory, and
+     *     for how long; or a store to keep them in instead (`Cache\RedisStore`,
+     *     `Cache\SqlStore`, `Cache\Psr16Store`, or your own); false or null keeps none.
      * @param bool $splitLongTexts Sends a text longer than the API takes in one request
      *     (`MAX_TEXT_LENGTH`) as several, cut between sentences where it can be. Each segment
      *     is a request of its own, and is charged as one. With false a long text is sent whole
@@ -125,6 +140,12 @@ final class Client
      *     (`dtxp_…`) from your server, or a function that fetches one; with a function the
      *     client replaces an expired key by itself. With neither, calls are anonymous. A string
      *     is always a key, never a function's name: wrap a callable with `$callable(...)`.
+     * @param float $cacheTimeout Seconds one read or write of a store should take. PHP cannot
+     *     abandon a call that blocks, so this does not cut one short: a call that took longer
+     *     is reported to `$onCacheError`. Set your connection's own timeout to bound the wait.
+     * @param (callable(\Throwable, string): mixed)|null $onCacheError Hears of each failure of
+     *     a store, with `'get'` or `'set'`. A store never fails a call: a failed read is a
+     *     miss, and a failed write is dropped.
      * @throws DetoxifyException with `invalid_configuration` for a key where it must not be
      */
     public function __construct(
@@ -133,12 +154,14 @@ final class Client
         string $baseUrl = self::DEFAULT_BASE_URL,
         public readonly float $timeout = 30.0,
         public readonly int $maxRetries = 2,
-        CacheOptions|false|null $cache = new CacheOptions(),
+        CacheOptions|CacheStore|false|null $cache = new CacheOptions(),
         ?callable $sleep = null,
         public readonly bool $splitLongTexts = true,
         ?string $mode = null,
         #[\SensitiveParameter]
         string|\Closure|null $publishableKey = null,
+        public readonly float $cacheTimeout = self::DEFAULT_CACHE_TIMEOUT,
+        ?callable $onCacheError = null,
     ) {
         // A publishable key says where the client is: nobody need say it twice.
         $mode ??= $publishableKey !== null && $publishableKey !== '' ? self::MODE_CLIENT : self::MODE_SERVER;
@@ -182,6 +205,11 @@ final class Client
                 usleep((int) round($seconds * 1_000_000));
             };
         $this->cache = $cache instanceof CacheOptions ? new LruCache($cache) : null;
+        $this->store = $cache instanceof CacheStore ? $cache : null;
+        if (!($cacheTimeout > 0)) {
+            throw new \InvalidArgumentException('cacheTimeout must be more than 0.');
+        }
+        $this->onCacheError = $onCacheError !== null ? \Closure::fromCallable($onCacheError) : null;
     }
 
     /** @return array<string, string> */
@@ -307,15 +335,87 @@ final class Client
         } catch (\JsonException $e) {
             throw new \InvalidArgumentException('analyze() takes text encoded as UTF-8.', 0, $e);
         }
-        $cached = $this->cache?->get($text);
+        $store = $this->store;
+        $key = $store !== null ? self::cacheKey($this->baseUrl, $text) : '';
+        if ($store !== null) {
+            $kept = $this->storeCall('get', static fn (): ?string => $store->get($key));
+            // Read with the checks made on a response; anything else in the store is a miss.
+            $cached = $kept !== null ? self::readResult(json_decode($kept, true)) : null;
+        } else {
+            $cached = $this->cache?->get($text);
+        }
         if ($cached !== null) {
             return $cached;
         }
 
         $result = $this->call('/v1/analyze', $body, self::readResult(...));
-        $this->cache?->set($text, $result);
+        if ($store !== null) {
+            $this->storeCall('set', static function () use ($store, $key, $result): null {
+                $store->set($key, self::encodeResult($result), self::CACHE_TTL_SECONDS);
+
+                return null;
+            });
+        } else {
+            $this->cache?->set($text, $result);
+        }
 
         return $result;
+    }
+
+    /**
+     * The key a result is kept under in a store: a hash of the API's address and the text, never
+     * the text itself, so a store holds nothing a person wrote. The same in every Detoxify
+     * client, so clients in different languages share one store.
+     */
+    public static function cacheKey(string $baseUrl, string $text): string
+    {
+        return self::CACHE_KEY_PREFIX . hash('sha256', rtrim($baseUrl, '/') . "\n" . $text);
+    }
+
+    /** A result as a store keeps it: the API's own JSON, and nothing else. */
+    private static function encodeResult(AnalyzeResult $result): string
+    {
+        return json_encode(
+            ['model' => $result->model, 'scores' => $result->scores->toArray()],
+            JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR,
+        );
+    }
+
+    /**
+     * One read or write of the store. Whatever it throws must not fail the call it is part of:
+     * it is reported and answers nothing. So is a call slower than the limit, though by then it
+     * has answered, and what it answered is used.
+     *
+     * @param \Closure(): ?string $call
+     */
+    private function storeCall(string $operation, \Closure $call): ?string
+    {
+        $answer = null;
+        $error = null;
+        $started = hrtime(true);
+        try {
+            $answer = $call();
+        } catch (\Throwable $thrown) {
+            $error = $thrown;
+        }
+        $took = (hrtime(true) - $started) / 1e9;
+        if ($error === null && $took > $this->cacheTimeout) {
+            $error = new \RuntimeException(sprintf(
+                "The cache store's %s took %.3f s; the limit is %s s.",
+                $operation,
+                $took,
+                $this->cacheTimeout,
+            ));
+        }
+        if ($error !== null && $this->onCacheError !== null) {
+            try {
+                ($this->onCacheError)($error, $operation);
+            } catch (\Throwable) {
+                // A hook that throws must not fail the call either.
+            }
+        }
+
+        return $answer;
     }
 
     /**

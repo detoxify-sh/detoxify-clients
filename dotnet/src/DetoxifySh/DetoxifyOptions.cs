@@ -101,6 +101,24 @@ namespace DetoxifySh
         public DetoxifyCacheOptions? Cache { get; set; } = new DetoxifyCacheOptions();
 
         /// <summary>
+        /// Somewhere to keep results that processes can share, such as Redis or a database table
+        /// (<see cref="DetoxifyRedisStore"/>, <see cref="DetoxifySqlStore"/>, or a store of your own).
+        /// Given one, the client keeps results there and not in memory. A store that fails or is
+        /// slow never fails a call. With <c>AddDetoxify</c>, a registered
+        /// <see cref="IDetoxifyCacheStore"/> service is used when this is null.
+        /// </summary>
+        public IDetoxifyCacheStore? CacheStore { get; set; }
+
+        /// <summary>
+        /// How long one read or write of a <see cref="CacheStore"/> may take. Default 250 ms. Past
+        /// it a read counts as a miss and a write is dropped.
+        /// </summary>
+        public TimeSpan CacheTimeout { get; set; } = TimeSpan.FromMilliseconds(250);
+
+        /// <summary>Told when a <see cref="CacheStore"/> fails or is too slow. Nothing is logged otherwise.</summary>
+        public Action<Exception, DetoxifyCacheOperation>? OnCacheError { get; set; }
+
+        /// <summary>
         /// Sends a text longer than the API takes in one request (<see cref="DetoxifyClient.MaxTextLength"/>)
         /// as several, cut between sentences where it can be. Default true. Each segment is a request of
         /// its own, and is charged as one. With false a long text is sent whole and the API refuses it

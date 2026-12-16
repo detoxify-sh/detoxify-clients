@@ -10,11 +10,11 @@ Maven:
 <dependency>
   <groupId>sh.detoxify</groupId>
   <artifactId>detoxify-client</artifactId>
-  <version>1.1.1</version>
+  <version>1.2.0</version>
 </dependency>
 ```
 
-Gradle: `implementation("sh.detoxify:detoxify-client:1.1.1")`.
+Gradle: `implementation("sh.detoxify:detoxify-client:1.2.0")`.
 
 ```java
 import sh.detoxify.client.AnalyzeResult;
@@ -44,6 +44,7 @@ Detoxify detoxify = Detoxify.builder()
     .maxRetries(2)
     .httpClient(myHttpClient) // optional: a java.net.http.HttpClient of your own (not on Android)
     .cache(CacheOptions.of(1000, Duration.ofHours(6))) // the default; CacheOptions.disabled() turns it off
+    // or .cacheStore(store): results in Redis or a database; see A shared cache
     .splitLongTexts(true) // the default; see Long texts
     .build();
 ```
@@ -259,3 +260,95 @@ keeps results until they are pushed out. Errors are never kept.
 The cache belongs to the client and is safe to share between threads, so keep one client and
 reuse it. A request's text can be up to 20,000 characters, so at the default size the cache holds
 a few tens of megabytes at most. Turn it off with `CacheOptions.disabled()` (or `null`, or a `maxSize` of 0).
+
+### A shared cache: Redis, PostgreSQL, MariaDB and others
+
+Memory is per process. To share results between processes or servers, give the client a store
+with `.cacheStore(...)`. The client then keeps results there, in place of memory. You pass a
+connection you already have; this library depends on no driver.
+
+```java
+import redis.clients.jedis.JedisPooled;
+import sh.detoxify.client.Detoxify;
+import sh.detoxify.client.RedisCacheStore;
+
+JedisPooled jedis = new JedisPooled(System.getenv("REDIS_URL"));
+Detoxify detoxify = Detoxify.builder()
+    .cacheStore(RedisCacheStore.of(jedis::get, jedis::setex))
+    .build();
+```
+
+`RedisCacheStore.of` takes two functions, Redis's GET and SETEX, from any client. That is
+Jedis above (`JedisPooled` or `JedisCluster`). With Lettuce:
+
+```java
+RedisCommands<String, String> redis = RedisClient.create(redisUrl).connect().sync();
+CacheStore store = RedisCacheStore.of(redis::get, redis::setex);
+```
+
+It works with Redis, Valkey, KeyDB and Dragonfly. The functions are called from several
+threads at once, so give it a client that allows that: both of these do; a single `Jedis`
+connection does not.
+
+```java
+import sh.detoxify.client.SqlCacheStore;
+import sh.detoxify.client.SqlDialect;
+
+// or SqlDialect.MYSQL (MariaDB too), SqlDialect.SQLITE
+SqlCacheStore cache = SqlCacheStore.of(dataSource, SqlDialect.POSTGRES);
+
+cache.createTable(); // once; or put cache.createTableSql() in a migration
+Detoxify detoxify = Detoxify.builder().cacheStore(cache).build();
+```
+
+`SqlCacheStore.of` takes a `javax.sql.DataSource`: your connection pool, with your JDBC driver.
+It uses one table, `detoxify_cache` (`.withTable("name")` names another), and never creates it
+unasked. Rows past their time are never read; call `cache.purgeExpired()` from a scheduled job
+to delete them.
+
+What a store holds:
+
+- **The key is a hash, never the text**: `detoxify:v1:` and the SHA-256 of the API's address
+  and the text. The value is the scores as JSON.
+- **Every Detoxify client uses the same keys and values**, so services in different languages
+  share one store.
+- **A result is kept six hours** from when it was fetched. `.withTtl(Duration)` on either store
+  changes that.
+
+A store never fails a call. If a read fails, or takes longer than `cacheTimeout` (default 250
+milliseconds), the client calls the API; if a write does, the result is not kept. Pass
+`onCacheError` to hear of it:
+
+```java
+Detoxify detoxify = Detoxify.builder()
+    .cacheStore(RedisCacheStore.of(jedis::get, jedis::setex))
+    .cacheTimeout(Duration.ofMillis(100))
+    .onCacheError((error, operation) -> log.warn("detoxify cache {}", operation, error))
+    .build();
+```
+
+`operation` is `CacheOperation.GET` or `CacheOperation.SET`. A store blocks, so the client
+calls it on background threads of its own, never on the thread that called `analyze` or
+`analyzeAsync`. A call over the limit is given up on and its thread interrupted, but JDBC and
+Redis drivers mostly do not heed that: set your driver's or pool's own timeouts too, so a dead
+connection is let go. At most 64 store calls run at once, counting those given up on that have
+not returned; one more is a miss.
+
+Anything else is two methods:
+
+```java
+CacheStore store = new CacheStore() {
+  @Override
+  public String get(String key) {
+    return (String) memcached.get(key); // a string, or null
+  }
+
+  @Override
+  public void set(String key, String value, long ttlSeconds) {
+    memcached.set(key, (int) ttlSeconds, value);
+  }
+};
+```
+
+Both may throw anything. On Android, `.cacheStore(...)` works the same; `SqlCacheStore` needs
+a `DataSource`, which an app rarely has, so there a store is usually one of your own.

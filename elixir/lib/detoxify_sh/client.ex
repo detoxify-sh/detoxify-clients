@@ -24,6 +24,8 @@ defmodule DetoxifySh.Client do
     :timeout,
     :max_retries,
     :cache,
+    :cache_timeout,
+    :on_cache_error,
     :split_long_texts,
     :api_key,
     :publishable_key,
@@ -37,7 +39,10 @@ defmodule DetoxifySh.Client do
           base_url: String.t(),
           timeout: pos_integer(),
           max_retries: non_neg_integer(),
-          cache: atom() | nil,
+          cache: atom() | {module(), Cache.Store.options()} | nil,
+          cache_timeout: pos_integer(),
+          on_cache_error:
+            (term(), Cache.Store.operation() -> any()) | {module(), atom(), [term()]} | nil,
           split_long_texts: boolean(),
           api_key: String.t() | nil,
           publishable_key: String.t() | (-> term()) | nil,
@@ -163,6 +168,20 @@ defmodule DetoxifySh.Client do
       raise ArgumentError, ":split_long_texts must be true or false"
     end
 
+    cache_timeout = setting(options, :cache_timeout, Cache.Store.default_timeout())
+    on_cache_error = setting(options, :on_cache_error, nil)
+
+    unless is_integer(cache_timeout) and cache_timeout > 0 do
+      raise ArgumentError, ":cache_timeout must be milliseconds, more than 0"
+    end
+
+    unless is_nil(on_cache_error) or is_function(on_cache_error, 2) or
+             match?({m, f, a} when is_atom(m) and is_atom(f) and is_list(a), on_cache_error) do
+      raise ArgumentError,
+            ":on_cache_error must be a function of an error and :get or :set, " <>
+              "or {module, function, extra_arguments}"
+    end
+
     %__MODULE__{
       mode: mode,
       api_key: api_key,
@@ -170,7 +189,9 @@ defmodule DetoxifySh.Client do
       base_url: String.trim_trailing(base_url, "/"),
       timeout: timeout,
       max_retries: max_retries,
-      cache: cache(Keyword.get(options, :cache, true)),
+      cache: cache(Keyword.get_lazy(options, :cache, &configured_cache/0)),
+      cache_timeout: cache_timeout,
+      on_cache_error: on_cache_error,
       split_long_texts: split_long_texts,
       # How to wait before a retry, given milliseconds. For tests; the default waits.
       sleep: Keyword.get(options, :sleep, &Process.sleep/1),
@@ -182,15 +203,25 @@ defmodule DetoxifySh.Client do
     Keyword.get_lazy(options, name, fn -> Application.get_env(:detoxify_sh, name, default) end)
   end
 
+  # `config :detoxify_sh, cache:` sizes the application's memory cache, or turns it off; only
+  # a store there is a setting of the client's. Anything else leaves the client's default.
+  defp configured_cache do
+    case Application.get_env(:detoxify_sh, :cache) do
+      {module, _options} = store when is_atom(module) -> store
+      _ -> true
+    end
+  end
+
   defp cache(true), do: Cache
   defp cache(false), do: nil
   defp cache(nil), do: nil
   defp cache(name) when is_atom(name), do: name
+  defp cache({module, _options} = store) when is_atom(module), do: Cache.Store.new!(store)
 
   defp cache(other) do
     raise ArgumentError,
-          ":cache must be true, false, nil or the name of a DetoxifySh.Cache, got: " <>
-            inspect(other)
+          ":cache must be true, false, nil, the name of a DetoxifySh.Cache or a store " <>
+            "({module, options}), got: " <> inspect(other)
   end
 
   # A publishable key as given or fetched, or the reason it cannot be one. The reason never
@@ -280,6 +311,25 @@ defmodule DetoxifySh.Client do
   end
 
   # One request's worth of text: from the cache, or from the API with retries.
+  defp analyze_one(%__MODULE__{cache: {store, options}} = client, text) do
+    key = Cache.Store.key(client.base_url, text)
+
+    with {:ok, value} <- store_call(client, :get, store, [key, options]),
+         {:ok, result} <- result(decode(value)) do
+      {:ok, result}
+    else
+      # A miss, a failure, or something kept there that is not a result.
+      _ ->
+        with {:ok, result} <-
+               call(client, "/v1/analyze", Jason.encode!(%{text: text}), &result/1) do
+          # Waited for, up to the limit, so the result is kept by the time the caller has it.
+          ttl = Cache.Store.ttl_seconds()
+          store_call(client, :set, store, [key, Cache.Store.encode(result), ttl, options])
+          {:ok, result}
+        end
+    end
+  end
+
   defp analyze_one(client, text) do
     # The default cache is shared by every client in the node, so a result is kept per API,
     # not only per text: a client of one address never answers from another's results.
@@ -296,6 +346,35 @@ defmodule DetoxifySh.Client do
           {:ok, result}
         end
     end
+  end
+
+  # One read or write of the store. Whatever goes wrong is reported and answers `:miss`.
+  defp store_call(client, operation, store, arguments) do
+    case Cache.Store.call(store, operation, arguments, client.cache_timeout) do
+      {:ok, value} when operation == :get and is_binary(value) ->
+        {:ok, value}
+
+      {:error, reason} ->
+        report(client.on_cache_error, reason, operation)
+        :miss
+
+      _ ->
+        :miss
+    end
+  end
+
+  defp report(nil, _reason, _operation), do: :ok
+
+  defp report(hook, reason, operation) do
+    case hook do
+      {module, function, extra} -> apply(module, function, [reason, operation | extra])
+      function -> function.(reason, operation)
+    end
+  rescue
+    # A hook that fails must not fail the call either.
+    _ -> :ok
+  catch
+    _kind, _reason -> :ok
   end
 
   # One call to the API: its attempts, the waits between them, and one change of key.

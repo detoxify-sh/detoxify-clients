@@ -201,3 +201,69 @@ null` keeps results until they are pushed out. Errors are never kept.
 The cache belongs to the client, so keep one client and reuse it. A request's text can be up
 to 20,000 characters, so at the default size the cache holds a few tens of megabytes at most. Turn it off with
 `cache: false` (or `null`, or `maxSize: 0`).
+
+### A shared cache: Redis, PostgreSQL, MariaDB and others
+
+Memory is per process. To share results between processes or servers, give `cache` a store.
+The client then keeps results there, in place of memory. You pass a connection you already
+have; this package depends on no driver.
+
+```ts
+import { Detoxify } from "detoxify-sh";
+import { redisStore } from "detoxify-sh/cache/redis";
+import { createClient } from "redis";
+
+const redis = await createClient({ url: process.env.REDIS_URL }).connect();
+const detoxify = new Detoxify({ cache: redisStore(redis) });
+```
+
+`redisStore` takes a `redis` or `ioredis` client (single or cluster), so it works with Redis,
+Valkey, KeyDB and Dragonfly.
+
+```ts
+import { sqlStore } from "detoxify-sh/cache/sql";
+import pg from "pg";
+
+const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL });
+const cache = sqlStore(pool, { dialect: "postgres" }); // or "mysql" (MariaDB too), "sqlite"
+
+await cache.createTable(); // once; or put sqlStatements({ dialect }).createTable in a migration
+const detoxify = new Detoxify({ cache });
+```
+
+`sqlStore` takes a `pg`, `mysql2/promise` or `mariadb` connection or pool, or a `node:sqlite`
+or `better-sqlite3` database. It uses one table, `detoxify_cache` (`table` names another),
+and never creates it unasked. Rows past their time are never read; call
+`cache.purgeExpired()` from a scheduled job to delete them.
+
+What a store holds:
+
+- **The key is a hash, never the text**: `detoxify:v1:` and the SHA-256 of the API's address
+  and the text. The value is the scores as JSON.
+- **Every Detoxify client uses the same keys and values**, so services in different languages
+  share one store.
+- **A result is kept six hours** from when it was fetched. `ttlSeconds` on either store
+  changes that.
+
+A store never fails a call. If a read fails, or takes longer than `cacheTimeoutMs` (default
+250), the client calls the API; if a write does, the result is not kept. Pass `onCacheError`
+to hear of it:
+
+```ts
+new Detoxify({
+  cache: redisStore(redis),
+  cacheTimeoutMs: 100,
+  onCacheError: (error, operation) => console.warn("detoxify cache", operation, error),
+});
+```
+
+Anything else is two functions:
+
+```ts
+import type { CacheStore } from "detoxify-sh";
+
+const store: CacheStore = {
+  get: (key) => memcached.get(key), // a string, or null
+  set: (key, value, ttlSeconds) => memcached.set(key, value, ttlSeconds),
+};
+```

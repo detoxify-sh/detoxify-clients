@@ -30,6 +30,12 @@ pub(crate) type KeyFn = Arc<dyn Fn() -> Result<String, BoxError> + Send + Sync>;
 /// The Detoxify API, answering on the calling thread. It behaves exactly as
 /// [`crate::Detoxify`] does: the same options, errors, retries and cache. Clones share one
 /// connection pool and one cache.
+///
+/// A cache store ([`CacheStore`](crate::CacheStore)) is async, so this client drives its
+/// futures on the calling thread, with a small runtime of its own. A connection made on
+/// another runtime works as long as that runtime is still running. The time limit can end a
+/// store's wait, not code that blocks the thread: a store that blocks needs its driver's own
+/// timeout.
 #[derive(Clone)]
 pub struct Detoxify {
     inner: Arc<Inner>,
@@ -42,6 +48,8 @@ struct Inner {
     key_fn: Option<KeyFn>,
     /// Held while a publishable key is fetched, so calls made together share one fetch.
     fetching_key: Mutex<()>,
+    /// What drives a cache store's futures on the calling thread. `None` without a store.
+    runtime: Option<tokio::runtime::Runtime>,
 }
 
 impl Detoxify {
@@ -109,6 +117,18 @@ impl Detoxify {
     fn analyze_one(&self, text: &str) -> Result<AnalyzeResult, Error> {
         let settings = &self.inner.settings;
 
+        if let (Some(shared), Some(runtime)) = (&settings.shared, &self.inner.runtime) {
+            let key = settings.store_key(text);
+
+            if let Some(result) = runtime.block_on(shared.get(&key)) {
+                return Ok(result);
+            }
+            let result = self.call(&settings.url, Settings::body(text))?;
+
+            runtime.block_on(shared.set(&key, &result));
+
+            return Ok(result);
+        }
         if let Some(result) = settings.cached(text) {
             return Ok(result);
         }
@@ -227,6 +247,18 @@ impl Builder<Detoxify> {
         let sleep = self
             .blocking_sleep
             .unwrap_or_else(|| Arc::new(std::thread::sleep));
+        // A store is async. Its calls are few and short, so one small runtime, driven by
+        // whichever thread is calling, is enough; `enable_time` is what its time limit needs.
+        let runtime = settings
+            .shared
+            .is_some()
+            .then(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_time()
+                    .build()
+            })
+            .transpose()
+            .map_err(BuildError::Runtime)?;
 
         Ok(Detoxify {
             inner: Arc::new(Inner {
@@ -235,6 +267,7 @@ impl Builder<Detoxify> {
                 sleep,
                 key_fn: self.blocking_key_fn,
                 fetching_key: Mutex::new(()),
+                runtime,
             }),
         })
     }

@@ -8,7 +8,8 @@
 // network failures) are retried, waiting as the API asks or backing off. A call the API
 // served but whose answer was lost on the way back is charged again when retried.
 //
-// Results are cached in memory (see WithCache); errors never are. A Client is safe for
+// Results are cached in memory (see WithCache), or in a store processes share (see
+// WithCacheStore); errors never are. A Client is safe for
 // concurrent use; keep one and reuse it.
 //
 // A text longer than one request takes (MaxTextLength) is sent in segments (see
@@ -95,9 +96,13 @@ type Client struct {
 	splitLong  bool
 	httpClient *http.Client
 	userAgent  string
-	cache      *lru[string, AnalyzeResult] // nil: off
-	sleep      func(context.Context, time.Duration) error
-	now        func() time.Time
+	cache      *lru[string, AnalyzeResult] // nil: off, or a store is used
+	// store, when set, keeps the results in place of cache.
+	store        CacheStore
+	cacheTimeout time.Duration
+	onCacheError func(CacheOperation, error)
+	sleep        func(context.Context, time.Duration) error
+	now          func() time.Time
 }
 
 // An Option configures a Client.
@@ -114,6 +119,9 @@ type settings struct {
 	maxRetries     int
 	splitLong      bool
 	cache          *CacheOptions
+	store          CacheStore
+	cacheTimeout   time.Duration
+	onCacheError   func(CacheOperation, error)
 	httpClient     *http.Client
 	sleep          func(context.Context, time.Duration) error
 	now            func() time.Time
@@ -146,9 +154,11 @@ func WithMaxRetries(n int) Option {
 
 // WithCache sets how recent results are kept in memory, so analyzing the same text again
 // neither calls the API nor is charged. The default keeps 1,000 results, each for six hours.
-// WithCache(nil), or a MaxSize of 0, turns it off.
+// WithCache(nil), or a MaxSize of 0, turns it off. To keep results somewhere processes can
+// share, see WithCacheStore.
 func WithCache(cache *CacheOptions) Option {
 	return func(s *settings) {
+		s.store = nil
 		if cache == nil {
 			s.cache = &CacheOptions{}
 			return
@@ -183,8 +193,8 @@ func withNow(now func() time.Time) Option {
 }
 
 // New returns a Client. It panics on a setting that cannot work (a negative MaxRetries, a
-// timeout that is not positive, a negative cache size), as those are mistakes in the code
-// calling it rather than conditions to handle.
+// timeout or cache timeout that is not positive, a negative cache size), as those are
+// mistakes in the code calling it rather than conditions to handle.
 //
 // A key in the wrong place is not a panic, because keys come from configuration that is
 // often right on one machine and wrong on the next: an API key in client mode, or a
@@ -193,14 +203,15 @@ func withNow(now func() time.Time) Option {
 // before anything is sent.
 func New(options ...Option) *Client {
 	s := settings{
-		baseURL:    DefaultBaseURL,
-		timeout:    DefaultTimeout,
-		maxRetries: DefaultMaxRetries,
-		splitLong:  true,
-		cache:      &CacheOptions{MaxSize: DefaultCacheMaxSize},
-		httpClient: http.DefaultClient,
-		sleep:      sleepFor,
-		now:        time.Now,
+		baseURL:      DefaultBaseURL,
+		timeout:      DefaultTimeout,
+		maxRetries:   DefaultMaxRetries,
+		splitLong:    true,
+		cache:        &CacheOptions{MaxSize: DefaultCacheMaxSize},
+		cacheTimeout: DefaultCacheTimeout,
+		httpClient:   http.DefaultClient,
+		sleep:        sleepFor,
+		now:          time.Now,
 	}
 	for _, option := range options {
 		option(&s)
@@ -213,6 +224,9 @@ func New(options ...Option) *Client {
 	}
 	if s.cache.MaxSize < 0 {
 		panic("detoxify: CacheOptions.MaxSize must be 0 or more")
+	}
+	if s.cacheTimeout <= 0 {
+		panic("detoxify: the cache timeout must be more than 0")
 	}
 	if s.httpClient == nil {
 		s.httpClient = http.DefaultClient
@@ -235,10 +249,13 @@ func New(options ...Option) *Client {
 		httpClient: s.httpClient,
 		userAgent: fmt.Sprintf("detoxify-sh-go/%s (go/%s)",
 			Version, strings.TrimPrefix(runtime.Version(), "go")),
-		sleep: s.sleep,
-		now:   s.now,
+		sleep:        s.sleep,
+		now:          s.now,
+		store:        s.store,
+		cacheTimeout: s.cacheTimeout,
+		onCacheError: s.onCacheError,
 	}
-	if s.cache.MaxSize > 0 {
+	if s.store == nil && s.cache.MaxSize > 0 {
 		maxAge := s.cache.MaxAge
 		if maxAge == 0 {
 			maxAge = DefaultCacheMaxAge
@@ -339,7 +356,13 @@ func (c *Client) AnalyzeSegments(ctx context.Context, text string) ([]AnalyzeRes
 // analyzeOne scores one request's worth of text: from the cache, or from the API with
 // retries.
 func (c *Client) analyzeOne(ctx context.Context, text string) (*AnalyzeResult, error) {
-	if c.cache != nil {
+	key := ""
+	if c.store != nil {
+		key = CacheKey(c.baseURL, text)
+		if cached := c.fromStore(ctx, key); cached != nil {
+			return cached, nil
+		}
+	} else if c.cache != nil {
 		// AnalyzeResult holds only values, so handing out a copy of the cached one leaves the
 		// cache untouched by whatever the caller does with it.
 		if cached, ok := c.cache.get(text); ok {
@@ -356,7 +379,9 @@ func (c *Client) analyzeOne(ctx context.Context, text string) (*AnalyzeResult, e
 	if err != nil {
 		return nil, err
 	}
-	if c.cache != nil {
+	if c.store != nil {
+		c.toStore(ctx, key, result)
+	} else if c.cache != nil {
 		c.cache.set(text, *result)
 	}
 	return result, nil

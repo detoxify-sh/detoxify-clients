@@ -21,6 +21,32 @@ jobs:
   node:
     if: ${{ !inputs.language || inputs.language == 'node' }}
     runs-on: ubuntu-latest
+    # The stores a client's cache can be kept in, for the tests that only run against real ones.
+    services:
+      redis:
+        image: redis:8
+        ports: ["6379:6379"]
+        options: --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 5s --health-retries 10
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_PASSWORD: detoxify
+          POSTGRES_DB: detoxify
+        ports: ["5432:5432"]
+        options: --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 10
+      mariadb:
+        image: mariadb:11
+        env:
+          MARIADB_ROOT_PASSWORD: detoxify
+          MARIADB_DATABASE: detoxify
+          MARIADB_USER: detoxify
+          MARIADB_PASSWORD: detoxify
+        ports: ["3306:3306"]
+        options: --health-cmd "healthcheck.sh --connect --innodb_initialized" --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      DETOXIFY_TEST_REDIS_URL: redis://127.0.0.1:6379
+      DETOXIFY_TEST_POSTGRES_URL: postgres://postgres:detoxify@127.0.0.1:5432/detoxify
+      DETOXIFY_TEST_MYSQL_URL: mysql://detoxify:detoxify@127.0.0.1:3306/detoxify
     strategy:
       matrix:
         node: ["22", "24"]
@@ -60,6 +86,32 @@ jobs:
   python:
     if: ${{ !inputs.language || inputs.language == 'python' }}
     runs-on: ubuntu-latest
+    # The stores a client's cache can be kept in, for the tests that only run against real ones.
+    services:
+      redis:
+        image: redis:8
+        ports: ["6379:6379"]
+        options: --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 5s --health-retries 10
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_PASSWORD: detoxify
+          POSTGRES_DB: detoxify
+        ports: ["5432:5432"]
+        options: --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 10
+      mariadb:
+        image: mariadb:11
+        env:
+          MARIADB_ROOT_PASSWORD: detoxify
+          MARIADB_DATABASE: detoxify
+          MARIADB_USER: detoxify
+          MARIADB_PASSWORD: detoxify
+        ports: ["3306:3306"]
+        options: --health-cmd "healthcheck.sh --connect --innodb_initialized" --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      DETOXIFY_TEST_REDIS_URL: redis://127.0.0.1:6379
+      DETOXIFY_TEST_POSTGRES_URL: postgres://postgres:detoxify@127.0.0.1:5432/detoxify
+      DETOXIFY_TEST_MYSQL_URL: mysql://detoxify:detoxify@127.0.0.1:3306/detoxify
     strategy:
       matrix:
         python: ["3.10", "3.14"]
@@ -76,6 +128,32 @@ jobs:
   ruby:
     if: ${{ !inputs.language || inputs.language == 'ruby' }}
     runs-on: ubuntu-latest
+    # The stores a client's cache can be kept in, for the tests that only run against real ones.
+    services:
+      redis:
+        image: redis:8
+        ports: ["6379:6379"]
+        options: --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 5s --health-retries 10
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_PASSWORD: detoxify
+          POSTGRES_DB: detoxify
+        ports: ["5432:5432"]
+        options: --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 10
+      mariadb:
+        image: mariadb:11
+        env:
+          MARIADB_ROOT_PASSWORD: detoxify
+          MARIADB_DATABASE: detoxify
+          MARIADB_USER: detoxify
+          MARIADB_PASSWORD: detoxify
+        ports: ["3306:3306"]
+        options: --health-cmd "healthcheck.sh --connect --innodb_initialized" --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      DETOXIFY_TEST_REDIS_URL: redis://127.0.0.1:6379
+      DETOXIFY_TEST_POSTGRES_URL: postgres://postgres:detoxify@127.0.0.1:5432/detoxify
+      DETOXIFY_TEST_MYSQL_URL: mysql://detoxify:detoxify@127.0.0.1:3306/detoxify
     strategy:
       matrix:
         ruby: ["3.2", "4.0"]
@@ -84,16 +162,49 @@ jobs:
         working-directory: ruby
     steps:
       - uses: actions/checkout@v4
+      # mysql2 is in a Gemfile group of its own, because it builds against this library.
+      - run: sudo apt-get update && sudo apt-get install -y libmariadb-dev
+        working-directory: .
       - uses: ruby/setup-ruby@v1
         with:
           ruby-version: ${{ matrix.ruby }}
           bundler-cache: true
           working-directory: ruby
+        env:
+          BUNDLE_WITH: mysql
       - run: bundle exec rake
+        env:
+          BUNDLE_WITH: mysql
 
   php:
     if: ${{ !inputs.language || inputs.language == 'php' }}
     runs-on: ubuntu-latest
+    # The stores a client's cache can be kept in, for the tests that only run against real ones.
+    services:
+      redis:
+        image: redis:8
+        ports: ["6379:6379"]
+        options: --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 5s --health-retries 10
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_PASSWORD: detoxify
+          POSTGRES_DB: detoxify
+        ports: ["5432:5432"]
+        options: --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 10
+      mariadb:
+        image: mariadb:11
+        env:
+          MARIADB_ROOT_PASSWORD: detoxify
+          MARIADB_DATABASE: detoxify
+          MARIADB_USER: detoxify
+          MARIADB_PASSWORD: detoxify
+        ports: ["3306:3306"]
+        options: --health-cmd "healthcheck.sh --connect --innodb_initialized" --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      DETOXIFY_TEST_REDIS_URL: redis://127.0.0.1:6379
+      DETOXIFY_TEST_POSTGRES_URL: postgres://postgres:detoxify@127.0.0.1:5432/detoxify
+      DETOXIFY_TEST_MYSQL_URL: mysql://detoxify:detoxify@127.0.0.1:3306/detoxify
     strategy:
       matrix:
         php: ["8.2", "8.5"]
@@ -102,7 +213,7 @@ jobs:
       - uses: shivammathur/setup-php@v2
         with:
           php-version: ${{ matrix.php }}
-          extensions: curl, json
+          extensions: curl, json, pdo_sqlite, pdo_pgsql, pdo_mysql, redis
       # PHPUnit 12 needs PHP 8.3, so 8.2 resolves PHPUnit 11.
       - run: composer update --no-interaction --no-progress
       - run: composer test
@@ -111,6 +222,32 @@ jobs:
   java:
     if: ${{ !inputs.language || inputs.language == 'java' }}
     runs-on: ubuntu-latest
+    # The stores a client's cache can be kept in, for the tests that only run against real ones.
+    services:
+      redis:
+        image: redis:8
+        ports: ["6379:6379"]
+        options: --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 5s --health-retries 10
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_PASSWORD: detoxify
+          POSTGRES_DB: detoxify
+        ports: ["5432:5432"]
+        options: --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 10
+      mariadb:
+        image: mariadb:11
+        env:
+          MARIADB_ROOT_PASSWORD: detoxify
+          MARIADB_DATABASE: detoxify
+          MARIADB_USER: detoxify
+          MARIADB_PASSWORD: detoxify
+        ports: ["3306:3306"]
+        options: --health-cmd "healthcheck.sh --connect --innodb_initialized" --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      DETOXIFY_TEST_REDIS_URL: redis://127.0.0.1:6379
+      DETOXIFY_TEST_POSTGRES_URL: postgres://postgres:detoxify@127.0.0.1:5432/detoxify
+      DETOXIFY_TEST_MYSQL_URL: mysql://detoxify:detoxify@127.0.0.1:3306/detoxify
     strategy:
       matrix:
         java: ["11", "21"]
@@ -129,6 +266,32 @@ jobs:
   dotnet:
     if: ${{ !inputs.language || inputs.language == 'dotnet' }}
     runs-on: ubuntu-latest
+    # The stores a client's cache can be kept in, for the tests that only run against real ones.
+    services:
+      redis:
+        image: redis:8
+        ports: ["6379:6379"]
+        options: --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 5s --health-retries 10
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_PASSWORD: detoxify
+          POSTGRES_DB: detoxify
+        ports: ["5432:5432"]
+        options: --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 10
+      mariadb:
+        image: mariadb:11
+        env:
+          MARIADB_ROOT_PASSWORD: detoxify
+          MARIADB_DATABASE: detoxify
+          MARIADB_USER: detoxify
+          MARIADB_PASSWORD: detoxify
+        ports: ["3306:3306"]
+        options: --health-cmd "healthcheck.sh --connect --innodb_initialized" --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      DETOXIFY_TEST_REDIS_URL: redis://127.0.0.1:6379
+      DETOXIFY_TEST_POSTGRES_URL: postgres://postgres:detoxify@127.0.0.1:5432/detoxify
+      DETOXIFY_TEST_MYSQL_URL: mysql://detoxify:detoxify@127.0.0.1:3306/detoxify
     strategy:
       matrix:
         # net8.0 runs the netstandard2.0 build; net10.0 the net10.0 one.
@@ -149,6 +312,32 @@ jobs:
   go:
     if: ${{ !inputs.language || inputs.language == 'go' }}
     runs-on: ubuntu-latest
+    # The stores a client's cache can be kept in, for the tests that only run against real ones.
+    services:
+      redis:
+        image: redis:8
+        ports: ["6379:6379"]
+        options: --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 5s --health-retries 10
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_PASSWORD: detoxify
+          POSTGRES_DB: detoxify
+        ports: ["5432:5432"]
+        options: --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 10
+      mariadb:
+        image: mariadb:11
+        env:
+          MARIADB_ROOT_PASSWORD: detoxify
+          MARIADB_DATABASE: detoxify
+          MARIADB_USER: detoxify
+          MARIADB_PASSWORD: detoxify
+        ports: ["3306:3306"]
+        options: --health-cmd "healthcheck.sh --connect --innodb_initialized" --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      DETOXIFY_TEST_REDIS_URL: redis://127.0.0.1:6379
+      DETOXIFY_TEST_POSTGRES_URL: postgres://postgres:detoxify@127.0.0.1:5432/detoxify
+      DETOXIFY_TEST_MYSQL_URL: mysql://detoxify:detoxify@127.0.0.1:3306/detoxify
     strategy:
       matrix:
         go: ["1.25", "stable"]
@@ -162,6 +351,14 @@ jobs:
       - working-directory: go
         run: |
           test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
+          go vet ./...
+          go test -race -count=1 ./...
+      # The cache stores against real Redis, PostgreSQL, MariaDB and SQLite. Their drivers
+      # are in a module of their own, so the client's go.mod stays without dependencies;
+      # they need a newer Go than the client does.
+      - if: matrix.go == 'stable'
+        working-directory: go/storetest
+        run: |
           go vet ./...
           go test -race -count=1 ./...
 
@@ -208,6 +405,32 @@ jobs:
   elixir:
     if: ${{ !inputs.language || inputs.language == 'elixir' }}
     runs-on: ubuntu-latest
+    # The stores a client's cache can be kept in, for the tests that only run against real ones.
+    services:
+      redis:
+        image: redis:8
+        ports: ["6379:6379"]
+        options: --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 5s --health-retries 10
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_PASSWORD: detoxify
+          POSTGRES_DB: detoxify
+        ports: ["5432:5432"]
+        options: --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 10
+      mariadb:
+        image: mariadb:11
+        env:
+          MARIADB_ROOT_PASSWORD: detoxify
+          MARIADB_DATABASE: detoxify
+          MARIADB_USER: detoxify
+          MARIADB_PASSWORD: detoxify
+        ports: ["3306:3306"]
+        options: --health-cmd "healthcheck.sh --connect --innodb_initialized" --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      DETOXIFY_TEST_REDIS_URL: redis://127.0.0.1:6379
+      DETOXIFY_TEST_POSTGRES_URL: postgres://postgres:detoxify@127.0.0.1:5432/detoxify
+      DETOXIFY_TEST_MYSQL_URL: mysql://detoxify:detoxify@127.0.0.1:3306/detoxify
     strategy:
       matrix:
         include:
@@ -231,6 +454,32 @@ jobs:
   rust:
     if: ${{ !inputs.language || inputs.language == 'rust' }}
     runs-on: ubuntu-latest
+    # The stores a client's cache can be kept in, for the tests that only run against real ones.
+    services:
+      redis:
+        image: redis:8
+        ports: ["6379:6379"]
+        options: --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 5s --health-retries 10
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_PASSWORD: detoxify
+          POSTGRES_DB: detoxify
+        ports: ["5432:5432"]
+        options: --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 10
+      mariadb:
+        image: mariadb:11
+        env:
+          MARIADB_ROOT_PASSWORD: detoxify
+          MARIADB_DATABASE: detoxify
+          MARIADB_USER: detoxify
+          MARIADB_PASSWORD: detoxify
+        ports: ["3306:3306"]
+        options: --health-cmd "healthcheck.sh --connect --innodb_initialized" --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      DETOXIFY_TEST_REDIS_URL: redis://127.0.0.1:6379
+      DETOXIFY_TEST_POSTGRES_URL: postgres://postgres:detoxify@127.0.0.1:5432/detoxify
+      DETOXIFY_TEST_MYSQL_URL: mysql://detoxify:detoxify@127.0.0.1:3306/detoxify
     strategy:
       matrix:
         rust: ["1.85", "stable"]

@@ -30,7 +30,9 @@ DetoxifySh::Client.new(
   base_url: "https://api.detoxify.sh", # the default
   timeout: 30, # seconds, per attempt
   max_retries: 2,
-  cache: { max_size: 1000, max_age: 6 * 60 * 60 }, # the default; false turns it off
+  cache: { max_size: 1000, max_age: 6 * 60 * 60 }, # the default; false turns it off; or a store
+  cache_timeout: 0.25, # seconds, for each read or write of a store; see A shared cache
+  on_cache_error: nil, # called with the error and :get or :set when a store fails
   split_long_texts: true # the default; see Long texts
 )
 ```
@@ -186,3 +188,101 @@ used go first), each for `max_age` seconds after it was fetched, however often i
 
 The cache belongs to the client and is safe to share between threads, so keep one client and
 reuse it. A request's text can be up to 20,000 characters, so at the default size the cache holds a few tens of megabytes at most. Turn it off with `cache: false` (or `nil`, or `max_size: 0`).
+
+### A shared cache: Redis, PostgreSQL, MariaDB and others
+
+Memory is per process. To share results between processes or servers, give `cache` a store.
+The client then keeps results there, in place of memory. You pass a connection you already
+have; this gem depends on no driver.
+
+```ruby
+require "detoxify_sh"
+require "redis"
+
+redis = Redis.new(url: ENV["REDIS_URL"], timeout: 0.25)
+detoxify = DetoxifySh::Client.new(cache: DetoxifySh::RedisStore.new(redis))
+```
+
+`RedisStore` takes a `redis` gem client, a `redis-client` one, or a pool of either (a
+`ConnectionPool`, or anything else with `with`), so it works with Redis, Valkey, KeyDB and
+Dragonfly.
+
+```ruby
+require "pg"
+
+database = PG.connect(ENV["DATABASE_URL"])
+cache = DetoxifySh::SqlStore.new(database, dialect: :postgres) # or :mysql (MariaDB too), :sqlite
+
+cache.create_table # once; or put cache.statements.create_table in a migration
+detoxify = DetoxifySh::Client.new(cache: cache)
+```
+
+`SqlStore` takes a `pg` connection, a `mysql2` client or a `sqlite3` database, or a pool of
+them. It uses one table, `detoxify_cache` (`table:` names another), and never creates it
+unasked. Rows past their time are never read; call `cache.purge_expired` from a scheduled job to
+delete them.
+
+It also takes anything you can `call` with a block that is handed a connection, which is how to
+use the connections Sequel or Active Record already hold:
+
+```ruby
+# Sequel
+cache = DetoxifySh::SqlStore.new(DB.method(:synchronize), dialect: :postgres)
+
+# Active Record
+pool = ActiveRecord::Base.connection_pool
+lend = ->(&use) { pool.with_connection { |connection| use.call(connection.raw_connection) } }
+cache = DetoxifySh::SqlStore.new(lend, dialect: :postgres)
+```
+
+What a store holds:
+
+- **The key is a hash, never the text**: `detoxify:v1:` and the SHA-256 of the API's address
+  and the text. The value is the scores as JSON.
+- **Every Detoxify client uses the same keys and values**, so services in different languages
+  share one store.
+- **A result is kept six hours** from when it was fetched. `ttl_seconds:` on either store
+  changes that.
+
+A store never fails a call. If a read raises, or takes longer than `cache_timeout` (0.25
+seconds by default), the client calls the API; if a write does, the result is not kept. Pass
+`on_cache_error` to hear of it:
+
+```ruby
+DetoxifySh::Client.new(
+  cache: DetoxifySh::RedisStore.new(redis),
+  cache_timeout: 0.1,
+  on_cache_error: ->(error, operation) { warn "detoxify cache #{operation}: #{error.message}" }
+)
+```
+
+How the time limit works, because Ruby cannot safely stop a call that is waiting on a driver:
+
+- **The store is called on a thread of the client's own**, and the client stops waiting for it
+  at the limit. The late call is left to finish; it is never interrupted, which could leave a
+  connection half-read. So a store must not depend on the thread it is called from (the Active
+  Record example above takes its connection inside the call for that reason).
+- **While a late call has not finished, the client skips the store**: reads are misses and
+  writes are dropped at once, each reported to `on_cache_error`. A store that hangs costs a
+  call the limit once, not every time, and is used again as soon as it answers.
+- **Give your driver a timeout of its own too** (`timeout:` for `redis`, `connect_timeout` and
+  `statement_timeout` for PostgreSQL, `read_timeout:` for `mysql2`). It is what ends a call
+  that hangs and frees its connection.
+- `cache_timeout: nil` calls the store on your own thread with no limit but the driver's.
+
+One connection is used by one call at a time; with a pool, calls from different threads each
+take their own.
+
+Anything else is two methods:
+
+```ruby
+class MemcachedStore
+  def initialize(dalli) = @dalli = dalli
+
+  def get(key) = @dalli.get(key) # a String, or nil
+
+  def set(key, value, ttl_seconds) = @dalli.set(key, value, ttl_seconds)
+end
+
+detoxify = DetoxifySh::Client.new(cache: MemcachedStore.new(Dalli::Client.new))
+```

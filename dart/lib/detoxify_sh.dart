@@ -19,8 +19,16 @@ export 'src/client.dart'
     show Detoxify, DetoxifyMode, PublishableKeyProvider, defaultBaseUrl;
 export 'src/device.dart' show DeviceKey, DeviceSigner;
 export 'src/errors.dart' hide configurationException, exceptionFor;
-export 'src/lru.dart'
-    show CacheOptions, defaultCacheMaxAge, defaultCacheMaxSize;
 export 'src/result.dart' show AnalyzeResult, PublishableKey, Scores;
 export 'src/segments.dart' show maxTextLength;
+export 'src/store.dart'
+    show
+        CacheErrorHandler,
+        CacheOperation,
+        CacheOptions,
+        CacheStore,
+        DetoxifyCache,
+        defaultCacheMaxAge,
+        defaultCacheMaxSize,
+        defaultCacheTimeout;
 export 'src/version.dart';

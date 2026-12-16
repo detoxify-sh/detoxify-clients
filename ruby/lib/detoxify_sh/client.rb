@@ -34,7 +34,8 @@ module DetoxifySh
   # served but whose answer was lost on the way back is charged again when retried.
   #
   # Results are kept in memory, so analyzing the same text again neither calls the API nor is
-  # charged: by default 1000 of them, each for six hours. Errors are never kept.
+  # charged: by default 1000 of them, each for six hours. Errors are never kept. Given a store
+  # (see Store) as `cache:`, results are kept there and shared by every process that uses it.
   #
   # A text longer than one request takes (MAX_TEXT_LENGTH) is sent as several, one after
   # another: see `analyze` and `analyze_segments`.
@@ -81,13 +82,18 @@ module DetoxifySh
     # api_key (server mode): defaults to DETOXIFY_API_KEY; nil calls without a key, with the small
     # anonymous allowance. timeout: seconds, per attempt. cache: true for the defaults, a Hash
     # of max_size and max_age (seconds, or nil for no limit) to change them, or false or nil to
-    # keep no results. split_long_texts: sends a text longer than MAX_TEXT_LENGTH as several
+    # keep no results; or a store (see Store, RedisStore, SqlStore), which then holds the results
+    # in place of memory. cache_timeout: seconds one read or write of a store may take (nil
+    # for no limit of the client's own). on_cache_error: called with the error and :get or
+    # :set when a store fails or is too slow; the call it was part of goes on regardless.
+    # split_long_texts: sends a text longer than MAX_TEXT_LENGTH as several
     # requests, cut between sentences where it can be, each charged as one; with false a long
     # text is sent whole and the API refuses it (InvalidRequestError). sleep: how to wait
     # before a retry (for tests; it is given seconds).
     def initialize(api_key: :from_environment, base_url: DEFAULT_BASE_URL, timeout: 30,
                    max_retries: 2, cache: true, split_long_texts: true,
-                   sleep: ->(seconds) { Kernel.sleep(seconds) }, mode: nil, publishable_key: nil)
+                   sleep: ->(seconds) { Kernel.sleep(seconds) }, mode: nil, publishable_key: nil,
+                   cache_timeout: Store::DEFAULT_TIMEOUT, on_cache_error: nil)
       # A publishable key, or a way to fetch one, says where the client runs.
       mode = publishable_key.nil? || publishable_key == "" ? :server : :client if mode.nil?
       @mode = mode.respond_to?(:to_sym) ? mode.to_sym : mode
@@ -100,7 +106,16 @@ module DetoxifySh
       @max_retries = max_retries
       @split_long_texts = split_long_texts ? true : false
       @sleep = sleep
-      @cache = make_cache(cache)
+      @store = Store.store?(cache) ? cache : nil
+      @cache = @store ? nil : make_cache(cache)
+      unless cache_timeout.nil? || (cache_timeout.is_a?(Numeric) && cache_timeout.positive?)
+        raise ArgumentError, "cache_timeout must be more than 0, or nil."
+      end
+
+      @cache_timeout = cache_timeout
+      @on_cache_error = on_cache_error
+      @store_lock = Mutex.new
+      @store_late = []
     end
 
     def inspect
@@ -232,12 +247,65 @@ module DetoxifySh
 
     # One request's worth of text: from the cache, or from the API with retries.
     def analyze_one(text)
+      return analyze_through_store(text) if @store
+
       cached = @cache&.get(text)
       return cached if cached
 
-      result = perform("/v1/analyze", JSON.generate({ text: text.encode(Encoding::UTF_8) })) { |data| read_result(data) }
+      result = fetch_result(text)
       @cache&.set(text, result)
       result
+    end
+
+    def fetch_result(text)
+      perform("/v1/analyze", JSON.generate({ text: text.encode(Encoding::UTF_8) })) { |data| read_result(data) }
+    end
+
+    def analyze_through_store(text)
+      key = Store.key(@base_url, text)
+      cached = Store.decode(store_call(:get) { @store.get(key) })
+      return cached if cached
+
+      result = fetch_result(text)
+      # Waited for, up to the limit, so the result is kept by the time the caller has it.
+      store_call(:set) { @store.set(key, Store.encode(result), Store::DEFAULT_TTL_SECONDS) }
+      result
+    end
+
+    # One read or write of the store, which may raise or never answer. Neither may fail the
+    # call it is part of: each is reported and answers nothing.
+    def store_call(operation, &call)
+      @cache_timeout ? within_limit(operation, call) : call.call
+    rescue StandardError => e
+      begin
+        @on_cache_error&.call(e, operation)
+      rescue StandardError
+        # A hook that raises must not fail the call either.
+      end
+      nil
+    end
+
+    # Ruby cannot safely stop a call that is blocked in a driver: Timeout.timeout raises in
+    # the middle of it and can leave the connection half-read, so that a later read gets an
+    # earlier answer. So the store is called on a thread of its own, and one that is late is
+    # left to finish there. Until it has, the store is not called again but skipped: a store
+    # that hangs costs one wait and one thread for each caller, not for each call, and the
+    # client never has two calls on a connection that the program gave only one.
+    def within_limit(operation, call)
+      late = @store_lock.synchronize do
+        @store_late.select!(&:alive?)
+        @store_late.any?
+      end
+      raise Timeout::Error, "The cache store's #{operation} was skipped: an earlier call has not answered." if late
+
+      worker = Thread.new do
+        Thread.current.report_on_exception = false
+        call.call
+      end
+      return worker.value if worker.join(@cache_timeout)
+
+      @store_lock.synchronize { @store_late << worker }
+      raise Timeout::Error, "The cache store's #{operation} took longer than #{@cache_timeout} s."
     end
 
     # One call to the API: its attempts, the waits between them, and one change of key.
@@ -272,7 +340,7 @@ module DetoxifySh
       when true then LRUCache.new
       when false, nil then nil
       when Hash then LRUCache.new(**cache)
-      else raise ArgumentError, "cache must be true, false, nil or a Hash of max_size and max_age."
+      else raise ArgumentError, "cache must be true, false, nil, a Hash of max_size and max_age, or a store."
       end
     end
 
@@ -347,13 +415,7 @@ module DetoxifySh
     end
 
     def read_result(data)
-      return nil unless data.is_a?(Hash) && data["model"].is_a?(String) && data["scores"].is_a?(Hash)
-
-      values = SCORE_FIELDS.to_h { |field| [field, data["scores"][field.to_s]] }
-      return nil unless values.values.all?(Numeric)
-
-      # The model's name is frozen too, so a cached result cannot be changed by whoever reads it.
-      AnalyzeResult.new(model: data["model"].freeze, scores: Scores.new(**values.transform_values(&:to_f)))
+      Store.read_result(data)
     end
 
     def read_publishable_key(data)

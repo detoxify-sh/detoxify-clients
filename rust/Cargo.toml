@@ -1,6 +1,6 @@
 [package]
 name = "detoxify-sh"
-version = "1.1.1"
+version = "1.2.0"
 edition = "2024"
 rust-version = "1.85"
 description = "Client for the Detoxify API: toxicity scores for any text, from one call."
@@ -21,7 +21,14 @@ name = "detoxify_sh"
 [features]
 default = []
 # `detoxify_sh::blocking::Detoxify`, for code that does not run in an async runtime.
-blocking = ["reqwest/blocking"]
+# `rt` (which reqwest already builds) drives a cache store's futures on the calling thread.
+blocking = ["reqwest/blocking", "tokio/rt"]
+# `cache::RedisStore` straight from a connection of the `redis` crate (1.x).
+redis-1 = ["dep:redis"]
+# `cache::SqlStore` straight from a pool of the `sqlx` crate (0.8), for whichever database
+# your own `sqlx` features name. Named for the version it binds, so a later one can be
+# added beside it.
+sqlx-0_8 = ["dep:sqlx"]
 
 [dependencies]
 # No default features: rustls rather than the platform's OpenSSL, and no HTTP/2, charset
@@ -32,6 +39,11 @@ serde_json = "1"
 thiserror = "2"
 # `sync` for the lock that lets calls in flight together share one fetch of a publishable key.
 tokio = { version = "1", default-features = false, features = ["sync", "time"] }
+# Only with the features of the same names, and then with as little turned on as compiles:
+# no TLS and no database driver, which are the application's choice. `redis` will not build
+# its async half without naming a runtime, and this crate's is Tokio.
+redis = { version = "1", default-features = false, features = ["tokio-comp"], optional = true }
+sqlx = { version = "0.8", default-features = false, optional = true }
 
 [dev-dependencies]
 # The conformance runner checks the User-Agent against the pattern in cases.json.
@@ -39,6 +51,9 @@ regex = "1"
 # Signs device proofs in the tests, as an app would with its own keystore or a crate like this.
 p256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+# The cache stores' tests against a real Redis, PostgreSQL, MariaDB and (in memory) SQLite.
+redis = { version = "1", default-features = false, features = ["tokio-comp", "connection-manager"] }
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres", "mysql", "sqlite"] }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(docsrs)"] }

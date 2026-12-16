@@ -1,0 +1,123 @@
+{
+  "$comment": [
+    "What every client's pluggable cache must do. The cache option takes a store in place of the settings of the memory cache; given one, the client keeps results there and not in memory.",
+    "A store has two operations. get(key) answers the string kept under the key, or nothing. set(key, value, ttlSeconds) keeps the string for that many seconds. Both may fail and both may be slow.",
+    "Key. keyPrefix, then the SHA-256, in lower-case hex, of the UTF-8 bytes of: the client's base address without any slash at its end, a line feed, and the text exactly as it is sent in one request (so a segment of a long text has a key of its own). The text itself is never part of a key. keys lists examples every client must reproduce.",
+    "Value. The JSON object the API answered with: model and scores, the six scores under the API's own names, and nothing else. A client writes it compactly and reads it with the checks it makes on a response. values lists strings every client must read as the result beside them. invalidValues lists strings that are a miss: not JSON, a field missing or of the wrong type. The version is in the key, so a later format never reads as this one.",
+    "Lifetime. A result is kept ttlSeconds from when it was fetched; the client passes that to set and never extends it on a read. An adapter may be given another lifetime, which it uses instead. Errors are never kept, and neither is a publishable key.",
+    "A store never fails a call. A get that fails, or answers something that is not a valid value, is a miss: the client calls the API. A set that fails is dropped. Either is reported to the client's optional cache-error hook with the operation's name (get or set); nothing is logged otherwise.",
+    "Time limit. Each get and each set is given timeoutMs unless the client is told another limit (its cache timeout option). A get over the limit is a miss and a set over it is dropped, both reported as failures. The call waits for the set, up to the limit, so a result is kept before analyze returns. Where a language cannot abandon a blocking call (PHP, and Python's client that is not async), the limit is the driver's own timeout, which its README tells the customer to set; a call that answers after the limit is reported as a failure, but an answer already in hand is used, since throwing it away would only buy the same result again. A corrupt value is a miss without a report: the next set replaces it.",
+    "Redis adapter (Redis, Valkey, KeyDB, Dragonfly): GET key, and SET key value EX seconds (or SETEX). It takes the customer's own connected client; the library depends on no driver.",
+    "SQL adapter (PostgreSQL, MariaDB, MySQL, SQLite). sql holds the statements, with {table} for the table's name (default sql.table; a name is letters, digits and underscores, not starting with a digit, and anything else is refused when the adapter is made) and ? for each value in order, which an adapter rewrites as its driver needs ($1, %s). The dialect (postgres, mysql for MariaDB too, sqlite) is named by the customer. expires_at is seconds since 1970 by the client's clock, so no statement depends on the database's time functions. get binds key, now. set binds key, value, now + ttl. purge binds now.",
+    "An adapter never creates the table by itself. It offers the createTable statement as text (and may offer to run it when asked), and purgeExpired, which runs purge and is meant for a scheduled job; rows past their time are never read, so purging only saves space.",
+    "Each client checks this file in its unit tests: the keys, the values, the invalid values, the statements it sends, and with a store that fails, hangs or answers rubbish. Tests against a real Redis, PostgreSQL and MariaDB run only when DETOXIFY_TEST_REDIS_URL, DETOXIFY_TEST_POSTGRES_URL or DETOXIFY_TEST_MYSQL_URL names one."
+  ],
+  "keyPrefix": "detoxify:v1:",
+  "ttlSeconds": 21600,
+  "timeoutMs": 250,
+  "keys": [
+    {
+      "baseUrl": "https://api.detoxify.sh",
+      "text": "hello",
+      "key": "detoxify:v1:718e45e4f5aa6ef644a89be5211a8cf2c4495b1398f429c1bf33afa7fe90cbdf"
+    },
+    {
+      "baseUrl": "https://api.example.test",
+      "text": "hello",
+      "key": "detoxify:v1:165a5104f2127b3a4178f051c1dbb1ef24aee50b7913a1044c83204099176f04"
+    },
+    {
+      "baseUrl": "https://api.detoxify.sh",
+      "text": "Hello",
+      "key": "detoxify:v1:501a945b02dd9f72fc703582475f8f22c6fd996e294790a8ed71099c3cba34b2"
+    },
+    {
+      "baseUrl": "https://api.detoxify.sh",
+      "text": "two\nlines",
+      "key": "detoxify:v1:bd454fa286bd4657c7ac2518445a5824ca94dd1f5d2085f435e26671348e8787"
+    },
+    {
+      "baseUrl": "https://api.detoxify.sh",
+      "text": "naïve café — 日本語",
+      "key": "detoxify:v1:f61a9601393e00bb3a65800b823dabed838d3cbe7eeff1d2afa5ed6e1c96ec90"
+    },
+    {
+      "baseUrl": "https://api.detoxify.sh",
+      "text": "astral 😀 plane",
+      "key": "detoxify:v1:6dab48be911918d19c5ee52272037733c70d6fed4aabe1fd69ac3a151d749cc2"
+    },
+    {
+      "baseUrl": "http://localhost:8787",
+      "text": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "key": "detoxify:v1:4f2b31ee288db582613642b97d7a353aab5b4f8343b0a72f745cfaa4bb52b30d"
+    }
+  ],
+  "values": [
+    {
+      "value": "{\"model\":\"original\",\"scores\":{\"toxicity\":0.9,\"severe_toxicity\":0.1,\"obscene\":0.8,\"threat\":0.01,\"insult\":0.7,\"identity_attack\":0.02}}",
+      "result": {
+        "model": "original",
+        "scores": {
+          "toxicity": 0.9,
+          "severe_toxicity": 0.1,
+          "obscene": 0.8,
+          "threat": 0.01,
+          "insult": 0.7,
+          "identity_attack": 0.02
+        }
+      }
+    },
+    {
+      "value": "{ \"scores\": { \"identity_attack\": 2e-2, \"insult\": 0.7, \"threat\": 1.0e-2, \"obscene\": 0.8, \"severe_toxicity\": 0.1, \"toxicity\": 0.9 },\n  \"model\": \"original\" }",
+      "result": {
+        "model": "original",
+        "scores": {
+          "toxicity": 0.9,
+          "severe_toxicity": 0.1,
+          "obscene": 0.8,
+          "threat": 0.01,
+          "insult": 0.7,
+          "identity_attack": 0.02
+        }
+      }
+    },
+    {
+      "value": "{\"model\":\"original\",\"scores\":{\"toxicity\":0,\"severe_toxicity\":0,\"obscene\":0,\"threat\":0,\"insult\":0,\"identity_attack\":1}}",
+      "result": {
+        "model": "original",
+        "scores": {
+          "toxicity": 0,
+          "severe_toxicity": 0,
+          "obscene": 0,
+          "threat": 0,
+          "insult": 0,
+          "identity_attack": 1
+        }
+      }
+    }
+  ],
+  "invalidValues": [
+    "",
+    "not json",
+    "null",
+    "[]",
+    "{}",
+    "{\"model\":\"original\"}",
+    "{\"model\":7,\"scores\":{\"toxicity\":0.9,\"severe_toxicity\":0.1,\"obscene\":0.8,\"threat\":0.01,\"insult\":0.7,\"identity_attack\":0.02}}",
+    "{\"model\":\"original\",\"scores\":{\"toxicity\":0.9,\"severe_toxicity\":0.1,\"obscene\":0.8,\"threat\":0.01,\"insult\":0.7}}",
+    "{\"model\":\"original\",\"scores\":{\"toxicity\":\"0.9\",\"severe_toxicity\":0.1,\"obscene\":0.8,\"threat\":0.01,\"insult\":0.7,\"identity_attack\":0.02}}",
+    "{\"model\":\"original\",\"scores\":{\"toxicity\":0.9,\"severe_toxicity\":0.1,\"obscene\":0.8,\"threat\":0.01,\"insult\":0.7,\"identity_attack\":0.02}"
+  ],
+  "sql": {
+    "table": "detoxify_cache",
+    "dialects": ["postgres", "mysql", "sqlite"],
+    "createTable": "CREATE TABLE IF NOT EXISTS {table} (cache_key VARCHAR(80) PRIMARY KEY, cache_value TEXT NOT NULL, expires_at BIGINT NOT NULL)",
+    "get": "SELECT cache_value FROM {table} WHERE cache_key = ? AND expires_at > ?",
+    "set": {
+      "postgres": "INSERT INTO {table} (cache_key, cache_value, expires_at) VALUES (?, ?, ?) ON CONFLICT (cache_key) DO UPDATE SET cache_value = EXCLUDED.cache_value, expires_at = EXCLUDED.expires_at",
+      "mysql": "INSERT INTO {table} (cache_key, cache_value, expires_at) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE cache_value = VALUES(cache_value), expires_at = VALUES(expires_at)",
+      "sqlite": "INSERT INTO {table} (cache_key, cache_value, expires_at) VALUES (?, ?, ?) ON CONFLICT (cache_key) DO UPDATE SET cache_value = excluded.cache_value, expires_at = excluded.expires_at"
+    },
+    "purge": "DELETE FROM {table} WHERE expires_at <= ?"
+  }
+}

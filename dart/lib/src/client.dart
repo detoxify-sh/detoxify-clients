@@ -8,6 +8,7 @@ import 'errors.dart';
 import 'lru.dart';
 import 'result.dart';
 import 'segments.dart';
+import 'store.dart';
 import 'version.dart';
 
 /// The production API.
@@ -84,7 +85,8 @@ typedef PublishableKeyProvider = FutureOr<String> Function();
 /// network failures) are retried, waiting as the API asks or backing off. A call the API served
 /// but whose answer was lost on the way back is charged again when retried.
 ///
-/// Results are cached in memory (see [CacheOptions]); errors never are. Keep one client and
+/// Results are cached in memory (see [CacheOptions]) or in a store you give (see
+/// [CacheStore]); errors never are. Keep one client and
 /// reuse it, and [close] it when done.
 ///
 /// In an app (Flutter, say), never use your API key: anyone with the app could read it. Your
@@ -123,7 +125,13 @@ class Detoxify {
   /// - [timeout]: how long one attempt may take.
   /// - [maxRetries]: how many times to retry a call that may succeed if retried.
   /// - [cache]: keeps recent results in memory, so analyzing the same text again neither calls
-  ///   the API nor is charged. Null turns it off.
+  ///   the API nor is charged. Null turns it off. Or a [CacheStore], to keep results somewhere
+  ///   else, such as Redis, a database or the device's storage, in place of memory. A store
+  ///   that fails or is slow never fails a call.
+  /// - [cacheTimeout]: how long one read or write of a [CacheStore] may take. Past it a read
+  ///   is a miss and a write is dropped.
+  /// - [onCacheError]: told when a [CacheStore] fails or is too slow. Nothing is logged
+  ///   otherwise.
   /// - [splitLongTexts]: sends a text longer than the API takes in one request
   ///   ([maxTextLength]) as several, cut between sentences where it can be. Each segment is a
   ///   request of its own, and is charged as one. With false a long text is sent whole and the
@@ -146,7 +154,9 @@ class Detoxify {
     String baseUrl = defaultBaseUrl,
     Duration timeout = const Duration(seconds: 30),
     int maxRetries = 2,
-    CacheOptions? cache = const CacheOptions(),
+    DetoxifyCache? cache = const CacheOptions(),
+    Duration cacheTimeout = defaultCacheTimeout,
+    CacheErrorHandler? onCacheError,
     bool splitLongTexts = true,
     HttpClient? httpClient,
     Future<void> Function(Duration delay)? sleep,
@@ -165,6 +175,8 @@ class Detoxify {
           timeout,
           maxRetries,
           cache,
+          cacheTimeout,
+          onCacheError,
           splitLongTexts,
           httpClient,
           sleep,
@@ -182,7 +194,9 @@ class Detoxify {
     String baseUrl,
     this.timeout,
     this.maxRetries,
-    CacheOptions? cache,
+    DetoxifyCache? cache,
+    this.cacheTimeout,
+    this._onCacheError,
     this.splitLongTexts,
     HttpClient? httpClient,
     Future<void> Function(Duration delay)? sleep,
@@ -197,7 +211,12 @@ class Detoxify {
         _http = httpClient ?? HttpClient(),
         _ownsHttp = httpClient == null,
         _sleep = sleep ?? Future<void>.delayed,
-        _cache = cache == null ? null : LruCache(cache) {
+        _cache = cache is CacheOptions ? LruCache(cache) : null,
+        _store = cache is CacheStore ? cache : null {
+    if (cacheTimeout <= Duration.zero) {
+      throw ArgumentError.value(
+          cacheTimeout, 'cacheTimeout', 'must be more than zero');
+    }
     if (maxRetries < 0) {
       throw ArgumentError.value(maxRetries, 'maxRetries', 'must be 0 or more');
     }
@@ -217,6 +236,9 @@ class Detoxify {
   final String baseUrl;
   final Duration timeout;
   final int maxRetries;
+
+  /// How long one read or write of a [CacheStore] may take.
+  final Duration cacheTimeout;
   final bool splitLongTexts;
   final String? _apiKey;
 
@@ -229,6 +251,8 @@ class Detoxify {
   final bool _ownsHttp;
   final Future<void> Function(Duration) _sleep;
   final LruCache<String, AnalyzeResult>? _cache;
+  final CacheStore? _store;
+  final CacheErrorHandler? _onCacheError;
   final _random = Random();
   late final Uri _analyzeUrl;
   late final Uri _publishableKeysUrl;
@@ -386,12 +410,42 @@ class Detoxify {
 
   /// One request's worth of text: from the cache, or from the API with retries.
   Future<AnalyzeResult> _analyzeOne(String text) async {
-    final cached = _cache?.get(text);
+    final store = _store;
+    final key = store == null ? '' : cacheKey(baseUrl, text);
+    final cached = store == null
+        ? _cache?.get(text)
+        : decodeResult(await _storeCall<String?>(
+            CacheOperation.get, () => store.get(key)));
     if (cached != null) return cached;
     final result = await _call(
         _analyzeUrl, utf8.encode(jsonEncode({'text': text})), readResult);
-    _cache?.set(text, result);
+    if (store == null) {
+      _cache?.set(text, result);
+    } else {
+      // Waited for, up to the limit, so the result is kept by the time the caller has it.
+      await _storeCall<void>(CacheOperation.set,
+          () => store.set(key, encodeResult(result), cacheTtlSeconds));
+    }
     return result;
+  }
+
+  /// One read or write of the store, which may throw, fail later or never answer. None of
+  /// those may fail the call it is part of: each is reported and answers nothing.
+  Future<T?> _storeCall<T>(
+      CacheOperation operation, FutureOr<T> Function() call) async {
+    try {
+      // Future.sync, so that a store that throws before it returns a future is caught too.
+      // A store still working when the limit passes is left to finish; its answer, or its
+      // error, is then ignored.
+      return await Future.sync(call).timeout(cacheTimeout);
+    } catch (error) {
+      try {
+        _onCacheError?.call(error, operation);
+      } catch (_) {
+        // A hook that throws must not fail the call either.
+      }
+      return null;
+    }
   }
 
   /// One call to the API: its attempts, the waits between them, and one change of key.

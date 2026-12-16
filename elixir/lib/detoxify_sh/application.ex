@@ -11,6 +11,8 @@ defmodule DetoxifySh.Application do
     cache =
       case Application.get_env(:detoxify_sh, :cache, []) do
         false -> []
+        # A store (see DetoxifySh.Cache.Store): clients keep results there, not in memory.
+        {_module, _options} -> []
         options -> [{DetoxifySh.Cache, Keyword.put(options, :name, DetoxifySh.Cache)}]
       end
 

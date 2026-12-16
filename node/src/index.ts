@@ -14,6 +14,14 @@ export { createDeviceKey, deviceKeyFrom, type DeviceKey, type DeviceKeyPair } fr
 export { MAX_TEXT_LENGTH } from "./segments.js";
 export { DEFAULT_CACHE_MAX_AGE_MS, DEFAULT_CACHE_MAX_SIZE, type CacheOptions } from "./lru.js";
 export {
+  CACHE_KEY_PREFIX,
+  DEFAULT_CACHE_TIMEOUT_MS,
+  DEFAULT_CACHE_TTL_SECONDS,
+  cacheKey,
+  type CacheOperation,
+  type CacheStore,
+} from "./store.js";
+export {
   AccountSuspendedError,
   AuthenticationError,
   DetoxifyError,

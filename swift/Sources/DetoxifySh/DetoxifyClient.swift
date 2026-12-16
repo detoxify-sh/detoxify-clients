@@ -16,8 +16,9 @@ import Foundation
 /// network failures) are retried, waiting as the API asks or backing off. A call the API
 /// served but whose answer was lost on the way back is charged again when retried.
 ///
-/// Results are cached in memory (see `CacheOptions`); errors never are. Keep one client for
-/// the life of the app and share it: it is `Sendable`.
+/// Results are cached in memory (see `CacheOptions`), or in a store you give as `cache` (see
+/// `CacheStore`); errors never are. Keep one client for the life of the app and share it: it
+/// is `Sendable`.
 ///
 /// In an app on someone's device, never use your API key. Your server mints a short-lived
 /// publishable key (`createPublishableKey`), and the app uses that:
@@ -53,6 +54,9 @@ public final class DetoxifyClient: Sendable {
     public let maxRetries: Int
     /// Whether a text longer than `maxTextLength` is sent as several requests.
     public let splitLongTexts: Bool
+    /// How long one read or write of a cache store may take. Only a client given a store
+    /// uses it.
+    public let cacheTimeout: Duration
 
     private let apiKey: String?
     /// Client mode: the publishable key in use, and how to get another.
@@ -64,6 +68,9 @@ public final class DetoxifyClient: Sendable {
     private let publishableKeysEndpoint: URL
     private let session: URLSession
     private let cache: ResultCache?
+    /// Where results are kept in place of `cache`, and who hears of its failures.
+    private let store: (any CacheStore)?
+    private let onCacheError: CacheErrorHandler?
     private let sleep: @Sendable (Duration) async throws -> Void
 
     /// A client given no key: on your server it reads `DETOXIFY_API_KEY`, and in an app it
@@ -78,7 +85,8 @@ public final class DetoxifyClient: Sendable {
     ///   - timeout: How long one attempt may take. Default 30 seconds.
     ///   - maxRetries: How many times to retry a call that may succeed if retried. Default 2.
     ///   - cache: Keeps recent results in memory. Default 1,000 results for six hours; `nil`
-    ///     turns it off.
+    ///     turns it off. A `CacheStore` here keeps them there instead (the initializers in
+    ///     `CacheStore.swift`).
     ///   - splitLongTexts: Sends a text longer than the API takes in one request
     ///     (`maxTextLength`) as several, cut between sentences where it can be. Default true.
     ///     Each segment is a request of its own, and is charged as one. With `false` a long
@@ -319,6 +327,9 @@ public final class DetoxifyClient: Sendable {
         timeout: Duration,
         maxRetries: Int,
         cache: CacheOptions?,
+        store: (any CacheStore)? = nil,
+        cacheTimeout: Duration = DetoxifyClient.defaultCacheTimeout,
+        onCacheError: CacheErrorHandler? = nil,
         splitLongTexts: Bool = true,
         session: URLSession,
         sleep: @escaping @Sendable (Duration) async throws -> Void,
@@ -326,6 +337,7 @@ public final class DetoxifyClient: Sendable {
     ) {
         precondition(timeout > .zero, "timeout must be more than zero.")
         precondition(maxRetries >= 0, "maxRetries must be 0 or more.")
+        precondition(cacheTimeout > .zero, "cacheTimeout must be more than zero.")
         let mode = Self.mode(
             named: named,
             hasPublishableKey: publishableKey != nil || publishableKeyProvider != nil,
@@ -378,7 +390,12 @@ public final class DetoxifyClient: Sendable {
         self.splitLongTexts = splitLongTexts
         self.session = session
         self.sleep = sleep
-        self.cache = cache.flatMap { $0.maxSize == 0 ? nil : ResultCache($0, now: now) }
+        // A store replaces the memory cache: results are kept in one place.
+        self.cache =
+            store == nil ? cache.flatMap { $0.maxSize == 0 ? nil : ResultCache($0, now: now) } : nil
+        self.store = store
+        self.cacheTimeout = cacheTimeout
+        self.onCacheError = onCacheError
 
         var base = baseURL.absoluteString
         while base.hasSuffix("/") { base.removeLast() }
@@ -462,12 +479,39 @@ public final class DetoxifyClient: Sendable {
 
     /// One request's worth of text: from the cache, or from the API with retries.
     private func analyzeOne(_ text: String) async throws -> AnalyzeResult {
-        if let cached = await cache?.result(for: text) { return cached }
-        let result = try await call(endpoint, try JSONEncoder().encode(["text": text])) {
+        guard let store else {
+            if let cached = await cache?.result(for: text) { return cached }
+            let result = try await fetch(text)
+            await cache?.store(result, for: text)
+            return result
+        }
+        // A store is shared, so it may hold what another client fetched: a client set up in
+        // a way it refuses must refuse before reading it, not only before sending.
+        if let misconfiguration { throw misconfiguration }
+        let key = Self.cacheKey(baseURL: baseURL, text: text)
+        let kept = await storeCall(.get) { try await store.get(key) }
+        // Anything that is not a result is a miss, and is replaced below.
+        if let value = kept ?? nil, let cached = Self.decodeCached(value) { return cached }
+        let result = try await fetch(text)
+        if let value = try? Self.encodeCached(result) {
+            // Waited for, up to the limit, so the result is kept by the time the caller has it.
+            _ = await storeCall(.set) {
+                try await store.set(key, value: value, ttlSeconds: Self.cacheTTLSeconds)
+            }
+        }
+        return result
+    }
+
+    private func fetch(_ text: String) async throws -> AnalyzeResult {
+        try await call(endpoint, try JSONEncoder().encode(["text": text])) {
             try? JSONDecoder().decode(AnalyzeResult.self, from: $0)
         }
-        await cache?.store(result, for: text)
-        return result
+    }
+
+    private func storeCall<T: Sendable>(
+        _ operation: CacheOperation, _ call: @escaping @Sendable () async throws -> T
+    ) async -> T? {
+        await Self.storeCall(operation, timeout: cacheTimeout, onError: onCacheError, call)
     }
 
     /// One call to the API: its attempts, the waits between them, and one change of key.

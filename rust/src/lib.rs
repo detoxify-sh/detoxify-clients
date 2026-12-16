@@ -28,6 +28,7 @@
 #[cfg(feature = "blocking")]
 #[cfg_attr(docsrs, doc(cfg(feature = "blocking")))]
 pub mod blocking;
+pub mod cache;
 mod client;
 mod config;
 mod device;
@@ -35,6 +36,7 @@ mod error;
 mod keys;
 mod lru;
 mod segments;
+mod store;
 
 use serde::{Deserialize, Serialize};
 
@@ -43,9 +45,10 @@ pub use config::{
     BuildError, Builder, CacheOptions, DEFAULT_BASE_URL, DEFAULT_MAX_RETRIES, DEFAULT_TIMEOUT,
 };
 pub use device::DeviceKey;
-pub use error::{ApiError, CallbackError, Error, ErrorDetail, NetworkError};
+pub use error::{ApiError, BoxError, CallbackError, Error, ErrorDetail, NetworkError};
 pub use keys::{Mode, PublishableKey, PublishableKeyParams};
 pub use segments::MAX_TEXT_LENGTH;
+pub use store::{Cache, CacheFuture, CacheOperation, CacheStore, DEFAULT_CACHE_TIMEOUT, cache_key};
 
 /// This client's version.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

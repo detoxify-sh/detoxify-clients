@@ -8,4 +8,16 @@ group :development do
   gem "minitest", ">= 5.20"
   gem "rake", ">= 13"
   gem "rbs", ">= 3.4"
+
+  # Only the tests use these: what the cache stores are tried against. The gem itself
+  # depends on no driver.
+  gem "connection_pool", ">= 2.4"
+  gem "pg", ">= 1.5"
+  gem "redis", ">= 5"
+  gem "sqlite3", ">= 2"
+end
+
+# MariaDB and MySQL need their client library to build: bundle config set with mysql
+group :mysql, optional: true do
+  gem "mysql2", ">= 0.5"
 end

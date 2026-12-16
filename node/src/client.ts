@@ -7,6 +7,18 @@ import {
   type ErrorDetail,
 } from "./errors.js";
 import { LRUCache, type CacheOptions } from "./lru.js";
+import {
+  DEFAULT_CACHE_TIMEOUT_MS,
+  DEFAULT_CACHE_TTL_SECONDS,
+  SCORE_FIELDS,
+  cacheKey,
+  decodeResult,
+  encodeResult,
+  isCacheStore,
+  readResult,
+  type CacheOperation,
+  type CacheStore,
+} from "./store.js";
 import { segmentsOf } from "./segments.js";
 import { VERSION } from "./version.js";
 
@@ -105,8 +117,19 @@ export interface DetoxifyOptions {
    * Keeps recent results in memory, so analyzing the same text again neither calls the API nor
    * is charged. Default: 1000 results, each kept six hours. `false`, `null` or `maxSize: 0`
    * turns it off.
+   *
+   * Or a store (`CacheStore`), to keep results somewhere processes can share, such as Redis
+   * or a database table, in place of memory: see `detoxify-sh/cache/redis` and
+   * `detoxify-sh/cache/sql`. A store that fails or is slow never fails a call.
    */
-  cache?: CacheOptions | false | null;
+  cache?: CacheOptions | CacheStore | false | null;
+  /**
+   * How long one read or write of a cache store may take, in milliseconds. Default 250. Past
+   * it a read is a miss and a write is dropped. Memory needs no limit and has none.
+   */
+  cacheTimeoutMs?: number;
+  /** Told when a cache store fails or is too slow. Nothing is logged otherwise. */
+  onCacheError?: (error: unknown, operation: CacheOperation) => void;
   /**
    * Sends a text longer than the API takes in one request (`MAX_TEXT_LENGTH`) as several,
    * cut between sentences where it can be. Default true. Each segment is a request of its
@@ -126,15 +149,6 @@ export interface AnalyzeOptions {
 }
 
 export const DEFAULT_BASE_URL = "https://api.detoxify.sh";
-
-const SCORE_FIELDS: readonly (keyof Scores)[] = [
-  "toxicity",
-  "severe_toxicity",
-  "obscene",
-  "threat",
-  "insult",
-  "identity_attack",
-];
 
 const API_KEY_PREFIX = "dtx_";
 const PUBLISHABLE_KEY_PREFIX = "dtxp_";
@@ -207,6 +221,9 @@ export class Detoxify {
   readonly #fetch: typeof fetch;
   readonly #sleep: (milliseconds: number) => Promise<void>;
   readonly #cache: LRUCache<string, AnalyzeResult> | null;
+  readonly #store: CacheStore | null;
+  readonly #cacheTimeoutMs: number;
+  readonly #onCacheError: ((error: unknown, operation: CacheOperation) => void) | null;
 
   constructor(options: DetoxifyOptions = {}) {
     // Not asked for, it is client mode where nothing else makes sense: with a publishable or
@@ -265,8 +282,14 @@ export class Detoxify {
     this.splitLongTexts = options.splitLongTexts ?? true;
     this.#fetch = options.fetch ?? globalThis.fetch.bind(globalThis);
     this.#sleep = options.sleep ?? sleepFor;
+    this.#store = isCacheStore(options.cache) ? options.cache : null;
     this.#cache =
-      options.cache === false || options.cache === null ? null : new LRUCache(options.cache);
+      this.#store || options.cache === false || options.cache === null
+        ? null
+        : new LRUCache(options.cache as CacheOptions | undefined);
+    this.#cacheTimeoutMs = options.cacheTimeoutMs ?? DEFAULT_CACHE_TIMEOUT_MS;
+    if (!(this.#cacheTimeoutMs > 0)) throw new RangeError("cacheTimeoutMs must be more than 0.");
+    this.#onCacheError = options.onCacheError ?? null;
   }
 
   /**
@@ -345,15 +368,56 @@ export class Detoxify {
 
   /** One request's worth of text: from the cache, or from the API with retries. */
   async #analyzeOne(text: string, options: AnalyzeOptions): Promise<AnalyzeResult> {
-    const cached = this.#cache?.get(text);
+    const store = this.#store;
+    const key = store ? await cacheKey(this.baseUrl, text) : "";
+    const cached = store
+      ? decodeResult(await this.#storeCall("get", () => store.get(key)))
+      : this.#cache?.get(text);
 
     if (cached) return copyOf(cached);
 
     const result = await this.#call("/v1/analyze", JSON.stringify({ text }), readResult, options);
 
-    this.#cache?.set(text, copyOf(result));
+    if (store) {
+      // Waited for, up to the limit, so the result is kept by the time the caller has it.
+      await this.#storeCall("set", () =>
+        store.set(key, encodeResult(result), DEFAULT_CACHE_TTL_SECONDS),
+      );
+    } else {
+      this.#cache?.set(text, copyOf(result));
+    }
 
     return result;
+  }
+
+  /**
+   * One read or write of the store, which may throw, reject or never answer. None of those
+   * may fail the call it is part of: each is reported and answers nothing.
+   */
+  async #storeCall<T>(operation: CacheOperation, call: () => T | Promise<T>): Promise<T | null> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    try {
+      return await Promise.race([
+        Promise.resolve().then(call),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(
+            () => reject(new Error(`The cache store's ${operation} took too long.`)),
+            this.#cacheTimeoutMs,
+          );
+        }),
+      ]);
+    } catch (error) {
+      try {
+        this.#onCacheError?.(error, operation);
+      } catch {
+        // A hook that throws must not fail the call either.
+      }
+
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   /** One call to the API: its attempts, the waits between them, and one change of key. */
@@ -602,20 +666,6 @@ const isObject = (value: unknown): value is Record<string, unknown> =>
 /** Results are plain objects a caller may change, so the cache neither keeps nor hands out theirs. */
 function copyOf(result: AnalyzeResult): AnalyzeResult {
   return { model: result.model, scores: { ...result.scores } };
-}
-
-function readResult(json: unknown): AnalyzeResult | null {
-  if (!isObject(json) || typeof json.model !== "string" || !isObject(json.scores)) return null;
-  const scores = {} as Scores;
-
-  for (const field of SCORE_FIELDS) {
-    const value = json.scores[field];
-
-    if (typeof value !== "number") return null;
-    scores[field] = value;
-  }
-
-  return { model: json.model, scores };
 }
 
 function readError(json: unknown): {

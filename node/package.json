@@ -1,6 +1,6 @@
 {
   "name": "detoxify-sh",
-  "version": "1.1.1",
+  "version": "1.2.0",
   "description": "Client for the Detoxify API: toxicity scores for any text, from one call.",
   "license": "MIT",
   "homepage": "https://detoxify.sh/docs/",
@@ -30,6 +30,33 @@
         "types": "./dist/cjs/index.d.ts",
         "default": "./dist/cjs/index.js"
       }
+    },
+    "./cache/redis": {
+      "import": {
+        "types": "./dist/esm/cache/redis.d.ts",
+        "default": "./dist/esm/cache/redis.js"
+      },
+      "require": {
+        "types": "./dist/cjs/cache/redis.d.ts",
+        "default": "./dist/cjs/cache/redis.js"
+      }
+    },
+    "./cache/sql": {
+      "import": {
+        "types": "./dist/esm/cache/sql.d.ts",
+        "default": "./dist/esm/cache/sql.js"
+      },
+      "require": {
+        "types": "./dist/cjs/cache/sql.d.ts",
+        "default": "./dist/cjs/cache/sql.js"
+      }
+    }
+  },
+  "typesVersions": {
+    "*": {
+      "cache/*": [
+        "./dist/cjs/cache/*.d.ts"
+      ]
     }
   },
   "files": [
@@ -48,6 +75,11 @@
   },
   "devDependencies": {
     "@types/node": "^26.6.11",
+    "@types/pg": "^8.11.10",
+    "ioredis": "^5.4.1",
+    "mysql2": "^3.11.0",
+    "pg": "^8.13.0",
+    "redis": "^5.0.0",
     "typescript": "^5.9.3",
     "vitest": "^5.1.2"
   }

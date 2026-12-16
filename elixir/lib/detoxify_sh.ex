@@ -10,7 +10,8 @@ defmodule DetoxifySh do
   but whose answer was lost on the way back is charged again when retried.
 
   Results are kept in memory by `DetoxifySh.Cache`, so analyzing the same text again neither
-  calls the API nor is charged. Errors are never kept.
+  calls the API nor is charged. Errors are never kept. To share results between nodes, keep
+  them in Redis or a database instead: see `DetoxifySh.Cache.Store`.
 
   A text longer than one request takes (`max_text_length/0`) is sent as several: see
   `analyze_segments/2`.
@@ -52,7 +53,18 @@ defmodule DetoxifySh do
     * `:max_retries` - how many times to retry a call that may succeed if retried. Default 2.
     * `:cache` - `true` (the default) keeps results in the cache the application starts;
       the name of a `DetoxifySh.Cache` you started keeps them there; `false` or `nil` keeps
-      none.
+      none. A store, `{module, options}`, keeps them outside this node's memory, where
+      other nodes and services can share them: `{DetoxifySh.Cache.Redis, conn: :redix}`,
+      `{DetoxifySh.Cache.SQL, repo: MyApp.Repo, dialect: :postgres}`, or a module of your
+      own (see `DetoxifySh.Cache.Store`). Left out, a store in
+      `config :detoxify_sh, cache: {module, options}` is used.
+    * `:cache_timeout` - how long one read or write of a store may take, in milliseconds.
+      Default 250. A slower read is a miss, and a slower write is dropped.
+    * `:on_cache_error` - told when a store fails or is too slow: a function of the error
+      and `:get` or `:set`, or `{module, function, extra_arguments}`, called with those two
+      first. The error is what the store returned in `{:error, _}`, the exception it
+      raised, `{:exit | :throw, reason}`, or `:timeout`. Nothing is logged otherwise, and a
+      store never fails a call.
     * `:split_long_texts` - `true` (the default) sends a text longer than the API takes in
       one request (`max_text_length/0`) as several, cut between sentences where it can be.
       Each segment is a request of its own, and is charged as one. With `false` a long text

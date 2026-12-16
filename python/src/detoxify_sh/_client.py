@@ -12,13 +12,23 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
-from typing import Any, Awaitable, Callable, Iterable, Literal, TypeVar
+from typing import Any, Awaitable, Callable, Iterable, Literal, TypeVar, cast
 
 import httpx
 
 from ._errors import DetoxifyError, ErrorDetail, NetworkError, configuration_error, error_class_for
 from ._lru import CacheOptions, LRUCache
 from ._segments import segments_of
+from ._store import (
+    DEFAULT_CACHE_TIMEOUT,
+    DEFAULT_CACHE_TTL_SECONDS,
+    AsyncCacheStore,
+    CacheErrorHook,
+    CacheOperation,
+    CacheStore,
+    cache_key,
+    is_cache_store,
+)
 from ._version import __version__
 
 DEFAULT_BASE_URL = "https://api.detoxify.sh"
@@ -112,8 +122,10 @@ class _Base:
         base_url: str,
         timeout: float,
         max_retries: int,
-        cache: CacheOptions | bool | None,
+        cache: CacheOptions | CacheStore | AsyncCacheStore | bool | None,
         split_long_texts: bool,
+        cache_timeout: float,
+        on_cache_error: CacheErrorHook | None,
     ) -> None:
         if mode is None:
             # A publishable key, or a way to fetch one, says where the client runs.
@@ -153,9 +165,17 @@ class _Base:
         self.timeout = timeout
         self.max_retries = max_retries
         self.split_long_texts = split_long_texts
-        self._cache: LRUCache[str, AnalyzeResult] | None = (
-            None if cache is None or cache is False else LRUCache(None if cache is True else cache)
-        )
+        # Results are kept in a store when given one, and otherwise in memory.
+        self._store: Any = None
+        self._cache: LRUCache[str, AnalyzeResult] | None = None
+        if is_cache_store(cache):
+            self._store = cache
+        elif cache is not None and cache is not False:
+            self._cache = LRUCache(None if cache is True else cast(CacheOptions, cache))
+        if isinstance(cache_timeout, bool) or not cache_timeout > 0:
+            raise ValueError("cache_timeout must be more than 0.")
+        self.cache_timeout = cache_timeout
+        self._on_cache_error = on_cache_error
 
     def __repr__(self) -> str:
         return f"{type(self).__name__}(base_url={self.base_url!r})"
@@ -222,6 +242,21 @@ class _Base:
             and not refreshed
         )
 
+    def _cache_failed(self, error: Exception, operation: CacheOperation) -> None:
+        """A store's read or write failed. That never fails the call: it is only reported."""
+        if self._on_cache_error is None:
+            return
+        try:
+            self._on_cache_error(error, operation)
+        except Exception:
+            # A hook that raises must not fail the call either.
+            pass
+
+    def _cache_was_slow(self, started: float, operation: CacheOperation) -> None:
+        """Reports a blocking store call that outlasted the limit; it could not be abandoned."""
+        if time.monotonic() - started > self.cache_timeout:
+            self._cache_failed(_too_slow(operation), operation)
+
     def _delay(self, error: DetoxifyError, retry: int) -> float:
         if error.retry_after is not None:
             return float(min(error.retry_after, _MAX_RETRY_AFTER_SECONDS))
@@ -259,6 +294,14 @@ class Detoxify(_Base):
     charged: by default 1000 of them, each for six hours. ``cache`` takes ``CacheOptions`` to
     change that, or False (or None) to keep none. Errors are never kept.
 
+    ``cache`` also takes a store (``CacheStore``; ``detoxify_sh.cache`` has ones for Redis and
+    SQL databases), and results are then kept there and not in memory, shared by every
+    process that uses it. A store never fails a call: a read that raises is a miss, a write
+    that raises is dropped, and ``on_cache_error(error, operation)`` hears of it.
+    ``cache_timeout`` is the seconds one read or write may take (default 0.25). This client
+    cannot abandon a call it is waiting for, so give the same limit to your driver (its
+    socket or statement timeout); a store call that outlasts it is reported, no more.
+
     A text longer than the API takes in one request (``MAX_TEXT_LENGTH``) is sent as several,
     cut between sentences where it can be. Each segment is a request of its own, and is
     charged as one. With ``split_long_texts=False`` a long text is sent whole and the API
@@ -282,12 +325,19 @@ class Detoxify(_Base):
         base_url: str = DEFAULT_BASE_URL,
         timeout: float = 30.0,
         max_retries: int = 2,
-        cache: CacheOptions | bool | None = True,
+        cache: CacheOptions | CacheStore | bool | None = True,
+        cache_timeout: float = DEFAULT_CACHE_TIMEOUT,
+        on_cache_error: CacheErrorHook | None = None,
         split_long_texts: bool = True,
         http_client: httpx.Client | None = None,
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
-        super().__init__(api_key, mode, publishable_key, base_url, timeout, max_retries, cache, split_long_texts)
+        super().__init__(
+            api_key, mode, publishable_key, base_url, timeout, max_retries, cache, split_long_texts,
+            cache_timeout, on_cache_error,
+        )
+        if self._store is not None and inspect.iscoroutinefunction(self._store.get):
+            raise TypeError("That cache store is for AsyncDetoxify: its get is a coroutine.")
         self._http = http_client or httpx.Client()
         self._owns_http = http_client is None
         self._sleep = sleep
@@ -341,14 +391,33 @@ class Detoxify(_Base):
 
     def _analyze_one(self, text: str) -> AnalyzeResult:
         """One request's worth of text: from the cache, or from the API with retries."""
-        cached = self._cache.get(text) if self._cache is not None else None
+        store = self._store
+        if store is not None:
+            key = cache_key(self.base_url, text)
+            cached = _decode_result(self._store_call("get", lambda: store.get(key)))
+        else:
+            cached = self._cache.get(text) if self._cache is not None else None
         if cached is not None:
             return cached
         result = self._call("/v1/analyze", _encode({"text": text}), _read_result)
-        if self._cache is not None:
+        if store is not None:
+            self._store_call("set", lambda: store.set(key, _encode_result(result), DEFAULT_CACHE_TTL_SECONDS))
+        elif self._cache is not None:
             self._cache.set(text, result)
 
         return result
+
+    def _store_call(self, operation: CacheOperation, call: Callable[[], Any]) -> Any:
+        """One read or write of the store. It may raise, and that must not fail the call."""
+        started = time.monotonic()
+        try:
+            answer = call()
+        except Exception as error:
+            self._cache_failed(error, operation)
+            return None
+        self._cache_was_slow(started, operation)
+
+        return answer
 
     def _call(self, path: str, body: bytes, read: Callable[[Any], _T | None]) -> _T:
         """One call to the API: its attempts, the waits between them, and one change of key."""
@@ -424,6 +493,11 @@ class AsyncDetoxify(_Base):
     """The Detoxify API, for asyncio. The same as ``Detoxify``, with ``await analyze(...)``.
 
     In client mode the function given as ``publishable_key`` may be a coroutine function.
+
+    A store given as ``cache`` should have coroutines for ``get`` and ``set``
+    (``AsyncCacheStore``). Each is abandoned after ``cache_timeout`` seconds: a read is then
+    a miss and a write is dropped. A store with plain methods works too, but is waited for
+    and holds up the event loop meanwhile.
     """
 
     def __init__(
@@ -435,12 +509,17 @@ class AsyncDetoxify(_Base):
         base_url: str = DEFAULT_BASE_URL,
         timeout: float = 30.0,
         max_retries: int = 2,
-        cache: CacheOptions | bool | None = True,
+        cache: CacheOptions | AsyncCacheStore | CacheStore | bool | None = True,
+        cache_timeout: float = DEFAULT_CACHE_TIMEOUT,
+        on_cache_error: CacheErrorHook | None = None,
         split_long_texts: bool = True,
         http_client: httpx.AsyncClient | None = None,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
-        super().__init__(api_key, mode, publishable_key, base_url, timeout, max_retries, cache, split_long_texts)
+        super().__init__(
+            api_key, mode, publishable_key, base_url, timeout, max_retries, cache, split_long_texts,
+            cache_timeout, on_cache_error,
+        )
         self._http = http_client or httpx.AsyncClient()
         self._owns_http = http_client is None
         self._sleep = sleep
@@ -483,14 +562,42 @@ class AsyncDetoxify(_Base):
 
     async def _analyze_one(self, text: str) -> AnalyzeResult:
         """One request's worth of text: from the cache, or from the API with retries."""
-        cached = self._cache.get(text) if self._cache is not None else None
+        store = self._store
+        if store is not None:
+            key = cache_key(self.base_url, text)
+            cached = _decode_result(await self._store_call("get", lambda: store.get(key)))
+        else:
+            cached = self._cache.get(text) if self._cache is not None else None
         if cached is not None:
             return cached
         result = await self._call("/v1/analyze", _encode({"text": text}), _read_result)
-        if self._cache is not None:
+        if store is not None:
+            # Waited for, up to the limit, so the result is kept by the time the caller has it.
+            await self._store_call(
+                "set", lambda: store.set(key, _encode_result(result), DEFAULT_CACHE_TTL_SECONDS)
+            )
+        elif self._cache is not None:
             self._cache.set(text, result)
 
         return result
+
+    async def _store_call(self, operation: CacheOperation, call: Callable[[], Any]) -> Any:
+        """One read or write of the store. It may raise or never answer; neither fails the call."""
+        started = time.monotonic()
+        try:
+            answer = call()
+            if not inspect.isawaitable(answer):
+                # A store with plain methods: it has answered already, however long it took.
+                self._cache_was_slow(started, operation)
+                return answer
+
+            return await asyncio.wait_for(answer, self.cache_timeout)
+        except asyncio.TimeoutError:
+            self._cache_failed(_too_slow(operation), operation)
+        except Exception as error:
+            self._cache_failed(error, operation)
+
+        return None
 
     async def _call(self, path: str, body: bytes, read: Callable[[Any], _T | None]) -> _T:
         """One call to the API: its attempts, the waits between them, and one change of key."""
@@ -580,6 +687,33 @@ def _worst_of(results: list[AnalyzeResult]) -> AnalyzeResult:
 
 def _encode(body: dict[str, Any]) -> bytes:
     return json.dumps(body, ensure_ascii=False).encode("utf-8")
+
+
+def _too_slow(operation: CacheOperation) -> TimeoutError:
+    return TimeoutError(f"The cache store's {operation} took too long.")
+
+
+def _encode_result(result: AnalyzeResult) -> str:
+    """A result as a store keeps it: the API's own JSON, and nothing else."""
+    scores = {field: getattr(result.scores, field) for field in SCORE_FIELDS}
+
+    return json.dumps({"model": result.model, "scores": scores}, separators=(",", ":"))
+
+
+def _decode_result(value: object) -> AnalyzeResult | None:
+    """What a store answered, as a result; None for anything that is not one."""
+    if isinstance(value, (bytes, bytearray)):
+        # Some drivers answer bytes.
+        try:
+            value = bytes(value).decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+    if not isinstance(value, str):
+        return None
+    try:
+        return _read_result(json.loads(value))
+    except (ValueError, RecursionError):
+        return None
 
 
 def _checked_publishable_key(key: object) -> str:

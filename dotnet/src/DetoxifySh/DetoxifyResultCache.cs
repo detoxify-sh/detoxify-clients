@@ -3,7 +3,8 @@ using System;
 namespace DetoxifySh
 {
     /// <summary>
-    /// The results a <see cref="DetoxifyClient"/> keeps in memory. <c>AddDetoxify</c> registers one as a
+    /// The results a <see cref="DetoxifyClient"/> keeps: in memory, or in a store
+    /// (<see cref="IDetoxifyCacheStore"/>) when it is given one. <c>AddDetoxify</c> registers one as a
     /// singleton, so every client it makes shares it; a client made with <c>new</c> makes its own.
     /// </summary>
     public sealed class DetoxifyResultCache
@@ -17,6 +18,20 @@ namespace DetoxifySh
         {
         }
 
+        /// <summary>A cache that keeps results in a store, and none in memory.</summary>
+        public DetoxifyResultCache(IDetoxifyCacheStore store)
+            : this(null, store ?? throw new ArgumentNullException(nameof(store)))
+        {
+        }
+
+        internal DetoxifyResultCache(DetoxifyCacheOptions? options, IDetoxifyCacheStore? store)
+            : this(options, clock: null)
+        {
+            Store = store;
+            // A store replaces memory: results are kept there and not here.
+            if (store is not null) _entries = null;
+        }
+
         internal DetoxifyResultCache(DetoxifyCacheOptions? options, Func<TimeSpan>? clock)
         {
             if (options is null) return;
@@ -24,7 +39,10 @@ namespace DetoxifySh
             _entries = options.MaxSize == 0 ? null : entries;
         }
 
-        /// <summary>Forgets every result.</summary>
+        /// <summary>Where results are kept in place of memory, if anywhere.</summary>
+        internal IDetoxifyCacheStore? Store { get; }
+
+        /// <summary>Forgets every result kept in memory. A store's are left alone.</summary>
         public void Clear() => _entries?.Clear();
 
         internal AnalyzeResult? Get(string text) => _entries?.Get(text);

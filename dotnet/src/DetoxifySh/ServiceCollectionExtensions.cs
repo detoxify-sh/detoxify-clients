@@ -30,7 +30,8 @@ namespace Microsoft.Extensions.DependencyInjection
         /// <summary>
         /// The same, with settings bound from a configuration section: <c>ApiKey</c>, <c>BaseUrl</c>,
         /// <c>Timeout</c> (as <c>00:00:30</c>), <c>MaxRetries</c>, <c>SplitLongTexts</c>,
-        /// <c>Cache:MaxSize</c> and <c>Cache:MaxAge</c> (as <c>06:00:00</c>), and <c>PublishableKey</c>
+        /// <c>Cache:MaxSize</c> and <c>Cache:MaxAge</c> (as <c>06:00:00</c>), <c>CacheTimeout</c>
+        /// (as <c>00:00:00.250</c>), and <c>PublishableKey</c>
         /// (which means client mode) or <c>Mode</c> (<c>Server</c> or <c>Client</c>).
         /// </summary>
         /// <example>
@@ -47,8 +48,12 @@ namespace Microsoft.Extensions.DependencyInjection
         private static IHttpClientBuilder Register(IServiceCollection services)
         {
             // Typed clients are made per use, so the results they keep live in a singleton they share.
+            // A store may come from the options, or be a service (one that needs the container to be made).
             services.TryAddSingleton(provider =>
-                new DetoxifyResultCache(provider.GetRequiredService<IOptions<DetoxifyOptions>>().Value.Cache));
+            {
+                var options = provider.GetRequiredService<IOptions<DetoxifyOptions>>().Value;
+                return new DetoxifyResultCache(options.Cache, options.CacheStore ?? provider.GetService<IDetoxifyCacheStore>());
+            });
             // The same goes for a publishable key: one fetched, not one for each use.
             services.TryAddSingleton(provider =>
                 new DetoxifyPublishableKeys(provider.GetRequiredService<IOptions<DetoxifyOptions>>().Value));

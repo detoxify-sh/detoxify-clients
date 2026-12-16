@@ -4,7 +4,7 @@ The Go client for the [Detoxify API](https://detoxify.sh): toxicity scores for a
 call. It needs Go 1.25 or later and has no dependencies beyond the standard library.
 
 ```sh
-go get detoxify.sh/go@v1.1.1
+go get detoxify.sh/go@v1.2.0
 ```
 
 ```go
@@ -36,6 +36,7 @@ client := detoxify.New(
 	detoxify.WithHTTPClient(http.DefaultClient),     // the default
 	// The default; nil (or MaxSize: 0) turns it off.
 	detoxify.WithCache(&detoxify.CacheOptions{MaxSize: 1000, MaxAge: 6 * time.Hour}),
+	// Or WithCacheStore, to keep results in Redis or a database: see Caching.
 )
 ```
 
@@ -245,3 +246,99 @@ kept, and every call gets its own copy of a result.
 The cache belongs to the client, so keep one client and reuse it. A request's text can be up to
 20,000 characters, so at the default size the cache holds a few tens of megabytes at most. Turn it
 off with `WithCache(nil)` (or a `MaxSize` of 0).
+
+### A shared cache: Redis, PostgreSQL, MariaDB and others
+
+Memory is per process. To share results between processes or servers, give the client a store
+with `WithCacheStore`. The client then keeps results there, in place of memory. You pass a
+connection you already have; this module depends on no driver.
+
+For Redis, write the two commands with your own client. With
+[go-redis](https://github.com/redis/go-redis):
+
+```go
+rdb := redis.NewClient(&redis.Options{Addr: "localhost:6379"})
+
+store := detoxify.NewRedisStore(detoxify.RedisOptions{
+	Get: func(ctx context.Context, key string) (string, error) {
+		return rdb.Get(ctx, key).Result()
+	},
+	Set: func(ctx context.Context, key, value string, ttl time.Duration) error {
+		return rdb.Set(ctx, key, value, ttl).Err()
+	},
+	NotFound: redis.Nil, // what Get returns when there is nothing under the key
+})
+client := detoxify.New(detoxify.WithCacheStore(store))
+```
+
+It works the same with a cluster client, and with Valkey, KeyDB and Dragonfly. `NotFound` is
+matched with `errors.Is`. A client with no such error value (rueidis has `IsRedisNil(err)`) can
+return `detoxify.ErrCacheMiss` from `Get` instead.
+
+For a database, pass a `*sql.DB`:
+
+```go
+db, err := sql.Open("pgx", os.Getenv("DATABASE_URL"))
+
+store := detoxify.NewSQLStore(db, detoxify.SQLOptions{
+	Dialect: detoxify.DialectPostgres, // or DialectMySQL (MariaDB too), DialectSQLite
+})
+err = store.CreateTable(ctx) // once; or put store.Statements().CreateTable in a migration
+client := detoxify.New(detoxify.WithCacheStore(store))
+```
+
+It works with any `database/sql` driver for PostgreSQL, MariaDB, MySQL or SQLite. It uses one
+table, `detoxify_cache` (`Table` names another), and never creates it unasked. Rows past their
+time are never read; call `store.PurgeExpired(ctx)` from a scheduled job to delete them.
+
+What a store holds:
+
+- **The key is a hash, never the text**: `detoxify:v1:` and the SHA-256 of the API's address and
+  the text. The value is the scores as JSON.
+- **Every Detoxify client uses the same keys and values**, so services in different languages
+  share one store.
+- **A result is kept six hours** from when it was fetched. `TTL` on either store changes that.
+
+A store never fails a call. If a read fails, or takes longer than the cache timeout (250
+milliseconds unless `WithCacheTimeout` says otherwise), the client calls the API; if a write does,
+the result is not kept. The limit is the deadline of the context the store is given, and the
+client stops waiting then even if the store ignores its context. Pass `WithCacheErrorHandler` to
+hear of it:
+
+```go
+client := detoxify.New(
+	detoxify.WithCacheStore(store),
+	detoxify.WithCacheTimeout(100*time.Millisecond),
+	detoxify.WithCacheErrorHandler(func(operation detoxify.CacheOperation, err error) {
+		log.Printf("detoxify cache %s: %v", operation, err)
+	}),
+)
+```
+
+Anything else is a type with two methods:
+
+```go
+type memcachedStore struct{ mc *memcache.Client }
+
+func (s memcachedStore) Get(ctx context.Context, key string) (string, bool, error) {
+	item, err := s.mc.Get(key)
+	if errors.Is(err, memcache.ErrCacheMiss) {
+		return "", false, nil // nothing there is not an error
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return string(item.Value), true, nil
+}
+
+func (s memcachedStore) Set(ctx context.Context, key, value string, ttl time.Duration) error {
+	return s.mc.Set(&memcache.Item{Key: key, Value: []byte(value), Expiration: int32(ttl / time.Second)})
+}
+
+client := detoxify.New(detoxify.WithCacheStore(memcachedStore{mc}))
+```
+
+The stores are tested against a real Redis, PostgreSQL, MariaDB and SQLite in `storetest/`, a
+module of its own, so that the drivers those tests need are not dependencies of this one. Run them
+with `go test ./...` there; each server's tests are skipped unless `DETOXIFY_TEST_REDIS_URL`,
+`DETOXIFY_TEST_POSTGRES_URL` or `DETOXIFY_TEST_MYSQL_URL` names one.

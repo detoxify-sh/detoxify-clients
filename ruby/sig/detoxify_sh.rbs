@@ -88,6 +88,55 @@ module DetoxifySh
 
   type cache_options = { ?max_size: Integer, ?max_age: Numeric?, ?clock: ^() -> Numeric }
 
+  # Somewhere to keep results other than this process's memory: any object of yours with
+  # these two methods, or a RedisStore or SqlStore.
+  interface _CacheStore
+    def get: (String key) -> String?
+    def set: (String key, String value, Integer ttl_seconds) -> untyped
+  end
+
+  type cache_operation = :get | :set
+
+  module Store
+    KEY_PREFIX: String
+    DEFAULT_TTL_SECONDS: Integer
+    DEFAULT_TIMEOUT: Float
+    def self?.store?: (untyped value) -> bool
+    def self?.key: (String base_url, String text) -> String
+    def self?.encode: (AnalyzeResult result) -> String
+    def self?.decode: (untyped value) -> AnalyzeResult?
+    def self?.read_result: (untyped data) -> AnalyzeResult?
+    def self?.checked_ttl: (Integer? ttl_seconds) -> Integer?
+  end
+
+  class RedisStore
+    def initialize: (untyped redis, ?ttl_seconds: Integer?) -> void
+    def get: (String key) -> String?
+    def set: (String key, String value, Integer ttl_seconds) -> nil
+  end
+
+  type sql_dialect = :postgres | :mysql | :sqlite
+
+  class SqlStore
+    DIALECTS: Array[sql_dialect]
+    DEFAULT_TABLE: String
+
+    class Statements
+      attr_reader create_table: String
+      attr_reader get: String
+      attr_reader set: String
+      attr_reader purge: String
+    end
+
+    def self.statements: (dialect: sql_dialect | String, ?table: String) -> Statements
+    attr_reader statements: Statements
+    def initialize: (untyped database, dialect: sql_dialect | String, ?table: String, ?ttl_seconds: Integer?, ?now: ^() -> Integer) -> void
+    def get: (String key) -> String?
+    def set: (String key, String value, Integer ttl_seconds) -> nil
+    def purge_expired: () -> nil
+    def create_table: () -> nil
+  end
+
   type mode = :server | :client
 
   # How a client in client mode gets a publishable key: a proc, a lambda, a Method, or any
@@ -103,7 +152,7 @@ module DetoxifySh
     attr_reader timeout: Numeric
     attr_reader max_retries: Integer
     attr_reader split_long_texts: bool
-    def initialize: (?api_key: String | Symbol | nil, ?base_url: String, ?timeout: Numeric, ?max_retries: Integer, ?cache: bool | cache_options | nil, ?split_long_texts: boolish, ?sleep: ^(Float) -> untyped, ?mode: mode | String | nil, ?publishable_key: String | _PublishableKeySource | nil) -> void
+    def initialize: (?api_key: String | Symbol | nil, ?base_url: String, ?timeout: Numeric, ?max_retries: Integer, ?cache: bool | cache_options | _CacheStore | nil, ?split_long_texts: boolish, ?sleep: ^(Float) -> untyped, ?mode: mode | String | nil, ?publishable_key: String | _PublishableKeySource | nil, ?cache_timeout: Numeric?, ?on_cache_error: (^(StandardError error, cache_operation operation) -> untyped)?) -> void
     def create_publishable_key: (?expires_in: Integer?, ?allowed_origins: Array[String]?, ?device_key: String?, ?max_units: Integer?, ?label: String?) -> PublishableKey
     def analyze: (String text) -> AnalyzeResult
     def analyze_segments: (String text) -> Array[AnalyzeResult]

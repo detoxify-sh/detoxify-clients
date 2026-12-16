@@ -14,7 +14,7 @@ or in `pubspec.yaml`:
 
 ```yaml
 dependencies:
-  detoxify_sh: ^1.1.1
+  detoxify_sh: ^1.2.0
 ```
 
 ## In an app
@@ -230,6 +230,8 @@ Detoxify(
   timeout: const Duration(seconds: 30), // per attempt
   maxRetries: 2,
   cache: const CacheOptions(maxSize: 1000, maxAge: Duration(hours: 6)), // the default; null turns it off
+  cacheTimeout: const Duration(milliseconds: 250), // the default; for a store, see A cache of your own
+  onCacheError: (error, operation) {}, // optional: told when a store fails
   splitLongTexts: true, // the default; see Long texts
   httpClient: HttpClient(), // optional: your own, for a proxy, say
 );
@@ -326,3 +328,116 @@ The cache belongs to the client, so keep one client and reuse it. It lives in th
 isolate: each isolate that makes its own client has its own cache. A request's text can be up to
 20,000 characters, so at the default size the cache holds a few tens of megabytes at most. Turn it off
 with `cache: null` (or `maxSize: 0`).
+
+### A cache of your own: Redis, a database, the device's storage
+
+Memory is per isolate, and gone when the program ends. To keep results somewhere else, give
+`cache` a store: any class with these two methods. The client then keeps results there, in place
+of memory.
+
+```dart
+abstract interface class CacheStore {
+  FutureOr<String?> get(String key); // the string kept under the key, or null
+  FutureOr<void> set(String key, String value, int ttlSeconds);
+}
+```
+
+This package comes with no store and depends on no driver. You write the few lines that fit what
+you have. On a server, Redis shares results between every process. Here with the
+[`redis`](https://pub.dev/packages/redis) package; any other client that can send `GET` and
+`SET` with `EX` does as well, to Redis, Valkey, KeyDB or Dragonfly:
+
+```dart
+import 'package:detoxify_sh/detoxify_sh.dart';
+import 'package:redis/redis.dart';
+
+class RedisStore implements CacheStore {
+  RedisStore(this.redis);
+
+  final Command redis;
+
+  @override
+  Future<String?> get(String key) async =>
+      await redis.send_object(['GET', key]) as String?;
+
+  @override
+  Future<void> set(String key, String value, int ttlSeconds) =>
+      redis.send_object(['SET', key, value, 'EX', ttlSeconds]);
+}
+
+final redis = await RedisConnection().connect('localhost', 6379);
+final detoxify = Detoxify(cache: RedisStore(redis));
+```
+
+In an app, files keep results from one launch to the next. In Flutter, give it the directory
+from `getApplicationCacheDirectory()` (the `path_provider` package):
+
+```dart
+import 'dart:io';
+
+import 'package:detoxify_sh/detoxify_sh.dart';
+
+class FileStore implements CacheStore {
+  FileStore(this.directory);
+
+  final Directory directory;
+
+  File _file(String key) =>
+      File('${directory.path}/${key.replaceAll(':', '_')}');
+
+  @override
+  Future<String?> get(String key) async {
+    final file = _file(key);
+    if (!await file.exists()) return null;
+    final content = await file.readAsString();
+    final line = content.indexOf('\n');
+    final expires = int.parse(content.substring(0, line));
+    if (DateTime.now().millisecondsSinceEpoch >= expires) return null;
+    return content.substring(line + 1);
+  }
+
+  @override
+  Future<void> set(String key, String value, int ttlSeconds) async {
+    final expires = DateTime.now().millisecondsSinceEpoch + ttlSeconds * 1000;
+    await directory.create(recursive: true);
+    await _file(key).writeAsString('$expires\n$value');
+  }
+}
+
+final detoxify = Detoxify(
+  cache: FileStore(Directory('${cacheDirectory.path}/detoxify')),
+  publishableKeyProvider: fetchKeyFromYourServer,
+);
+```
+
+Both are examples to start from, not part of the package. The file store never deletes a file
+whose time has passed; it only stops reading it. The system clears an app's cache directory when
+it needs the space.
+
+What a store holds:
+
+- **The key is a hash, never the text**: `detoxify:v1:` and the SHA-256 of the API's address and
+  the text. The value is the scores as JSON.
+- **Every Detoxify client uses the same keys and values**, so services in different languages
+  share one store. Other clients, such as the one for Node.js, come with stores for Redis,
+  PostgreSQL, MariaDB, MySQL and SQLite. To share a table with them from Dart, send the same
+  statements from your own store.
+- **A result is kept six hours** from when it was fetched: that is the `ttlSeconds` your store
+  is given. A store may keep it for less.
+
+A store never fails a call. If a read fails, or takes longer than `cacheTimeout` (default 250
+milliseconds), the client calls the API; if a write does, the result is not kept. A store that
+is still working when the limit passes is left to finish, and its answer is ignored. Pass
+`onCacheError` to hear of it:
+
+```dart
+final detoxify = Detoxify(
+  cache: RedisStore(redis),
+  cacheTimeout: const Duration(milliseconds: 100),
+  onCacheError: (error, operation) =>
+      stderr.writeln('detoxify cache ${operation.name}: $error'),
+);
+```
+
+`operation` is `CacheOperation.get` or `CacheOperation.set`. A store that was too slow is
+reported as a `TimeoutException`.

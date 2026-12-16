@@ -40,6 +40,8 @@ Detoxify(
     timeout=30.0,  # seconds, per attempt
     max_retries=2,
     cache=CacheOptions(max_size=1000, max_age=6 * 60 * 60),  # the default; False turns it off
+    cache_timeout=0.25,  # seconds a cache store may take; see A shared cache
+    on_cache_error=None,  # a function told when a cache store fails
     split_long_texts=True,  # the default; see Long texts
     http_client=None,  # an httpx.Client of your own (httpx.AsyncClient for AsyncDetoxify)
 )
@@ -216,3 +218,136 @@ detoxify = Detoxify(cache=CacheOptions(max_size=10_000, max_age=24 * 60 * 60))
 
 The cache belongs to the client and is safe to share between threads, so keep one client and
 reuse it. A request's text can be up to 20,000 characters, so at the default size the cache holds a few tens of megabytes at most. Turn it off with `cache=False` (or `None`, or `max_size=0`).
+
+### A shared cache: Redis, PostgreSQL, MariaDB and others
+
+Memory is per process. To share results between processes or servers, give `cache` a store.
+The client then keeps results there, in place of memory. You pass a connection you already
+have; this package depends on no driver.
+
+```python
+import os
+
+import redis
+from detoxify_sh import Detoxify
+from detoxify_sh.cache import RedisStore
+
+client = redis.Redis.from_url(os.environ["REDIS_URL"], socket_timeout=0.25)
+detoxify = Detoxify(cache=RedisStore(client))
+```
+
+`RedisStore` takes a redis-py client (`redis.Redis` or `redis.RedisCluster`), so it works with
+Redis, Valkey, KeyDB and Dragonfly. With `AsyncDetoxify`, use `AsyncRedisStore` and a
+`redis.asyncio.Redis`.
+
+```python
+import os
+
+import psycopg
+from detoxify_sh import Detoxify
+from detoxify_sh.cache import SQLStore
+
+connection = psycopg.connect(os.environ["DATABASE_URL"], autocommit=True)
+cache = SQLStore(connection, dialect="postgres")  # or "mysql" (MariaDB too), "sqlite"
+
+cache.create_table()  # once; or put cache.statements.create_table in a migration
+detoxify = Detoxify(cache=cache)
+```
+
+`SQLStore` takes a DB-API connection: psycopg, psycopg2, sqlite3, mysqlclient, PyMySQL or
+mariadb. It uses one table, `detoxify_cache` (`table` names another), and never creates it
+unasked. Rows past their time are never read; call `cache.purge_expired()` from a scheduled
+job to delete them.
+
+- **Give the store a connection of its own.** It commits after each statement unless the
+  connection is in autocommit, which would also commit work of yours on the same connection.
+  It uses the connection from one thread at a time.
+- **For a pool, pass a function** in place of the connection. It is called for each
+  statement and returns a connection, or a context manager that lends one, such as
+  psycopg_pool's: `SQLStore(pool.connection, dialect="postgres")`.
+- **Values are marked `?` for SQLite and `%s` for the others.** If your driver wants
+  something else, name its `paramstyle`: `"qmark"`, `"format"`, `"pyformat"` or `"numeric"`.
+
+What a store holds:
+
+- **The key is a hash, never the text**: `detoxify:v1:` and the SHA-256 of the API's address
+  and the text. The value is the scores as JSON.
+- **Every Detoxify client uses the same keys and values**, so services in different languages
+  share one store.
+- **A result is kept six hours** from when it was fetched. `ttl_seconds` on any of these
+  stores changes that.
+
+A store never fails a call. If a read fails, the client calls the API; if a write fails, the
+result is not kept. Pass `on_cache_error` to hear of it:
+
+```python
+import logging
+
+detoxify = Detoxify(
+    cache=RedisStore(client),
+    cache_timeout=0.1,
+    on_cache_error=lambda error, operation: logging.warning("detoxify cache %s: %r", operation, error),
+)
+```
+
+`cache_timeout` is how long one read or write may take, in seconds (default 0.25).
+
+- **`AsyncDetoxify` enforces it.** A read that takes longer is abandoned and the API is
+  called; a write that takes longer is dropped. Both are reported as a `TimeoutError`.
+- **`Detoxify` cannot abandon a call it is waiting for, so give your driver the limit too**:
+  redis-py's `socket_timeout=0.25`, PostgreSQL's `options="-c statement_timeout=250"`,
+  PyMySQL's `read_timeout` and `write_timeout`. The driver's error is then a miss like any
+  other. A store call that outlasts `cache_timeout` anyway is reported to `on_cache_error`,
+  and its answer is still used.
+
+Anything else is a class with two methods:
+
+```python
+class MemcachedStore:  # for a pymemcache client
+    def __init__(self, client):
+        self.client = client
+
+    def get(self, key):  # a str, or None
+        value = self.client.get(key)
+        return value.decode() if value else None
+
+    def set(self, key, value, ttl_seconds):
+        self.client.set(key, value, expire=ttl_seconds)
+
+
+detoxify = Detoxify(cache=MemcachedStore(memcached))
+```
+
+For `AsyncDetoxify`, make them coroutines. There is no async SQL store, because async drivers
+differ too much, but one is short to write with the store's statements. For psycopg:
+
+```python
+import time
+
+import psycopg
+from detoxify_sh import AsyncDetoxify
+from detoxify_sh.cache import sql_statements
+
+sql = sql_statements("postgres")
+
+
+class PostgresStore:
+    def __init__(self, connection):  # a psycopg.AsyncConnection with autocommit=True
+        self.connection = connection
+
+    async def get(self, key):
+        cursor = await self.connection.execute(sql.get, (key, int(time.time())))
+        row = await cursor.fetchone()
+        return row[0] if row else None
+
+    async def set(self, key, value, ttl_seconds):
+        await self.connection.execute(sql.set, (key, value, int(time.time()) + ttl_seconds))
+
+
+connection = await psycopg.AsyncConnection.connect(url, autocommit=True)
+await connection.execute(sql.create_table)  # once
+detoxify = AsyncDetoxify(cache=PostgresStore(connection))
+```
+
+A store with plain methods also works with `AsyncDetoxify`, but it is waited for and holds up
+the event loop meanwhile.

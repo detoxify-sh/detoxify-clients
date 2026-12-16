@@ -3,7 +3,7 @@ defmodule DetoxifySh.MixProject do
 
   # The one place the version is written here, equal to the repository's VERSION. The client
   # reads it back at compile time for its User-Agent.
-  @version "1.1.1"
+  @version "1.2.0"
 
   def project do
     [
@@ -33,7 +33,14 @@ defmodule DetoxifySh.MixProject do
       {:req, "~> 0.5"},
       # Req's own JSON library, named here because the client calls it directly.
       {:jason, "~> 1.4"},
-      {:ex_doc, "~> 0.34", only: :dev, runtime: false}
+      {:ex_doc, "~> 0.34", only: :dev, runtime: false},
+      # Only the tests use these, against real stores. The cache stores call whichever of
+      # them the application using this package has; none is a dependency of the package.
+      {:redix, "~> 1.5", only: :test},
+      {:postgrex, "~> 0.19", only: :test},
+      {:myxql, "~> 0.7", only: :test},
+      {:exqlite, "~> 0.27", only: :test},
+      {:ecto_sql, "~> 3.12", only: :test}
     ]
   end
 

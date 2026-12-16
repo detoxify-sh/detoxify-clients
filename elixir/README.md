@@ -65,7 +65,7 @@ DetoxifySh.new(
   base_url: "https://api.detoxify.sh", # the default
   timeout: 30_000, # milliseconds, per attempt
   max_retries: 2,
-  cache: true, # the default: the application's cache; false turns it off
+  cache: true, # the default: the application's cache; false turns it off; or a store
   split_long_texts: true # the default; see Long texts
 )
 ```
@@ -274,3 +274,95 @@ DetoxifySh.new(cache: MyApp.DetoxifyCache)
 
 `DetoxifySh.new(cache: false)` keeps nothing for that client. `max_size: 0` makes a cache that
 keeps nothing; `max_age: :infinity` keeps results until they are pushed out.
+
+## A shared cache: Redis, PostgreSQL, MariaDB and others
+
+Memory is per node. To share results between nodes or services, give `cache` a store. The
+client then keeps results there, in place of memory. You pass a connection you already have;
+this package depends on no driver.
+
+```elixir
+# In your supervisor: {Redix, {System.fetch_env!("REDIS_URL"), [name: :redix]}}
+
+client = DetoxifySh.new(cache: {DetoxifySh.Cache.Redis, conn: :redix})
+```
+
+`DetoxifySh.Cache.Redis` takes a [Redix](https://hexdocs.pm/redix) connection, by name or pid,
+so it works with Redis, Valkey, KeyDB and Dragonfly. For a pool or a cluster client, name a
+module of yours with the same `command/2` as `module:`.
+
+```elixir
+store = [repo: MyApp.Repo, dialect: :postgres] # or :mysql (MariaDB too), :sqlite
+
+# Once; or put DetoxifySh.Cache.SQL.statements(store).create_table in a migration.
+:ok = DetoxifySh.Cache.SQL.create_table(store)
+
+client = DetoxifySh.new(cache: {DetoxifySh.Cache.SQL, store})
+```
+
+`DetoxifySh.Cache.SQL` takes an Ecto repo as `repo:`, or as `conn:` a Postgrex, MyXQL or
+Exqlite connection. It uses one table, `detoxify_cache` (`table:` names another), and never
+creates it unasked. Rows past their time are never read; call
+`DetoxifySh.Cache.SQL.purge_expired(store)` from a scheduled job to delete them.
+
+To use one store for every client, put it in your configuration. The application then starts
+no memory cache:
+
+```elixir
+# config/runtime.exs
+config :detoxify_sh, cache: {DetoxifySh.Cache.Redis, conn: :redix}
+```
+
+What a store holds:
+
+- **The key is a hash, never the text**: `detoxify:v1:` and the SHA-256 of the API's address
+  and the text. The value is the scores as JSON.
+- **Every Detoxify client uses the same keys and values**, so services in different languages
+  share one store.
+- **A result is kept six hours** from when it was fetched. `ttl_seconds:` on either store
+  changes that.
+
+A store never fails a call. If a read fails, or takes longer than `cache_timeout` (default
+250 milliseconds), the client calls the API; if a write does, the result is not kept. Each read
+and write runs in a process of its own, which is killed at the limit. Nothing is logged; pass
+`on_cache_error` to hear of it:
+
+```elixir
+require Logger
+
+DetoxifySh.new(
+  cache: {DetoxifySh.Cache.Redis, conn: :redix},
+  cache_timeout: 100, # milliseconds
+  on_cache_error: fn error, operation ->
+    Logger.warning("detoxify cache #{operation}: #{inspect(error)}")
+  end
+)
+```
+
+`operation` is `:get` or `:set`. `error` is what the store returned in `{:error, _}`, the
+exception it raised, or `:timeout`. A `{module, function, extra_arguments}` works too, and
+suits configuration: `config :detoxify_sh, on_cache_error: {MyApp.Cache, :failed, []}`.
+
+Anything else is a module with two functions:
+
+```elixir
+defmodule MyApp.DetoxifyStore do
+  @behaviour DetoxifySh.Cache.Store
+
+  @impl true
+  def get(key, _options) do
+    case MyApp.Memcached.get(key) do
+      {:ok, value} when is_binary(value) -> {:ok, value}
+      {:ok, nil} -> :miss
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  @impl true
+  def set(key, value, ttl_seconds, _options) do
+    MyApp.Memcached.set(key, value, ttl_seconds) # :ok, or {:error, reason}
+  end
+end
+
+DetoxifySh.new(cache: {MyApp.DetoxifyStore, []})
+```

@@ -17,6 +17,10 @@ public class DetoxifyException extends RuntimeException {
 
   private final String code;
   private final Integer status;
+  // javac (18 and later) warns about any field declared as an interface that is not itself
+  // Serializable, which List is not. The list kept here is: an unmodifiable view of the
+  // caller's list, holding ErrorDetail, which is Serializable. A test serializes one.
+  @SuppressWarnings("serial")
   private final List<ErrorDetail> details;
   private final String helpUrl;
   private final Integer retryAfter;

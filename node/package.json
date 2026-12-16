@@ -1,6 +1,6 @@
 {
   "name": "detoxify-sh",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Client for the Detoxify API: toxicity scores for any text, from one call.",
   "license": "MIT",
   "homepage": "https://detoxify.sh/docs/",

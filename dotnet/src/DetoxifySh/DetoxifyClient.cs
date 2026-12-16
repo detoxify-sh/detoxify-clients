@@ -57,7 +57,7 @@ namespace DetoxifySh
     public sealed class DetoxifyClient : IDetoxifyClient, IDisposable
     {
         /// <summary>This library's version, sent in its User-Agent: the one in the repository's VERSION.</summary>
-        public const string Version = "1.0.1";
+        public const string Version = "1.0.2";
 
         /// <summary>The longest text the API takes in one request, in UTF-16 code units (a string's <c>Length</c>).</summary>
         public const int MaxTextLength = 20_000;

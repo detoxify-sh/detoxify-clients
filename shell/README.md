@@ -5,7 +5,7 @@ from one command. It is one POSIX shell script that needs only `curl` and the st
 utilities, and runs on macOS, Linux and Windows (Git Bash, MSYS2 or WSL).
 
 ```sh
-curl -fsSLO https://raw.githubusercontent.com/detoxify-sh/detoxify-clients/refs/tags/shell/v1.0.1/shell/detoxify.sh
+curl -fsSLO https://raw.githubusercontent.com/detoxify-sh/detoxify-clients/refs/tags/shell/v1.0.2/shell/detoxify.sh
 chmod +x detoxify.sh
 ```
 

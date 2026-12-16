@@ -1,9 +1,12 @@
 package sh.detoxify.client;
 
+import java.io.Serializable;
 import java.util.Objects;
 
 /** One problem with one field of a request, on {@code invalid_request}. */
-public final class ErrorDetail {
+public final class ErrorDetail implements Serializable {
+  private static final long serialVersionUID = 1L;
+
   private final String path;
   private final String message;
 

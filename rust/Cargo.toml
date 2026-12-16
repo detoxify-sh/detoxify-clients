@@ -1,6 +1,6 @@
 [package]
 name = "detoxify-sh"
-version = "1.0.1"
+version = "1.0.2"
 edition = "2024"
 rust-version = "1.85"
 description = "Client for the Detoxify API: toxicity scores for any text, from one call."

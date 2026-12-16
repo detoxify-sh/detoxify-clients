@@ -145,7 +145,7 @@ dependencies = [
 
 [[package]]
 name = "detoxify-sh"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "regex",
  "reqwest",

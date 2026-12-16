@@ -4,7 +4,7 @@ The Go client for the [Detoxify API](https://detoxify.sh): toxicity scores for a
 call. It needs Go 1.25 or later and has no dependencies beyond the standard library.
 
 ```sh
-go get detoxify.sh/go@v1.0.1
+go get detoxify.sh/go@v1.0.2
 ```
 
 ```go

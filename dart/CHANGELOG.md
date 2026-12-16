@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.2
+
+- No change to this client. Released with every other client at one version, 1.0.2.
+
 ## 1.0.1
 
 - Released with every other client at one version, 1.0.1.

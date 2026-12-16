@@ -23,7 +23,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        node: ["20", "24"]
+        node: ["22", "24"]
     defaults:
       run:
         working-directory: node
@@ -37,7 +37,7 @@ jobs:
       - run: npm test
       - run: npm run pack:check
 
-  # The package promises Node 18; the test tools need 20. Load the built package on 18.
+  # The package promises Node 18; the test tools need 22. Load the built package on 18.
   node-18:
     if: ${{ !inputs.language || inputs.language == 'node' }}
     runs-on: ubuntu-latest

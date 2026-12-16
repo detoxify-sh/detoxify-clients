@@ -388,8 +388,9 @@ jobs:
       matrix:
         include:
           # Linux has its own Foundation (FoundationNetworking), so it is tested apart.
-          - { os: ubuntu-latest, swift: "6.0" }
-          - { os: ubuntu-latest, swift: "6.2" }
+          # Not ubuntu-latest: setup-swift refuses Ubuntu 26.04, which that name now means.
+          - { os: ubuntu-24.04, swift: "6.0" }
+          - { os: ubuntu-24.04, swift: "6.2" }
           - { os: macos-latest, swift: "" }
     runs-on: ${{ matrix.os }}
     steps:

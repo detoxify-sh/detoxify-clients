@@ -256,8 +256,11 @@ class TestRealStores < Minitest::Test
   include StoreTesting
 
   # Whether the driver is there: not every machine can build every one.
+  # True whether or not the gem was already loaded: `require` answers false the second time,
+  # which would stop a `driver(a) && driver(b)` before it loaded b.
   def driver(name)
     require name
+    true
   rescue LoadError
     skip "the #{name} gem is not installed"
   end

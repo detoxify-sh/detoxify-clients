@@ -80,7 +80,7 @@ private func ok(_: StubProtocol.Seen) -> (status: Int, headers: [String: String]
         let client = client(host: "down.test", maxRetries: 0) { _ in
             throw URLError(.cannotConnectToHost)
         }
-        let error = await #expect(throws: DetoxifyError.self) { try await client.analyze("hi") }
+        let error = await thrownError { try await client.analyze("hi") }
         #expect(error?.kind == .network)
         #expect((error?.underlyingError as? URLError)?.code == .cannotConnectToHost)
     }

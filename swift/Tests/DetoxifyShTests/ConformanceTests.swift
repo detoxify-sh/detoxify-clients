@@ -134,7 +134,13 @@ private struct Recorded: Decodable {
 }
 
 /// What this client can do beyond the common surface (a case's `requires`).
-private let supported: Set<String> = ["deviceProof"]
+#if canImport(CryptoKit)
+    private let supported: Set<String> = ["deviceProof"]
+#else
+    // Without CryptoKit a device key is the caller's own key and signature, so there is
+    // none to make here.
+    private let supported: Set<String> = []
+#endif
 
 private func json(_ strings: [String]?) -> JSON {
     strings.map { .array($0.map(JSON.string)) } ?? .null
@@ -199,7 +205,11 @@ extension UsesEnvironment {
                 default: givesPublishableKey ? nil : .server
                 }
             // The app's own helper, as an app would make one.
-            let deviceKey = entry.client.deviceKey == true ? DeviceKey() : nil
+            #if canImport(CryptoKit)
+                let deviceKey = entry.client.deviceKey == true ? DeviceKey() : nil
+            #else
+                let deviceKey: DeviceKey? = nil
+            #endif
             let keyFetches = Locked(0)
             let keys = entry.client.publishableKeys
             let provider: PublishableKeyProvider? =

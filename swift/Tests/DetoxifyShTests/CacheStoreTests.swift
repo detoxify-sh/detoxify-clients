@@ -314,7 +314,7 @@ private func client(
             cache: store,
             session: StubProtocol.session(host: host) { _ in (200, [:], scoresBody()) }
         )
-        let error = await #expect(throws: DetoxifyError.self) { try await refused.analyze("text") }
+        let error = await thrownError { try await refused.analyze("text") }
         #expect(error?.code == "invalid_configuration")
         #expect(store.reads.current.count == 1)
     }

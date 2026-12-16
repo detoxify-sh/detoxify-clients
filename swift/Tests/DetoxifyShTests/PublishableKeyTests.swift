@@ -154,7 +154,7 @@ private struct ServerSaidNo: Error {}
 
     @Test func cannotMint() async throws {
         let client = appClient(host: "client-mint.test", publishableKey: "dtxp_app")
-        let error = await #expect(throws: DetoxifyError.self) {
+        let error = await thrownError {
             try await client.createPublishableKey()
         }
         #expect(error?.code == "invalid_configuration")
@@ -286,7 +286,7 @@ private struct ServerSaidNo: Error {}
         let client = DetoxifyClient(
             apiKey: nil, baseURL: URL(string: "https://mint-anonymous.test")!,
             session: StubProtocol.session(host: "mint-anonymous.test") { _ in (200, [:], Data()) })
-        let error = await #expect(throws: DetoxifyError.self) {
+        let error = await thrownError {
             try await client.createPublishableKey()
         }
         #expect(error?.code == "invalid_configuration")
@@ -325,7 +325,7 @@ extension UsesEnvironment {
                 let client = onADevice(host: "device-env.test")
                 #expect(client.mode == .client)
                 _ = try await client.analyze("hi")
-                let error = await #expect(throws: DetoxifyError.self) {
+                let error = await thrownError {
                     try await client.createPublishableKey()
                 }
                 #expect(error?.code == "invalid_configuration")
@@ -430,7 +430,7 @@ private func decoded(_ base64URL: Substring) throws -> Data {
 
     @Test func refusesAPublicKeyThatIsNotAP256Point() {
         for bytes in [Data(), Data(count: 32), Data(count: 65), Data(count: 97)] {
-            let error = #expect(throws: DetoxifyError.self) {
+            let error = thrownErrorNow {
                 try DeviceKey(publicKey: bytes) { _ in Data() }
             }
             #expect(error?.code == "invalid_configuration")

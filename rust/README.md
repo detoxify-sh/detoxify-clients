@@ -6,7 +6,7 @@ feature, and needs Rust 1.85 or later.
 
 ```toml
 [dependencies]
-detoxify-sh = "1.1.0"
+detoxify-sh = "1.1.1"
 ```
 
 ```rust
@@ -267,7 +267,7 @@ For code without an async runtime, turn on the `blocking` feature:
 
 ```toml
 [dependencies]
-detoxify-sh = { version = "1.1.0", features = ["blocking"] }
+detoxify-sh = { version = "1.1.1", features = ["blocking"] }
 ```
 
 ```rust

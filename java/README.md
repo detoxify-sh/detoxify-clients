@@ -10,11 +10,11 @@ Maven:
 <dependency>
   <groupId>sh.detoxify</groupId>
   <artifactId>detoxify-client</artifactId>
-  <version>1.1.0</version>
+  <version>1.1.1</version>
 </dependency>
 ```
 
-Gradle: `implementation("sh.detoxify:detoxify-client:1.1.0")`.
+Gradle: `implementation("sh.detoxify:detoxify-client:1.1.1")`.
 
 ```java
 import sh.detoxify.client.AnalyzeResult;

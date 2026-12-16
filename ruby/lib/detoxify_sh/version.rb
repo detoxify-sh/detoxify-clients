@@ -2,5 +2,5 @@
 
 module DetoxifySh
   # This gem's version, sent in its User-Agent: the one in the repository's VERSION.
-  VERSION = "1.1.0"
+  VERSION = "1.1.1"
 end

@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.1
+
+- Released with every other client at one version, 1.1.1.
+
 ## 1.1.0
 
 - Client mode, for Flutter apps: a publishable key your server mints, or a function that

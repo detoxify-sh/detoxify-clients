@@ -160,12 +160,12 @@ pub(crate) fn base64url(bytes: &[u8]) -> String {
             .iter()
             .enumerate()
             .fold(0u32, |group, (index, &byte)| {
-                group | u32::from(byte) << (16 - 8 * index)
+                group | (u32::from(byte) << (16 - 8 * index))
             });
 
         // Three bytes make four characters; one makes two and two make three.
         for index in 0..=chunk.len() {
-            text.push(ALPHABET[(group >> (18 - 6 * index) & 63) as usize] as char);
+            text.push(ALPHABET[((group >> (18 - 6 * index)) & 63) as usize] as char);
         }
     }
 
@@ -260,7 +260,12 @@ mod tests {
     use super::*;
 
     fn hex(bytes: &[u8]) -> String {
-        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+        let mut text = String::with_capacity(bytes.len() * 2);
+
+        for byte in bytes {
+            text.push_str(&format!("{byte:02x}"));
+        }
+        text
     }
 
     #[test]

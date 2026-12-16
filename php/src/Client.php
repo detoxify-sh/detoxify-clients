@@ -35,7 +35,7 @@ use DetoxifySh\Exception\ServiceUnavailableException;
 final class Client
 {
     /** This library's version, sent in its User-Agent: the one in the repository's VERSION. */
-    public const VERSION = '1.1.0';
+    public const VERSION = '1.1.1';
 
     public const DEFAULT_BASE_URL = 'https://api.detoxify.sh';
 

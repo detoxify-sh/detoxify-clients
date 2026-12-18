@@ -350,10 +350,10 @@ func TestAModelWithOneScoreLeavesTheOthersNil(t *testing.T) {
 	}
 }
 
-func TestReadingAResultDependsOnItsModel(t *testing.T) {
+func TestAResultIsReadByOneRuleWhateverItsModel(t *testing.T) {
 	insult := 0.3
 	for body, want := range map[string]*AnalyzeResult{
-		// Any model but the default: toxicity, and whichever of the rest are numbers.
+		// Toxicity, and whichever of the rest are numbers.
 		`{"model":"later","scores":{"toxicity":0.4,"insult":0.3,"new":0.5,"threat":"high","obscene":null}}`: {
 			Model: "later", Scores: Scores{Toxicity: 0.4, Insult: &insult},
 		},
@@ -364,10 +364,9 @@ func TestReadingAResultDependsOnItsModel(t *testing.T) {
 		`{"model":"textdetox","scores":null}`:               nil,
 		`{"model":"textdetox","scores":[0.4]}`:              nil,
 		`{"scores":{"toxicity":0.4}}`:                       nil,
-		// The default model: all six, as it always was.
-		`{"model":"original","scores":{"toxicity":0.4}}`: nil,
-		`{"model":"original","scores":{"toxicity":0.9,"severe_toxicity":0.1,"obscene":0.2,` +
-			`"threat":0.3,"insult":"0.4","identity_attack":0.5}}`: nil,
+		// The default model is read the same way.
+		`{"model":"original","scores":{"toxicity":0.4}}`: {Model: "original", Scores: Scores{Toxicity: 0.4}},
+		`{"model":"original","scores":{"insult":0.3}}`:   nil,
 		okBody: {Model: "original", Scores: allScores(0.9, 0.1, 0.2, 0.3, 0.4, 0.5)},
 	} {
 		if got := readResult([]byte(body)); !reflect.DeepEqual(got, want) {
@@ -390,21 +389,19 @@ func TestTheCacheKeepsEachModelsResultForATextApart(t *testing.T) {
 		if err != nil || !reflect.DeepEqual(named.Scores, Scores{Toxicity: 0.9}) {
 			t.Fatalf("textdetox: %+v, error %v", named, err)
 		}
+		// The default model named is no model named: one entry, so never sent.
 		original, err := client.Analyze(ctx, "hi", Model("original"))
-		if err != nil || original.Scores.Insult == nil {
-			t.Fatalf("original: %+v, error %v", original, err)
+		if err != nil || !reflect.DeepEqual(original, none) {
+			t.Fatalf("original: %+v, error %v, want %+v", original, err, none)
 		}
 	}
 	// A text that looks like a model and a text is still only a text.
 	client.Analyze(ctx, "9:textdetoxhi")
-	client.Analyze(ctx, "-hi")
 
 	want := []string{
 		`{"text":"hi"}`,
 		`{"text":"hi","model":"textdetox"}`,
-		`{"text":"hi","model":"original"}`,
 		`{"text":"9:textdetoxhi"}`,
-		`{"text":"-hi"}`,
 	}
 	if !reflect.DeepEqual(*bodies, want) {
 		t.Errorf("sent %q, want %q", *bodies, want)

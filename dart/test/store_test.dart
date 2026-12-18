@@ -127,7 +127,6 @@ void main() {
   group('the shared format', () {
     test("has this client's constants", () {
       expect(cacheKeyPrefix, _spec['keyPrefix']);
-      expect(modelCacheKeyPrefix, _spec['modelKeyPrefix']);
       expect(cacheTtlSeconds, _spec['ttlSeconds']);
       expect(defaultCacheTimeout.inMilliseconds, _spec['timeoutMs']);
     });
@@ -137,25 +136,30 @@ void main() {
       expect(keys, isNotEmpty);
       for (final example in keys) {
         final baseUrl = example['baseUrl']! as String;
-        final text = example['text']! as String;
-        expect(cacheKey(baseUrl, text), example['key'], reason: text);
-        // The address is the same with any slashes at its end.
-        expect(cacheKey('$baseUrl//', text), example['key'], reason: text);
-      }
-    });
-
-    test('derives every example key of a request that names a model', () {
-      final keys = _list('modelKeys');
-      expect(keys, isNotEmpty);
-      for (final example in keys) {
-        final baseUrl = example['baseUrl']! as String;
-        final model = example['model']! as String;
+        // Absent for a request that names no model.
+        final model = example['model'] as String?;
         final text = example['text']! as String;
         expect(cacheKey(baseUrl, text, model: model), example['key'],
             reason: text);
+        // The address is the same with any slashes at its end.
         expect(cacheKey('$baseUrl//', text, model: model), example['key'],
             reason: text);
       }
+    });
+
+    test('has one key for no model and for the default model named', () {
+      const base = 'https://api.example.test';
+      expect(
+          cacheKey(base, 'hello'), cacheKey(base, 'hello', model: 'original'));
+      expect(cacheKey(base, 'hello'),
+          isNot(cacheKey(base, 'hello', model: 'textdetox')));
+    });
+
+    test("reads the default model's answer with one score, as any other's", () {
+      expect(
+          decodeResult('{"model":"original","scores":{"toxicity":0.4}}'),
+          const AnalyzeResult(
+              model: 'original', scores: Scores(toxicity: 0.4)));
     });
 
     test('reads every example value, and its own writing of it', () {
@@ -240,7 +244,7 @@ void main() {
       expect(held, isNot(contains(text)));
       expect(held, isNot(contains('secret')));
       expect(store.entries.keys.single,
-          matches(RegExp(r'^detoxify:v1:[0-9a-f]{64}$')));
+          matches(RegExp(r'^detoxify:v4:[0-9a-f]{64}$')));
     });
 
     test("keeps each address's results apart, whatever slashes end it",
@@ -257,7 +261,7 @@ void main() {
     });
 
     test(
-        "keeps a named model's results under keys of their own, and no model's where they were",
+        "keeps each model's results under keys of their own, and no model's with the default's",
         () async {
       final api = await _Api.start();
       final store = _MapStore();
@@ -267,8 +271,11 @@ void main() {
       expect((await client.analyze('hello')).model, 'original');
       expect((await client.analyze('hello', model: 'textdetox')).toJson(),
           _oneScore);
-      // Each again: answered by the store, one entry each.
+      // Each again: answered by the store, one entry each. The default model named is the
+      // entry of no model.
       await client.analyze('hello');
+      expect(
+          await client.analyze('hello', model: 'original'), readResult(_body));
       expect((await client.analyze('hello', model: 'textdetox')).scores,
           const Scores(toxicity: 0.9));
 
@@ -281,8 +288,8 @@ void main() {
         cacheKey(base, 'hello', model: 'textdetox'):
             '{"model":"textdetox","scores":{"toxicity":0.9}}',
       });
-      expect([for (final key in store.entries.keys) key.substring(0, 12)],
-          [_spec['keyPrefix'], _spec['modelKeyPrefix']]);
+      expect(
+          cacheKey(base, 'hello', model: 'original'), cacheKey(base, 'hello'));
     });
 
     test('keeps each segment of a long text under its own key', () async {

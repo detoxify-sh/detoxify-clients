@@ -17,9 +17,9 @@ if result.scores.toxicity > 0.8:
     ...  # hold the comment for review
 ```
 
-`result.scores` has six probabilities from 0 to 1: `toxicity`, `severe_toxicity`, `obscene`,
-`threat`, `insult` and `identity_attack`. Your application chooses the thresholds. Another
-model may return only `toxicity`: see [Models](#models).
+`result.scores` has probabilities from 0 to 1: `toxicity`, always, and with the default model
+`severe_toxicity`, `obscene`, `threat`, `insult` and `identity_attack`. Your application
+chooses the thresholds. Another model may return only `toxicity`: see [Models](#models).
 
 With asyncio:
 
@@ -79,7 +79,7 @@ detoxify.analyze(text, model="original")  # this call only
       ...
   ```
 
-  `original` always returns all six.
+  `original` returns all six.
 
 - **It needs a paid plan and costs more units for each request.** Without one
   the call raises a `PermissionDeniedError` with the code `model_not_allowed`; its
@@ -323,9 +323,9 @@ job to delete them.
 
 What a store holds:
 
-- **The key is a hash, never the text**: `detoxify:v1:` and the SHA-256 of the API's address
-  and the text; for a request that names a model, `detoxify:v3:` and the SHA-256 of the
-  address, the model and the text. The value is the scores as JSON.
+- **The key is a hash, never the text**: `detoxify:v4:` and the SHA-256 of the API's address,
+  the model and the text. A request that names no model and one that names `original` share
+  a key. The value is the scores as JSON.
 - **Every Detoxify client uses the same keys and values**, so services in different languages
   share one store.
 - **A result is kept six hours** from when it was fetched. `ttl_seconds` on any of these

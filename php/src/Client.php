@@ -37,7 +37,7 @@ use DetoxifySh\Exception\ServiceUnavailableException;
 final class Client
 {
     /** This library's version, sent in its User-Agent: the one in the repository's VERSION. */
-    public const VERSION = '2.0.0';
+    public const VERSION = '2.0.1';
 
     public const DEFAULT_BASE_URL = 'https://api.detoxify.sh';
 
@@ -83,13 +83,8 @@ final class Client
         'sexual_explicit',
     ];
 
-    /** The model whose answer always has its six scores. */
-    private const ORIGINAL_MODEL = 'original';
-
-    /** The six `original` always answers with; `sexual_explicit` is another model's. */
-    private const ORIGINAL_FIELDS = [
-        'toxicity', 'severe_toxicity', 'obscene', 'threat', 'insult', 'identity_attack',
-    ];
+    /** The model the API scores with when a request names none, so the two are one to a cache. */
+    private const DEFAULT_MODEL = 'original';
 
     private const ERROR_CLASSES = [
         'invalid_request' => InvalidRequestException::class,
@@ -112,10 +107,7 @@ final class Client
     ];
 
     /** What every key in a store starts with. The version is here, so a later format is never read as this one. */
-    public const CACHE_KEY_PREFIX = 'detoxify:v1:';
-
-    /** What a store's key starts with for a request that names a model. */
-    public const MODEL_CACHE_KEY_PREFIX = 'detoxify:v3:';
+    public const CACHE_KEY_PREFIX = 'detoxify:v4:';
 
     /** How long a store is asked to keep a result: six hours, in seconds. */
     public const CACHE_TTL_SECONDS = 21600;
@@ -402,29 +394,30 @@ final class Client
     }
 
     /**
-     * The key a result is kept under in a store: a hash of the API's address and the text, never
-     * the text itself, so a store holds nothing a person wrote. The same in every Detoxify
-     * client, so clients in different languages share one store.
+     * The key a result is kept under in a store: a hash of the API's address, the model and the
+     * text, never the text itself, so a store holds nothing a person wrote. The same in every
+     * Detoxify client, so clients in different languages share one store.
      *
-     * With no model named the key is what it was before there were models to name, so results
-     * kept then are still found. A named model has a prefix and a hash of its own.
+     * No model named and `original` named are the same request to the API, and have one key.
      */
     public static function cacheKey(string $baseUrl, string $text, ?string $model = null): string
     {
         $base = rtrim($baseUrl, '/');
 
-        return $model === null
-            ? self::CACHE_KEY_PREFIX . hash('sha256', $base . "\n" . $text)
-            : self::MODEL_CACHE_KEY_PREFIX . hash('sha256', $base . "\n" . $model . "\n" . $text);
+        return self::CACHE_KEY_PREFIX
+            . hash('sha256', $base . "\n" . ($model ?? self::DEFAULT_MODEL) . "\n" . $text);
     }
 
     /**
-     * The memory cache's key: one model's result for a text is never another's, nor no model's.
-     * The model's length comes first so that no text can be mistaken for a model and a text.
+     * The memory cache's key: one model's result for a text is never another's, and no model is
+     * the default model named. The model's length comes first so that no text can be mistaken
+     * for a model and a text.
      */
     private static function memoryKey(string $text, ?string $model): string
     {
-        return $model === null ? '-' . $text : strlen($model) . ':' . $model . $text;
+        $model ??= self::DEFAULT_MODEL;
+
+        return strlen($model) . ':' . $model . $text;
     }
 
     /** Where a text for this model is split: its own limit, or the default's for one unknown here. */
@@ -649,22 +642,20 @@ final class Client
     }
 
     /**
-     * The API's answer to analyze, checked; null when it is not one. The default model must
-     * have its six scores. Any other must have `toxicity`. Either has whichever of the rest
-     * it sent as numbers.
+     * The API's answer to analyze, checked; null when it is not one. It must have `toxicity`,
+     * whatever the model, and has whichever of the other scores it sent as numbers.
      */
     private static function readResult(mixed $data): ?AnalyzeResult
     {
         if (!is_array($data) || !is_string($data['model'] ?? null) || !is_array($data['scores'] ?? null)) {
             return null;
         }
-        $original = $data['model'] === self::ORIGINAL_MODEL;
         $scores = [];
         foreach (self::SCORE_FIELDS as $field) {
             $value = $data['scores'][$field] ?? null;
             if (is_int($value) || is_float($value)) {
                 $scores[$field] = (float) $value;
-            } elseif ($field === 'toxicity' || ($original && in_array($field, self::ORIGINAL_FIELDS, true))) {
+            } elseif ($field === 'toxicity') {
                 return null;
             }
         }

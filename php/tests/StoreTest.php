@@ -108,7 +108,6 @@ final class StoreTest extends TestCase
     {
         $spec = self::spec();
         self::assertSame($spec['keyPrefix'], Client::CACHE_KEY_PREFIX);
-        self::assertSame($spec['modelKeyPrefix'], Client::MODEL_CACHE_KEY_PREFIX);
         self::assertSame($spec['ttlSeconds'], Client::CACHE_TTL_SECONDS);
         self::assertSame($spec['timeoutMs'], (int) round(Client::DEFAULT_CACHE_TIMEOUT * 1000));
         self::assertSame(Client::DEFAULT_CACHE_TIMEOUT, (new Client(null))->cacheTimeout);
@@ -119,18 +118,11 @@ final class StoreTest extends TestCase
         $keys = self::spec()['keys'];
         self::assertNotEmpty($keys);
         foreach ($keys as $example) {
-            self::assertSame($example['key'], Client::cacheKey($example['baseUrl'], $example['text']));
-            self::assertSame($example['key'], Client::cacheKey($example['baseUrl'] . '//', $example['text']));
-        }
-    }
-
-    public function testMakesTheSharedKeysOfARequestThatNamesAModel(): void
-    {
-        $keys = self::spec()['modelKeys'];
-        self::assertNotEmpty($keys);
-        foreach ($keys as $example) {
-            self::assertSame($example['key'], Client::cacheKey($example['baseUrl'], $example['text'], $example['model']));
-            self::assertSame($example['key'], Client::cacheKey($example['baseUrl'] . '//', $example['text'], $example['model']));
+            // An example without a model is a request that names none.
+            $model = $example['model'] ?? null;
+            self::assertStringStartsWith(Client::CACHE_KEY_PREFIX, $example['key']);
+            self::assertSame($example['key'], Client::cacheKey($example['baseUrl'], $example['text'], $model));
+            self::assertSame($example['key'], Client::cacheKey($example['baseUrl'] . '//', $example['text'], $model));
         }
     }
 
@@ -145,13 +137,14 @@ final class StoreTest extends TestCase
         );
     }
 
-    public function testKeepsANamedModelsResultsUnderKeysOfTheirOwnAndNoModelsWhereTheyWere(): void
+    public function testKeepsEachModelsResultsUnderAKeyOfItsOwnAndNoModelsUnderTheDefaults(): void
     {
         $store = new ArrayStore();
         $client = self::clientFor('success', $store);
         $base = self::baseUrl('success');
 
-        // Each twice: the second is answered by the store, from an entry of its own.
+        // Each twice: the second is answered by the store. The default model named is no model
+        // named, so its first is answered by the store too.
         foreach ([1, 2] as $_) {
             $client->analyze('hello');
             $client->analyze('hello', model: 'textdetox');
@@ -159,23 +152,15 @@ final class StoreTest extends TestCase
         }
 
         self::assertEquals(
-            [['text' => 'hello'], ['text' => 'hello', 'model' => 'textdetox'], ['text' => 'hello', 'model' => 'original']],
+            [['text' => 'hello'], ['text' => 'hello', 'model' => 'textdetox']],
             self::bodiesSent('success'),
         );
+        self::assertSame(Client::cacheKey($base, 'hello'), Client::cacheKey($base, 'hello', 'original'));
         self::assertSame(
-            [
-                Client::cacheKey($base, 'hello'),
-                Client::cacheKey($base, 'hello', 'textdetox'),
-                Client::cacheKey($base, 'hello', 'original'),
-            ],
+            [Client::cacheKey($base, 'hello'), Client::cacheKey($base, 'hello', 'textdetox')],
             array_column($store->sets, 0),
         );
-        $spec = self::spec();
-        self::assertSame(
-            [$spec['keyPrefix'], $spec['modelKeyPrefix'], $spec['modelKeyPrefix']],
-            array_map(static fn (string $key): string => substr($key, 0, 12), array_keys($store->values)),
-        );
-        self::assertCount(3, array_unique(array_keys($store->values)));
+        self::assertCount(2, array_unique(array_keys($store->values)));
     }
 
     public function testTheClientsOwnModelIsInTheKeyToo(): void

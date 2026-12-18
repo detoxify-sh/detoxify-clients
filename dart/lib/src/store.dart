@@ -60,28 +60,26 @@ typedef CacheErrorHandler = void Function(
 
 /// What every key starts with. The format's version is in it, so a later format never reads
 /// as this one.
-const cacheKeyPrefix = 'detoxify:v1:';
+const cacheKeyPrefix = 'detoxify:v4:';
 
-/// What the key of a request that names a model starts with.
-const modelCacheKeyPrefix = 'detoxify:v3:';
+/// The model the API scores with when a request names none.
+const defaultModel = 'original';
 
 /// How long a result is kept in a store, counted from when it was fetched.
 const cacheTtlSeconds = 6 * 60 * 60;
 
 const defaultCacheTimeout = Duration(milliseconds: 250);
 
-/// The key a result is kept under: a hash of the address and the text, never the text itself,
-/// so a store holds nothing a person wrote. The same in every Detoxify client, so clients in
-/// different languages share one store.
+/// The key a result is kept under: a hash of the address, the model and the text, never the
+/// text itself, so a store holds nothing a person wrote. The same in every Detoxify client,
+/// so clients in different languages share one store.
 ///
-/// With no [model] named the key is what it was before there were models to name, so results
-/// kept then are still found. A named model has a prefix and a hash of its own.
+/// No [model] named is the default model named: one request to the API, so one key.
 String cacheKey(String baseUrl, String text, {String? model}) {
   final address = baseUrl.replaceFirst(RegExp(r'/+$'), '');
-  final digest = sha256(utf8
-      .encode(model == null ? '$address\n$text' : '$address\n$model\n$text'));
-  final hex =
-      StringBuffer(model == null ? cacheKeyPrefix : modelCacheKeyPrefix);
+  final digest =
+      sha256(utf8.encode('$address\n${model ?? defaultModel}\n$text'));
+  final hex = StringBuffer(cacheKeyPrefix);
   for (final byte in digest) {
     hex.write(byte.toRadixString(16).padLeft(2, '0'));
   }

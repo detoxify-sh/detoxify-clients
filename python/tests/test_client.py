@@ -152,7 +152,7 @@ def by_model(bodies: list[dict[str, str]]) -> httpx.MockTransport:
     return httpx.MockTransport(handle)
 
 
-def test_keeps_each_models_answer_for_a_text_apart_and_no_models_apart_from_them() -> None:
+def test_keeps_each_models_answer_for_a_text_apart_and_no_models_with_the_default_models() -> None:
     bodies: list[dict[str, str]] = []
     client = detoxify_sh.Detoxify(http_client=httpx.Client(transport=by_model(bodies)))
     for _ in range(2):
@@ -164,9 +164,16 @@ def test_keeps_each_models_answer_for_a_text_apart_and_no_models_apart_from_them
     assert bodies == [
         {"text": "hi"},
         {"text": "hi", "model": "textdetox"},
-        {"text": "hi", "model": "original"},
         {"text": "9:textdetoxhi"},
     ]
+
+
+def test_an_answer_of_the_default_model_with_toxicity_alone_is_a_result() -> None:
+    mock = httpx.MockTransport(
+        lambda request: httpx.Response(200, json={"model": "original", "scores": {"toxicity": 0.4}})
+    )
+    result = detoxify_sh.Detoxify(http_client=httpx.Client(transport=mock)).analyze("hi")
+    assert result == detoxify_sh.AnalyzeResult(model="original", scores=detoxify_sh.Scores(toxicity=0.4))
 
 
 def test_the_async_client_keeps_models_apart_too() -> None:

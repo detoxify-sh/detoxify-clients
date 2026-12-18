@@ -170,7 +170,7 @@ to a device, and refuses the `device_key` option.
 ## Choosing a model
 
 The API has more than one model. With none named, a text is scored by the default model,
-`original`, which returns all six scores. Name another for every call of a client, or for one
+`original`, which returns six scores. Name another for every call of a client, or for one
 call, which wins over the client's:
 
 ```elixir
@@ -367,9 +367,9 @@ config :detoxify_sh, cache: {DetoxifySh.Cache.Redis, conn: :redix}
 
 What a store holds:
 
-- **The key is a hash, never the text**: `detoxify:v1:` and the SHA-256 of the API's address
-  and the text, or `detoxify:v3:` and the SHA-256 of the address, the model and the text for a
-  request that names a model. The value is the scores as JSON.
+- **The key is a hash, never the text**: `detoxify:v4:` and the SHA-256 of the API's address,
+  the model and the text. A request that names no model has the key of one that names
+  `original`. The value is the scores as JSON.
 - **Every Detoxify client uses the same keys and values**, so services in different languages
   share one store.
 - **A result is kept six hours** from when it was fetched. `ttl_seconds:` on either store

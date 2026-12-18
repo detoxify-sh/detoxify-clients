@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.0.1
+
+- Released with every other client at one version, 2.0.1.
+- Every result is kept in a cache store under one key format, `detoxify:v4:`, whose hash
+  takes in the model's name (`original` when none is named), so results are not shared with
+  a client older than this one.
+- Every model's answer is read by one rule: `toxicity` must be there, and each other score
+  is null when the answer does not have it.
+
 ## 2.0.0
 
 - Released with every other client at one version, 2.0.0.

@@ -56,7 +56,6 @@ class TestStore < Minitest::Test
 
   def test_the_constants_are_the_shared_ones
     assert_equal CACHE["keyPrefix"], DetoxifySh::Store::KEY_PREFIX
-    assert_equal CACHE["modelKeyPrefix"], DetoxifySh::Store::MODEL_KEY_PREFIX
     assert_equal CACHE["ttlSeconds"], DetoxifySh::Store::DEFAULT_TTL_SECONDS
     assert_equal CACHE["ttlSeconds"], DetoxifySh::LRUCache::DEFAULT_MAX_AGE
     assert_in_delta CACHE["timeoutMs"] / 1000.0, DetoxifySh::Store::DEFAULT_TIMEOUT
@@ -68,25 +67,31 @@ class TestStore < Minitest::Test
     assert_empty spec.runtime_dependencies
   end
 
+  # An example without a model is a request that names none.
   def test_makes_the_shared_keys
+    assert(CACHE["keys"].any? { |example| example["model"] })
     CACHE["keys"].each do |example|
-      assert_equal example["key"], DetoxifySh::Store.key(example["baseUrl"], example["text"])
-      assert_equal example["key"], DetoxifySh::Store.key("#{example['baseUrl']}//", example["text"])
+      given = example.values_at("baseUrl", "text", "model")
+      assert example["key"].start_with?(CACHE["keyPrefix"])
+      assert_equal example["key"], DetoxifySh::Store.key(*given), example["text"]
+      assert_equal example["key"], DetoxifySh::Store.key("#{given[0]}//", given[1].encode(Encoding::UTF_16LE), given[2])
     end
+  end
+
+  def test_no_model_and_the_default_model_named_have_one_key
+    base = "https://api.example.test"
+    assert_equal DetoxifySh::Store.key(base, "hello"), DetoxifySh::Store.key(base, "hello", "original")
+    refute_equal DetoxifySh::Store.key(base, "hello"), DetoxifySh::Store.key(base, "hello", "textdetox")
+  end
+
+  def test_an_answer_of_the_default_model_with_toxicity_alone_is_a_result
+    assert_equal DetoxifySh::AnalyzeResult.new(model: "original", scores: DetoxifySh::Scores.new(toxicity: 0.4)),
+                 DetoxifySh::Store.decode('{"model":"original","scores":{"toxicity":0.4}}')
   end
 
   def test_a_key_is_of_the_texts_utf8_bytes_whatever_its_encoding
     example = CACHE["keys"].find { |entry| entry["text"].include?("café") }
     assert_equal example["key"], DetoxifySh::Store.key(example["baseUrl"], example["text"].encode(Encoding::UTF_16LE))
-  end
-
-  def test_makes_the_shared_keys_of_a_request_that_names_a_model
-    refute_empty CACHE["modelKeys"]
-    CACHE["modelKeys"].each do |example|
-      given = example.values_at("baseUrl", "text", "model")
-      assert_equal example["key"], DetoxifySh::Store.key(*given), example["text"]
-      assert_equal example["key"], DetoxifySh::Store.key("#{given[0]}/", given[1].encode(Encoding::UTF_16LE), given[2])
-    end
   end
 
   def test_reads_the_shared_values
@@ -119,7 +124,7 @@ class TestStore < Minitest::Test
     end
   end
 
-  def test_keeps_a_named_models_results_under_keys_of_their_own_and_no_models_where_they_were
+  def test_keeps_each_models_results_under_keys_of_their_own_and_no_models_with_the_default_models
     store = MemoryStore.new
     one = DetoxifySh::AnalyzeResult.new(model: "textdetox", scores: DetoxifySh::Scores.new(toxicity: 0.9))
     client = DetoxifySh::Client.new(api_key: nil, cache: store, base_url: "https://api.example.test")
@@ -129,10 +134,12 @@ class TestStore < Minitest::Test
       bodies.last["model"] == "textdetox" ? one : RESULT
     end
 
-    # Each twice: the second is answered by the store, one entry each.
+    # Each twice: the second is answered by the store, one entry each. The default named is
+    # no model named, so it is never sent.
     2.times do
       assert_equal RESULT, client.analyze("hello")
       assert_equal one, client.analyze("hello", model: "textdetox")
+      assert_equal RESULT, client.analyze("hello", model: "original")
     end
 
     assert_equal [{ "text" => "hello" }, { "text" => "hello", "model" => "textdetox" }], bodies
@@ -144,8 +151,8 @@ class TestStore < Minitest::Test
       },
       store.entries
     )
-    assert_equal CACHE.values_at("keyPrefix", "modelKeyPrefix"), store.entries.keys.map { |key| key[0, 12] }
-    assert_includes CACHE["modelKeys"].map { |example| example["key"] }, store.entries.keys.last
+    assert_equal [CACHE["keyPrefix"]] * 2, store.entries.keys.map { |key| key[0, 12] }
+    assert_empty store.entries.keys - CACHE["keys"].map { |example| example["key"] }
   end
 
   def test_a_client_given_a_store_keeps_results_there_and_not_in_memory
@@ -181,7 +188,7 @@ class TestStore < Minitest::Test
     client.analyze("a secret sentence")
 
     refute_includes store.calls.flatten.join(" "), "secret"
-    assert_match(/\Adetoxify:v1:[0-9a-f]{64}\z/, store.entries.keys.first)
+    assert_match(/\A#{Regexp.escape(CACHE['keyPrefix'])}[0-9a-f]{64}\z/, store.entries.keys.first)
   end
 
   def test_each_segment_of_a_long_text_has_a_key_of_its_own

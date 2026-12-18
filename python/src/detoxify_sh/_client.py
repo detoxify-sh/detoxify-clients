@@ -26,6 +26,7 @@ from ._store import (
     CacheErrorHook,
     CacheOperation,
     CacheStore,
+    DEFAULT_MODEL,
     cache_key,
     is_cache_store,
 )
@@ -42,11 +43,6 @@ SCORE_FIELDS = (
     "identity_attack",
     "sexual_explicit",
 )
-
-# The model whose answer always has its six scores.
-_ORIGINAL_MODEL = "original"
-# The six ``original`` always answers with; ``sexual_explicit`` is another model's.
-_ORIGINAL_FIELDS = frozenset(SCORE_FIELDS[:6])
 
 #: Where the client runs. ``"server"``: on your server, with your API key. ``"client"``: in an
 #: app on someone else's machine, where an API key must never be, with a publishable key your
@@ -76,9 +72,9 @@ _MAX_RETRY_AFTER_SECONDS = 60
 class Scores:
     """Probabilities from 0 to 1 that the text is each of these.
 
-    Which there are depends on the model: the default model (``original``) has the first six,
-    ``unbiased`` has all seven, and another may have only ``toxicity``. A score the model does
-    not return is None.
+    ``toxicity`` is always there. The others are the ones the model's answer had: the default
+    model (``original``) answers with the first six, ``unbiased`` with all seven, and another
+    may answer with ``toxicity`` alone. A score the answer did not have is None.
     """
 
     toxicity: float
@@ -751,11 +747,14 @@ def _checked_model(model: object) -> str | None:
 
 
 def _memory_key(text: str, model: str | None) -> str:
-    """The memory cache's key: one model's result for a text is never another's, nor no model's.
+    """The memory cache's key: one model's result for a text is never another's.
 
-    The model's length comes first so that no text can be mistaken for a model and a text.
+    No model named is the default model, as it is to the API. The model's length comes first
+    so that no text can be mistaken for a model and a text.
     """
-    return f"-{text}" if model is None else f"{len(model)}:{model}{text}"
+    model = DEFAULT_MODEL if model is None else model
+
+    return f"{len(model)}:{model}{text}"
 
 
 def _too_slow(operation: CacheOperation) -> TimeoutError:
@@ -846,21 +845,20 @@ def _interpret(
 def _read_result(data: Any) -> AnalyzeResult | None:
     """The API's answer to analyze, checked; None when it is not one.
 
-    The default model must have its six scores. Any other must have ``toxicity``. Either has
-    whichever of the rest it sent as numbers.
+    It must have ``toxicity``, whatever the model, and has whichever of the other scores it
+    sent as numbers.
     """
     if not isinstance(data, dict) or not isinstance(data.get("model"), str):
         return None
     scores = data.get("scores")
     if not isinstance(scores, dict):
         return None
-    original = data["model"] == _ORIGINAL_MODEL
     values = {}
     for field in SCORE_FIELDS:
         value = scores.get(field)
         if not isinstance(value, bool) and isinstance(value, (int, float)):
             values[field] = float(value)
-        elif field == "toxicity" or (original and field in _ORIGINAL_FIELDS):
+        elif field == "toxicity":
             return None
 
     return AnalyzeResult(model=data["model"], scores=Scores(**values))

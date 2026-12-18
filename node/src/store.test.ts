@@ -6,7 +6,6 @@ import { redisStore } from "./cache/redis.js";
 import { sqlStatements, sqlStore, type SqlDialect } from "./cache/sql.js";
 import {
   CACHE_KEY_PREFIX,
-  MODEL_CACHE_KEY_PREFIX,
   DEFAULT_CACHE_TIMEOUT_MS,
   DEFAULT_CACHE_TTL_SECONDS,
   Detoxify,
@@ -23,9 +22,8 @@ const spec = JSON.parse(
   keyPrefix: string;
   ttlSeconds: number;
   timeoutMs: number;
-  modelKeyPrefix: string;
-  keys: { baseUrl: string; text: string; key: string }[];
-  modelKeys: { baseUrl: string; model: string; text: string; key: string }[];
+  /** An example without a model is a request that names none. */
+  keys: { baseUrl: string; model?: string; text: string; key: string }[];
   values: { value: string; result: AnalyzeResult }[];
   invalidValues: string[];
   sql: {
@@ -87,19 +85,28 @@ describe("the shared cache format", () => {
   });
 
   it("derives every example key", async () => {
-    for (const example of spec.keys) {
-      expect(await cacheKey(example.baseUrl, example.text), example.text).toBe(example.key);
-      expect(await cacheKey(`${example.baseUrl}/`, example.text), example.text).toBe(example.key);
+    expect(spec.keys.some((example) => example.model !== undefined)).toBe(true);
+    for (const { baseUrl, model, text, key } of spec.keys) {
+      expect(key.startsWith(spec.keyPrefix), text).toBe(true);
+      expect(await cacheKey(baseUrl, text, model), text).toBe(key);
+      expect(await cacheKey(`${baseUrl}/`, text, model), text).toBe(key);
     }
   });
 
-  it("derives every example key of a request that names a model", async () => {
-    expect(MODEL_CACHE_KEY_PREFIX).toBe(spec.modelKeyPrefix);
-    for (const example of spec.modelKeys) {
-      expect(await cacheKey(example.baseUrl, example.text, example.model), example.text).toBe(
-        example.key,
-      );
-    }
+  it("has one key for no model and for the default model named", async () => {
+    expect(await cacheKey("https://api.example.test", "hello", "original")).toBe(
+      await cacheKey("https://api.example.test", "hello"),
+    );
+    expect(await cacheKey("https://api.example.test", "hello", "textdetox")).not.toBe(
+      await cacheKey("https://api.example.test", "hello"),
+    );
+  });
+
+  it("reads an answer of the default model with toxicity alone", () => {
+    expect(decodeResult('{"model":"original","scores":{"toxicity":0.4}}')).toEqual({
+      model: "original",
+      scores: { toxicity: 0.4 },
+    });
   });
 
   it("reads every example value, and its own writing of it", () => {
@@ -155,7 +162,7 @@ describe("a cache store", () => {
     expect(texts).toEqual(["hi", "hi"]);
   });
 
-  it("keeps a named model's results under keys of their own, and no model's where they were", async () => {
+  it("keeps each model's results under keys of their own, and no model's with the default's", async () => {
     const { store, entries } = memoryStore();
     const bodies: unknown[] = [];
     const fetch = async (_: unknown, init?: RequestInit) => {
@@ -177,8 +184,12 @@ describe("a cache store", () => {
       model: "textdetox",
       scores: { toxicity: 0.9 },
     });
-    // Each again: answered by the store, one entry each.
+    // Each again: answered by the store, one entry each. The default named is no model named.
     await client.analyze("hello");
+    expect(await client.analyze("hello", { model: "original" })).toEqual({
+      model: "original",
+      scores,
+    });
     expect((await client.analyze("hello", { model: "textdetox" })).scores).toEqual({
       toxicity: 0.9,
     });
@@ -193,7 +204,7 @@ describe("a cache store", () => {
     ]);
     expect([...entries.keys()].map((key) => key.slice(0, 12))).toEqual([
       spec.keyPrefix,
-      spec.modelKeyPrefix,
+      spec.keyPrefix,
     ]);
   });
 

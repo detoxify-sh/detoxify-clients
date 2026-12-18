@@ -284,16 +284,22 @@ defmodule DetoxifySh.ClientTest do
       assert requests() == []
     end
 
-    test "must answer with toxicity, and the default model with all six" do
+    test "must answer with toxicity, whatever the model" do
       one = fn model, scores -> {200, [], Jason.encode!(%{model: model, scores: scores})} end
       client = client([one.("textdetox", %{insult: 0.3})], cache: false)
 
       assert {:error, %DetoxifySh.Error{code: "unexpected_response"}} =
                DetoxifySh.analyze(client, "hi", model: "textdetox")
 
-      client = client([one.("original", %{toxicity: 0.3})], cache: false)
+      client = client([one.("original", %{insult: 0.3})], cache: false)
 
       assert {:error, %DetoxifySh.Error{code: "unexpected_response"}} =
+               DetoxifySh.analyze(client, "hi")
+
+      # The default model's answer is read like any other's: toxicity alone is a result.
+      client = client([one.("original", %{toxicity: 0.3})], cache: false)
+
+      assert {:ok, %{model: "original", scores: %DetoxifySh.Scores{toxicity: 0.3, insult: nil}}} =
                DetoxifySh.analyze(client, "hi")
 
       # Whichever of the known scores a later model answers with as numbers, and nothing else.
@@ -476,17 +482,17 @@ defmodule DetoxifySh.ClientTest do
       assert length(requests()) == 2
     end
 
-    test "keeps each model's answer for a text apart, and no model's apart from them" do
+    test "keeps each model's answer for a text apart, and no model's as the default's" do
       client = client([], req_options: [adapter: ModelApi])
 
       for _round <- 1..2 do
-        assert {:ok, %{model: "original"}} = DetoxifySh.analyze(client, "hi")
+        assert {:ok, %{model: "original"} = plain} = DetoxifySh.analyze(client, "hi")
 
         assert {:ok, %{scores: %DetoxifySh.Scores{toxicity: 0.9, insult: nil}}} =
                  DetoxifySh.analyze(client, "hi", model: "textdetox")
 
-        assert {:ok, %{model: "original", scores: %{insult: 0.3}}} =
-                 DetoxifySh.analyze(client, "hi", model: "original")
+        # The default model named is no model named: one entry, so never sent.
+        assert {:ok, ^plain} = DetoxifySh.analyze(client, "hi", model: "original")
       end
 
       # The client's own model and a call's are one model, and one entry.
@@ -498,11 +504,10 @@ defmodule DetoxifySh.ClientTest do
       assert bodies() == [
                %{"text" => "hi"},
                %{"text" => "hi", "model" => "textdetox"},
-               %{"text" => "hi", "model" => "original"},
                %{"text" => "textdetoxhi"}
              ]
 
-      assert DetoxifySh.Cache.size(DetoxifySh.Cache) == 4
+      assert DetoxifySh.Cache.size(DetoxifySh.Cache) == 3
     end
 
     test "never keeps an error" do

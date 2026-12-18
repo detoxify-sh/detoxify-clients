@@ -1,7 +1,7 @@
-/// Probabilities from 0 to 1 that the text is each of these. Which there are depends on the
-/// model: the default model (`original`) has the first six, `unbiased` has all seven, and
-/// another may have only [toxicity].
-/// A score the model does not return is null.
+/// Probabilities from 0 to 1 that the text is each of these. [toxicity] is always there. Each
+/// of the others is there when the answer had it and null when it had not: today the default
+/// model (`original`) answers with the first six, `unbiased` with all seven, and another may
+/// answer with [toxicity] alone.
 final class Scores {
   const Scores({
     required this.toxicity,
@@ -76,12 +76,9 @@ final class AnalyzeResult {
       'AnalyzeResult(model: $model, scores: ${scores.toJson()})';
 }
 
-/// The model whose answer always has its six scores.
-const _originalModel = 'original';
-
-/// The result in a decoded JSON body, or null if the body is not one. The default model must
-/// have its six scores. Any other must have `toxicity`. Either has whichever of the rest it
-/// sent as numbers. Fields this client does not know are ignored.
+/// The result in a decoded JSON body, or null if the body is not one. `toxicity` must be a
+/// number, whatever the model; each of the other scores is read when it is one. Fields this
+/// client does not know are ignored.
 AnalyzeResult? readResult(Object? json) {
   if (json is! Map<String, Object?>) return null;
   final model = json['model'];
@@ -92,27 +89,17 @@ AnalyzeResult? readResult(Object? json) {
   double? score(String name) =>
       switch (scores[name]) { final num value => value.toDouble(), _ => null };
   final toxicity = score('toxicity');
-  // The six `original` always answers with; `sexual_explicit` is another model's.
-  final rest = [
-    score('severe_toxicity'),
-    score('obscene'),
-    score('threat'),
-    score('insult'),
-    score('identity_attack'),
-  ];
-  if (toxicity == null || (model == _originalModel && rest.contains(null))) {
-    return null;
-  }
+  if (toxicity == null) return null;
 
   return AnalyzeResult(
     model: model,
     scores: Scores(
       toxicity: toxicity,
-      severeToxicity: rest[0],
-      obscene: rest[1],
-      threat: rest[2],
-      insult: rest[3],
-      identityAttack: rest[4],
+      severeToxicity: score('severe_toxicity'),
+      obscene: score('obscene'),
+      threat: score('threat'),
+      insult: score('insult'),
+      identityAttack: score('identity_attack'),
       sexualExplicit: score('sexual_explicit'),
     ),
   );

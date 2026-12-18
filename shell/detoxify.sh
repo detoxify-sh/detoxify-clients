@@ -9,7 +9,7 @@
 
 set -u
 
-VERSION="2.0.0"
+VERSION="2.0.1"
 PROGRAM="detoxify.sh"
 
 DEFAULT_BASE_URL="https://api.detoxify.sh"
@@ -38,8 +38,8 @@ Usage:
 
 Prints the scores as JSON:
   {"model":"original","scores":{"toxicity":0.0007,"severe_toxicity":0.0001,...}}
-Which scores there are depends on the model: another than the default may have
-only toxicity, or a seventh, sexual_explicit.
+Only toxicity is always there. The others depend on the model: another than the
+default may have only toxicity, or a seventh, sexual_explicit.
 
 Options (each one overrides its environment variable):
   -k, --api-key KEY     Your API key. Empty means no key.        DETOXIFY_API_KEY
@@ -434,13 +434,12 @@ pick --cache-dir "${o_cache_dir-$UNSET}" DETOXIFY_CACHE_DIR "${DETOXIFY_CACHE_DI
 cache_dir=$picked
 [ -n "$cache_dir" ] || cache=0
 
-# Entries are named by 64 hexadecimal digits, after "v3-" for a result of a model that was
-# named, and nothing else in the directory is touched. "v2-" was that prefix while a result
-# had at most six scores: such an entry is never read, since it may lack a seventh score its
-# model has, but it is still counted and cleared here, or it would stay for good.
+# Entries are named "v4-" and 64 hexadecimal digits, and nothing else in the directory is
+# touched. Earlier versions named them by the digits alone, or after "v2-" or "v3-": such an
+# entry is never read, but it is still counted and cleared here, or it would stay for good.
 cache_entries() {
   ls -t "$cache_dir" 2>/dev/null |
-    awk '{ name = $0; sub(/^v[23]-/, "", name) } length(name) == 64 && name !~ /[^0-9a-f]/'
+    awk '{ name = $0; sub(/^v[234]-/, "", name) } length(name) == 64 && name !~ /[^0-9a-f]/'
 }
 
 if [ -n "$clear_cache" ]; then
@@ -789,14 +788,12 @@ END {
     if (bad || kind_of[".model"] != "string" || kind_of[".scores"] != "object") {
       unexpected(); exit
     }
-    # The default model has its six scores. Any other must have toxicity. Either has
-    # whichever of the rest it sent as numbers: one it has not is "-" among the scores.
-    # The seventh, sexual_explicit, belongs to another model and is never required.
-    original = (plain(value_of[".model"]) == "original")
+    # Whatever the model, toxicity must be a number. The answer has whichever of the rest
+    # it sent as numbers: one it has not is "-" among the scores.
     scores = ""; json = ""
     for (i = 1; i <= count; i++) {
       has = (kind_of[".scores." name[i]] == "number")
-      if (!has && (i == 1 || (original && i <= 6))) { unexpected(); exit }
+      if (!has && i == 1) { unexpected(); exit }
       scores = scores (i > 1 ? " " : "") (has ? value_of[".scores." name[i]] : "-")
       if (has) json = json (json == "" ? "" : ",") "\"" name[i] "\":" value_of[".scores." name[i]]
     }
@@ -1106,9 +1103,9 @@ wait_for() {
 }
 
 # --- the cache -----------------------------------------------------------------------------
-# One file per result, named by a hash of the address, the model if one was named, and the
-# text, holding when it was fetched and the result: never the text. A result is used for six hours from when it was
-# fetched; reading it does not extend that, but does mark it recently used, and the least
+# One file per result, named by a hash of the address, the model and the text, holding when
+# it was fetched and the result: never the text. A result is used for six hours from when it
+# was fetched; reading it does not extend that, but does mark it recently used, and the least
 # recently used go once there are more than the size allows.
 
 hasher=""
@@ -1135,19 +1132,17 @@ sha256() {
 }
 
 # cache_key FILE: prints the name of that text's entry, or nothing if it could not be made.
-# With no model named it is what it was before there were models to name, so results kept
-# then are still found. A named model's has a hash and a prefix of its own, so that no text
-# can be taken for a model and a text. The prefix says how many scores a result may hold:
-# an entry written under "v2-", when that was six, is not found.
+# No model named is the default model named: one request to the API, so one entry. The
+# hash is the one every Detoxify client keys a result by; "v4-" is its format's version, and
+# an entry of an earlier format is not found.
 cache_key() {
   hash=$({
-    printf '%s\n' "$base_url"
-    [ -z "$model" ] || printf '%s\n' "$model"
+    printf '%s\n%s\n' "$base_url" "${model:-original}"
     cat "$1"
   } | sha256)
   case $hash in
     *[!0-9a-f]* | '') ;;
-    *) printf '%s%s\n' "${model:+v3-}" "$hash" ;;
+    *) printf 'v4-%s\n' "$hash" ;;
   esac
 }
 

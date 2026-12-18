@@ -17,21 +17,16 @@ import (
 
 // cacheFile is conformance/cache.json: what every client's pluggable cache must do.
 type cacheFile struct {
-	KeyPrefix      string `json:"keyPrefix"`
-	ModelKeyPrefix string `json:"modelKeyPrefix"`
-	TTLSeconds     int    `json:"ttlSeconds"`
-	TimeoutMs      int    `json:"timeoutMs"`
-	Keys           []struct {
-		BaseURL string `json:"baseUrl"`
-		Text    string `json:"text"`
-		Key     string `json:"key"`
-	} `json:"keys"`
-	ModelKeys []struct {
+	KeyPrefix  string `json:"keyPrefix"`
+	TTLSeconds int    `json:"ttlSeconds"`
+	TimeoutMs  int    `json:"timeoutMs"`
+	// An example without a model is a request that names none.
+	Keys []struct {
 		BaseURL string `json:"baseUrl"`
 		Model   string `json:"model"`
 		Text    string `json:"text"`
 		Key     string `json:"key"`
-	} `json:"modelKeys"`
+	} `json:"keys"`
 	Values []struct {
 		Value  string        `json:"value"`
 		Result AnalyzeResult `json:"result"`
@@ -57,9 +52,8 @@ func readCacheFile(t *testing.T) cacheFile {
 	if err := json.Unmarshal(raw, &file); err != nil {
 		t.Fatal(err)
 	}
-	if len(file.Keys) == 0 || len(file.ModelKeys) == 0 || len(file.Values) == 0 ||
-		len(file.InvalidValues) == 0 {
-		t.Fatal("cache.json has no keys, model keys, values or invalid values")
+	if len(file.Keys) == 0 || len(file.Values) == 0 || len(file.InvalidValues) == 0 {
+		t.Fatal("cache.json has no keys, values or invalid values")
 	}
 	return file
 }
@@ -140,9 +134,6 @@ func TestTheSharedConstantsAreTheSpecs(t *testing.T) {
 	if CacheKeyPrefix != file.KeyPrefix {
 		t.Errorf("prefix %q, want %q", CacheKeyPrefix, file.KeyPrefix)
 	}
-	if ModelCacheKeyPrefix != file.ModelKeyPrefix {
-		t.Errorf("a model's prefix %q, want %q", ModelCacheKeyPrefix, file.ModelKeyPrefix)
-	}
 	if DefaultCacheMaxAge != time.Duration(file.TTLSeconds)*time.Second {
 		t.Errorf("lifetime %s, want %d seconds", DefaultCacheMaxAge, file.TTLSeconds)
 	}
@@ -156,93 +147,24 @@ func TestTheSharedConstantsAreTheSpecs(t *testing.T) {
 
 func TestCacheKeysAreTheSharedOnes(t *testing.T) {
 	for _, entry := range readCacheFile(t).Keys {
-		if got := CacheKey(entry.BaseURL, entry.Text); got != entry.Key {
-			t.Errorf("CacheKey(%q, %q) = %q, want %q", entry.BaseURL, entry.Text, got, entry.Key)
-		}
-		// The address is the same with slashes at its end.
-		if got := CacheKey(entry.BaseURL+"//", entry.Text); got != entry.Key {
-			t.Errorf("with slashes: %q, want %q", got, entry.Key)
-		}
-	}
-}
-
-func TestCacheKeysOfARequestThatNamesAModelAreTheSharedOnes(t *testing.T) {
-	file := readCacheFile(t)
-	for _, entry := range file.ModelKeys {
-		if got := ModelCacheKey(entry.BaseURL, entry.Model, entry.Text); got != entry.Key {
-			t.Errorf("ModelCacheKey(%q, %q, %q) = %q, want %q",
+		if got := CacheKey(entry.BaseURL, entry.Model, entry.Text); got != entry.Key {
+			t.Errorf("CacheKey(%q, %q, %q) = %q, want %q",
 				entry.BaseURL, entry.Model, entry.Text, got, entry.Key)
 		}
-		if got := ModelCacheKey(entry.BaseURL+"//", entry.Model, entry.Text); got != entry.Key {
+		// The address is the same with slashes at its end.
+		if got := CacheKey(entry.BaseURL+"//", entry.Model, entry.Text); got != entry.Key {
 			t.Errorf("with slashes: %q, want %q", got, entry.Key)
 		}
 	}
-	// With no model the key is the one it always was.
-	for _, entry := range file.Keys {
-		if got := ModelCacheKey(entry.BaseURL, "", entry.Text); got != entry.Key {
-			t.Errorf("ModelCacheKey(%q, \"\", %q) = %q, want %q", entry.BaseURL, entry.Text, got, entry.Key)
-		}
-	}
 }
 
-func TestTheClientAsksTheStoreForTheSharedKeysOfAModel(t *testing.T) {
-	for _, entry := range readCacheFile(t).ModelKeys {
-		var asked []string
-		store := funcStore{
-			get: func(_ context.Context, key string) (string, bool, error) {
-				asked = append(asked, "get "+key)
-				return "", false, nil
-			},
-			set: func(_ context.Context, key, _ string, _ time.Duration) error {
-				asked = append(asked, "set "+key)
-				return nil
-			},
-		}
-		s, _ := modelServer(t)
-		client := New(WithBaseURL(entry.BaseURL+"/"), WithAPIKey(""), WithCacheStore(store),
-			WithHTTPClient(&http.Client{Transport: redirect{s.URL}}))
-		if _, err := client.Analyze(context.Background(), entry.Text, Model(entry.Model)); err != nil {
-			t.Fatal(err)
-		}
-		if want := "get " + entry.Key + ",set " + entry.Key; strings.Join(asked, ",") != want {
-			t.Errorf("asked %q, want %q", asked, want)
-		}
+func TestNoModelAndTheDefaultModelNamedHaveOneCacheKey(t *testing.T) {
+	address := "https://api.example.test"
+	if none, named := CacheKey(address, "", "hello"), CacheKey(address, "original", "hello"); none != named {
+		t.Errorf("no model %q, original %q", none, named)
 	}
-}
-
-func TestAStoreKeepsANamedModelsResultsUnderKeysOfTheirOwn(t *testing.T) {
-	s, bodies := modelServer(t)
-	store := newMapStore()
-	ctx := context.Background()
-	client := New(WithBaseURL(s.URL), WithAPIKey(""), WithCacheStore(store))
-
-	// Each twice: the second is answered by the store.
-	for round := 0; round < 2; round++ {
-		none, err := client.Analyze(ctx, "hello")
-		if err != nil || none.Model != "original" {
-			t.Fatalf("no model: %+v, error %v", none, err)
-		}
-		named, err := client.Analyze(ctx, "hello", Model("textdetox"))
-		want := AnalyzeResult{Model: "textdetox", Scores: Scores{Toxicity: 0.9}}
-		if err != nil || !reflect.DeepEqual(*named, want) {
-			t.Fatalf("textdetox: %+v, error %v", named, err)
-		}
-	}
-
-	if want := []string{`{"text":"hello"}`, `{"text":"hello","model":"textdetox"}`}; !reflect.DeepEqual(*bodies, want) {
-		t.Errorf("sent %q, want %q", *bodies, want)
-	}
-	want := map[string]string{
-		CacheKey(s.URL, "hello"):                   okEncoded,
-		ModelCacheKey(s.URL, "textdetox", "hello"): oneScoreBody,
-	}
-	if !reflect.DeepEqual(store.entries, want) {
-		t.Errorf("the store holds %q, want %q", store.entries, want)
-	}
-	for key := range store.entries {
-		if !strings.HasPrefix(key, CacheKeyPrefix) && !strings.HasPrefix(key, ModelCacheKeyPrefix) {
-			t.Errorf("a key with neither prefix: %q", key)
-		}
+	if CacheKey(address, "", "hello") == CacheKey(address, "textdetox", "hello") {
+		t.Error("another model has the default model's key")
 	}
 }
 
@@ -259,16 +181,57 @@ func TestTheClientAsksTheStoreForTheSharedKeys(t *testing.T) {
 				return nil
 			},
 		}
-		s, _ := server(t, ok)
+		s, _ := modelServer(t)
 		// The key is of the address the client is given, so the test's server is reached
 		// through a transport and the client keeps the address under test.
 		client := New(WithBaseURL(entry.BaseURL+"/"), WithAPIKey(""), WithCacheStore(store),
 			WithHTTPClient(&http.Client{Transport: redirect{s.URL}}))
-		if _, err := client.Analyze(context.Background(), entry.Text); err != nil {
+		if _, err := client.Analyze(context.Background(), entry.Text, Model(entry.Model)); err != nil {
 			t.Fatal(err)
 		}
 		if want := "get " + entry.Key + ",set " + entry.Key; strings.Join(asked, ",") != want {
 			t.Errorf("asked %q, want %q", asked, want)
+		}
+	}
+}
+
+func TestAStoreKeepsEachModelsResultsUnderKeysOfTheirOwn(t *testing.T) {
+	s, bodies := modelServer(t)
+	store := newMapStore()
+	ctx := context.Background()
+	client := New(WithBaseURL(s.URL), WithAPIKey(""), WithCacheStore(store))
+
+	// Each twice: the second is answered by the store. The default model named is no model
+	// named, so it is answered by the store the first time too.
+	for round := 0; round < 2; round++ {
+		none, err := client.Analyze(ctx, "hello")
+		if err != nil || none.Model != "original" {
+			t.Fatalf("no model: %+v, error %v", none, err)
+		}
+		original, err := client.Analyze(ctx, "hello", Model("original"))
+		if err != nil || !reflect.DeepEqual(original, none) {
+			t.Fatalf("original: %+v, error %v, want %+v", original, err, none)
+		}
+		named, err := client.Analyze(ctx, "hello", Model("textdetox"))
+		want := AnalyzeResult{Model: "textdetox", Scores: Scores{Toxicity: 0.9}}
+		if err != nil || !reflect.DeepEqual(*named, want) {
+			t.Fatalf("textdetox: %+v, error %v", named, err)
+		}
+	}
+
+	if want := []string{`{"text":"hello"}`, `{"text":"hello","model":"textdetox"}`}; !reflect.DeepEqual(*bodies, want) {
+		t.Errorf("sent %q, want %q", *bodies, want)
+	}
+	want := map[string]string{
+		CacheKey(s.URL, "", "hello"):          okEncoded,
+		CacheKey(s.URL, "textdetox", "hello"): oneScoreBody,
+	}
+	if !reflect.DeepEqual(store.entries, want) {
+		t.Errorf("the store holds %q, want %q", store.entries, want)
+	}
+	for key := range store.entries {
+		if !strings.HasPrefix(key, CacheKeyPrefix) {
+			t.Errorf("a key without the prefix: %q", key)
 		}
 	}
 }
@@ -290,7 +253,7 @@ func TestSharedValuesAreReadAsTheirResults(t *testing.T) {
 	for _, entry := range readCacheFile(t).Values {
 		s, calls := server(t, ok)
 		store := newMapStore()
-		store.entries[CacheKey(s.URL, "hi")] = entry.Value
+		store.entries[CacheKey(s.URL, "", "hi")] = entry.Value
 
 		result, err := New(WithBaseURL(s.URL), WithAPIKey(""), WithCacheStore(store)).
 			Analyze(context.Background(), "hi")
@@ -351,7 +314,7 @@ func TestInvalidValuesAreAMissAndAreReplaced(t *testing.T) {
 	for _, invalid := range readCacheFile(t).InvalidValues {
 		s, calls := server(t, ok)
 		store := newMapStore()
-		key := CacheKey(s.URL, "hi")
+		key := CacheKey(s.URL, "", "hi")
 		store.entries[key] = invalid
 		var errs heard
 
@@ -389,7 +352,7 @@ func TestTwoClientsShareAStoreAndItNeverHoldsTheText(t *testing.T) {
 	if !reflect.DeepEqual(first, second) {
 		t.Errorf("%+v from the store, %+v from the API", *second, *first)
 	}
-	if len(store.entries) != 1 || store.entries[CacheKey(s.URL, text)] != okEncoded {
+	if len(store.entries) != 1 || store.entries[CacheKey(s.URL, "", text)] != okEncoded {
 		t.Errorf("the store holds %q", store.entries)
 	}
 	for key, value := range store.entries {
@@ -469,7 +432,7 @@ func TestEachSegmentOfALongTextHasItsOwnKey(t *testing.T) {
 	if len(store.entries) != 2 || calls.Load() != 2 {
 		t.Fatalf("%d entries from %d requests, want 2 and 2", len(store.entries), calls.Load())
 	}
-	if _, found := store.entries[CacheKey(s.URL, text)]; found {
+	if _, found := store.entries[CacheKey(s.URL, "", text)]; found {
 		t.Error("the whole text has a key")
 	}
 	if _, err := client.Analyze(context.Background(), text); err != nil || calls.Load() != 2 {

@@ -2,11 +2,17 @@ defmodule DetoxifySh.Scores do
   @moduledoc """
   Probabilities from 0 to 1 that the text is each of these. Which there are depends on the
   model: the default model (`original`) has the first six, `unbiased` has all seven, and
-  another may have only `toxicity`. A score the model does not return is `nil`.
+  another may have only `toxicity`. A score the answer does not have is `nil`.
   """
-  # The six `original` always answers with; `sexual_explicit` is another model's.
-  @original_fields [:toxicity, :severe_toxicity, :obscene, :threat, :insult, :identity_attack]
-  @fields @original_fields ++ [:sexual_explicit]
+  @fields [
+    :toxicity,
+    :severe_toxicity,
+    :obscene,
+    :threat,
+    :insult,
+    :identity_attack,
+    :sexual_explicit
+  ]
   @enforce_keys [:toxicity]
   defstruct @fields
 
@@ -22,9 +28,6 @@ defmodule DetoxifySh.Scores do
 
   @doc false
   def fields, do: @fields
-
-  @doc false
-  def original_fields, do: @original_fields
 end
 
 defmodule DetoxifySh.Result do

@@ -127,6 +127,21 @@ private func ok(_: StubProtocol.Seen) -> (status: Int, headers: [String: String]
         #expect(DetoxifyError.kind(for: "brand_new_code") == .other)
     }
 
+    @Test func readsEveryModelsAnswerByOneRule() async throws {
+        // The default model's answer with one score is a result, as another model's is.
+        let one = client(host: "one-score.test", maxRetries: 0, cache: nil) { _ in
+            (200, [:], Data(#"{"model":"original","scores":{"toxicity":0.4}}"#.utf8))
+        }
+        let result = try await one.analyze("hi")
+        #expect(result == AnalyzeResult(model: "original", scores: Scores(toxicity: 0.4)))
+        // Without toxicity there is no result, whatever else the answer has.
+        let none = client(host: "no-toxicity.test", maxRetries: 0, cache: nil) { _ in
+            (200, [:], Data(#"{"model":"original","scores":{"insult":0.7}}"#.utf8))
+        }
+        let error = await thrownError { try await none.analyze("hi") }
+        #expect(error?.code == "unexpected_response")
+    }
+
     @Test func namesTheModelOnlyWhenOneIsInForce() async throws {
         let host = "model-body.test"
         let client = client(host: host, model: "textdetox", cache: nil) { _ in
@@ -158,8 +173,7 @@ private func ok(_: StubProtocol.Seen) -> (status: Int, headers: [String: String]
             { try await named.analyze("hi") }, { try await unnamed.analyze("hi", model: "") },
             { try await unnamed.analyzeSegments("hi", model: "").first! },
         ] as [@Sendable () async throws -> AnalyzeResult] {
-            let error = await #expect(throws: DetoxifyError.self) { _ = try await call() }
-            #expect(error?.code == "invalid_configuration")
+            #expect(await thrownError(call)?.code == "invalid_configuration")
         }
         #expect(StubProtocol.requests(host: host).isEmpty)
     }
@@ -261,32 +275,32 @@ private func ok(_: StubProtocol.Seen) -> (status: Int, headers: [String: String]
         #expect(calls.current == 2)
     }
 
-    @Test func keepsAModelsResultApartFromAnothersAndFromNoModels() async throws {
+    @Test func keepsAModelsResultApartFromAnothers() async throws {
         let calls = Locked(0)
         let client = client(host: "cache-models.test", Self.counting(calls))
         _ = try await client.analyze("same")
         _ = try await client.analyze("same", model: "textdetox")
+        #expect(calls.current == 2)
+        // No model named and the default model named are one entry.
         _ = try await client.analyze("same", model: "original")
-        #expect(calls.current == 3)
         _ = try await client.analyze("same")
         _ = try await client.analyze("same", model: "textdetox")
-        _ = try await client.analyze("same", model: "original")
-        #expect(calls.current == 3)
+        #expect(calls.current == 2)
         // The client's own model and a call's are one model to the cache.
         let named = DetoxifyClient(
             apiKey: nil, model: "textdetox", baseURL: URL(string: "https://cache-named.test")!,
             session: StubProtocol.session(host: "cache-named.test", Self.counting(calls)))
         _ = try await named.analyze("same")
         _ = try await named.analyze("same", model: "textdetox")
-        #expect(calls.current == 4)
+        #expect(calls.current == 3)
     }
 
     @Test func neverTakesATextForAModelAndAText() {
         // "ab" + "c" and "a" + "bc" are the same bytes unless the key says where the model ends.
         #expect(ResultCache.key("c", "ab") != ResultCache.key("bc", "a"))
         #expect(ResultCache.key("1:ab", nil) != ResultCache.key("b", "a"))
-        #expect(ResultCache.key("-a", nil) != ResultCache.key("a", nil))
-        #expect(ResultCache.key("a", "-") != ResultCache.key("-a", nil))
+        #expect(ResultCache.key("a", nil) == ResultCache.key("a", "original"))
+        #expect(ResultCache.key("a", nil) != ResultCache.key("a", "textdetox"))
     }
 
     @Test func tellsApartTextsSwiftConsidersEqual() async throws {

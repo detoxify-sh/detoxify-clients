@@ -18,9 +18,9 @@ result = detoxify.analyze("You are a wonderful person")
 hold_for_review(comment) if result.scores.toxicity > 0.8
 ```
 
-`result.scores` has six probabilities from 0 to 1: `toxicity`, `severe_toxicity`, `obscene`,
-`threat`, `insult` and `identity_attack`. Your application chooses the thresholds. Another model
-may return only `toxicity`: see Choosing a model.
+`result.scores` has probabilities from 0 to 1: `toxicity`, always, and with the default model
+`severe_toxicity`, `obscene`, `threat`, `insult` and `identity_attack`. Your application
+chooses the thresholds. Another model may return only `toxicity`: see Choosing a model.
 
 ## Configuration
 
@@ -156,7 +156,8 @@ and the quickest to answer. It needs no paid plan and costs the same units, and 
 
 A name is sent as it is given, so a model newer than this gem works too. Its texts are split at
 the default model's limit, and its scores are `toxicity` and whichever of the others it returns.
-Results are cached for each model apart.
+Results are cached for each model apart; no model named and `original` named are the same
+model.
 
 ## Long texts
 
@@ -287,9 +288,9 @@ cache = DetoxifySh::SqlStore.new(lend, dialect: :postgres)
 
 What a store holds:
 
-- **The key is a hash, never the text**: `detoxify:v1:` and the SHA-256 of the API's address
-  and the text; for a call that names a model, `detoxify:v3:` and the SHA-256 of the address,
-  the model and the text. The value is the scores as JSON.
+- **The key is a hash, never the text**: `detoxify:v4:` and the SHA-256 of the API's address,
+  the model and the text. A call that names no model and one that names `original` share a
+  key. The value is the scores as JSON.
 - **Every Detoxify client uses the same keys and values**, so services in different languages
   share one store.
 - **A result is kept six hours** from when it was fetched. `ttl_seconds:` on either store

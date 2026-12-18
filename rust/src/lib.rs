@@ -48,19 +48,19 @@ pub use device::DeviceKey;
 pub use error::{ApiError, BoxError, CallbackError, Error, ErrorDetail, NetworkError};
 pub use keys::{Mode, PublishableKey, PublishableKeyParams};
 pub use segments::{MAX_TEXT_LENGTH, MAX_TEXT_LENGTHS};
-pub use store::{
-    Cache, CacheFuture, CacheOperation, CacheStore, DEFAULT_CACHE_TIMEOUT, cache_key,
-    model_cache_key,
-};
+pub use store::{Cache, CacheFuture, CacheOperation, CacheStore, DEFAULT_CACHE_TIMEOUT, cache_key};
 
 /// This client's version.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// The model whose answer always has every score, and the API's default.
-const ORIGINAL_MODEL: &str = "original";
+/// The API's default model: the one that scores a request naming none.
+pub(crate) const ORIGINAL_MODEL: &str = "original";
 
 /// What the API found in a text.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+///
+/// Read from the API's answer by one rule, whatever the model: `toxicity` must be a number,
+/// and each of the other scores is there when the answer has it as a number.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AnalyzeResult {
     /// The model that produced the scores.
     pub model: String,
@@ -68,43 +68,8 @@ pub struct AnalyzeResult {
     pub scores: Scores,
 }
 
-impl<'de> Deserialize<'de> for AnalyzeResult {
-    /// The API's answer, checked: the default model must have its six scores, as it always
-    /// had. Any other must have `toxicity`. Either has whichever of the rest it sent as
-    /// numbers.
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        struct Answer {
-            model: String,
-            scores: Scores,
-        }
-        let Answer { model, scores } = Answer::deserialize(deserializer)?;
-        let Scores {
-            toxicity: _,
-            severe_toxicity,
-            obscene,
-            threat,
-            insult,
-            identity_attack,
-            // Another model's: never asked of the default.
-            sexual_explicit: _,
-        } = scores;
-        let all = [severe_toxicity, obscene, threat, insult, identity_attack]
-            .iter()
-            .all(Option::is_some);
-
-        if model == ORIGINAL_MODEL && !all {
-            return Err(serde::de::Error::custom(
-                "the default model's answer lacks a score",
-            ));
-        }
-
-        Ok(Self { model, scores })
-    }
-}
-
-/// An answer's score when it is a number, and `None` when it is anything else: a model that
-/// does not return a score may leave it out or say so in some other way.
+/// An answer's score when it is a number, and `None` when it is anything else: an answer
+/// without a score may leave it out or say so in some other way.
 fn number_or_absent<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<f64>, D::Error> {

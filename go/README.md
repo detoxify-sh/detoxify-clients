@@ -1,14 +1,14 @@
-# detoxify.sh/go
+# detoxify.sh/go/v2
 
 The Go client for the [Detoxify API](https://detoxify.sh): toxicity scores for any text, from one
 call. It needs Go 1.25 or later and has no dependencies beyond the standard library.
 
 ```sh
-go get detoxify.sh/go@v2.0.0
+go get detoxify.sh/go/v2@v2.0.1
 ```
 
 ```go
-import detoxify "detoxify.sh/go"
+import detoxify "detoxify.sh/go/v2"
 
 client := detoxify.New() // reads DETOXIFY_API_KEY
 result, err := client.Analyze(ctx, "You are a wonderful person")
@@ -53,7 +53,7 @@ retries included, give it a context with a deadline.
 
 ## Models
 
-With no model named, the API's default model (`original`) scores the text and returns all six
+With no model named, the API's default model (`original`) scores the text and returns six
 scores. Name another for every call of a client, or for one call, which wins over the client's:
 
 ```go
@@ -340,9 +340,9 @@ time are never read; call `store.PurgeExpired(ctx)` from a scheduled job to dele
 
 What a store holds:
 
-- **The key is a hash, never the text**: `detoxify:v1:` and the SHA-256 of the API's address and
-  the text; for a call that names a model, `detoxify:v3:` and the SHA-256 of the address, the
-  model and the text. The value is the scores as JSON.
+- **The key is a hash, never the text**: `detoxify:v4:` and the SHA-256 of the API's address,
+  the model and the text. A call that names no model has the key of one that names `original`.
+  The value is the scores as JSON.
 - **Every Detoxify client uses the same keys and values**, so services in different languages
   share one store.
 - **A result is kept six hours** from when it was fetched. `TTL` on either store changes that.

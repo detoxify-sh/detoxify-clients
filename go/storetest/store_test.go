@@ -1,6 +1,6 @@
 // Package storetest runs the cache stores against a real Redis, PostgreSQL, MariaDB or MySQL,
 // and SQLite. It is a module of its own so that the drivers it needs are no dependency of
-// the client: detoxify.sh/go itself requires nothing.
+// the client: detoxify.sh/go/v2 itself requires nothing.
 //
 // Each test is skipped unless its variable names a server: DETOXIFY_TEST_REDIS_URL,
 // DETOXIFY_TEST_POSTGRES_URL (postgres://…), DETOXIFY_TEST_MYSQL_URL (mysql://user:pass@host:port/db).
@@ -29,7 +29,7 @@ import (
 	"github.com/redis/go-redis/v9"
 	_ "modernc.org/sqlite"
 
-	detoxify "detoxify.sh/go"
+	detoxify "detoxify.sh/go/v2"
 )
 
 const okBody = `{"model":"original","scores":{"toxicity":0.9,"severe_toxicity":0.1,"obscene":0.2,` +
@@ -95,7 +95,7 @@ func exercise(t *testing.T, store detoxify.CacheStore) {
 	if calls.Load() != 1 || !reflect.DeepEqual(first, second) {
 		t.Errorf("%d requests; %+v then %+v", calls.Load(), *first, *second)
 	}
-	value, found, err := store.Get(ctx, detoxify.CacheKey(address, text))
+	value, found, err := store.Get(ctx, detoxify.CacheKey(address, "", text))
 	if err != nil || !found || value != okBody {
 		t.Errorf("the store holds %q (%v, %v), want the API's JSON", value, found, err)
 	}

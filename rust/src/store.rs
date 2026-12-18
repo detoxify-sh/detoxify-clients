@@ -7,10 +7,10 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::AnalyzeResult;
 use crate::config::CacheOptions;
 use crate::device::sha256;
 use crate::error::BoxError;
+use crate::{AnalyzeResult, ORIGINAL_MODEL};
 
 /// What a [`CacheStore`]'s operation returns: a boxed future, so the trait can be used as
 /// `dyn CacheStore` without a macro.
@@ -20,9 +20,7 @@ pub type CacheFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, BoxError>> +
 pub const DEFAULT_CACHE_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// What every key starts with. The version is here, so a later format never reads as this one.
-const KEY_PREFIX: &str = "detoxify:v1:";
-/// What the key of a request that names a model starts with.
-const MODEL_KEY_PREFIX: &str = "detoxify:v3:";
+const KEY_PREFIX: &str = "detoxify:v4:";
 /// How long a result is kept: the memory cache's six hours.
 const TTL_SECONDS: u64 = 6 * 60 * 60;
 
@@ -136,25 +134,17 @@ impl fmt::Debug for Cache {
     }
 }
 
-/// The key a result is kept under: a hash of the address and the text, never the text itself,
-/// so a store holds nothing a person wrote. The same in every Detoxify client, so clients in
-/// different languages share one store.
+/// The key a result is kept under: a hash of the address, the model and the text, never the
+/// text itself, so a store holds nothing a person wrote. The same in every Detoxify client,
+/// so clients in different languages share one store.
 ///
-/// This is the key of a request that names no model, and is what it was before there were
-/// models to name, so results kept then are still found. [`model_cache_key`] is the key of
-/// one that names a model.
-pub fn cache_key(base_url: &str, text: &str) -> String {
+/// No model is the default model (`original`): the two are one request to the API, and have
+/// one key. A model's result is never read as another's.
+pub fn cache_key(base_url: &str, model: Option<&str>, text: &str) -> String {
     let base = base_url.trim_end_matches('/');
+    let model = model.unwrap_or(ORIGINAL_MODEL);
 
-    hashed(KEY_PREFIX, &format!("{base}\n{text}"))
-}
-
-/// The key a result is kept under when the request names a model: a prefix and a hash of its
-/// own, so a model's result is never read as another's or as no model's.
-pub fn model_cache_key(base_url: &str, model: &str, text: &str) -> String {
-    let base = base_url.trim_end_matches('/');
-
-    hashed(MODEL_KEY_PREFIX, &format!("{base}\n{model}\n{text}"))
+    hashed(KEY_PREFIX, &format!("{base}\n{model}\n{text}"))
 }
 
 /// A prefix, then the SHA-256 of what is kept, in lower-case hex.

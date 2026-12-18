@@ -131,32 +131,17 @@ public sealed class CacheStoreTests
         foreach (var entry in keys)
         {
             var baseUrl = entry.GetProperty("baseUrl").GetString()!;
-            var text = entry.GetProperty("text").GetString()!;
-            Assert.Equal(entry.GetProperty("key").GetString(), CacheCodec.Key(baseUrl, text));
-            // The address without the slashes at its end.
-            Assert.Equal(entry.GetProperty("key").GetString(), CacheCodec.Key(baseUrl + "//", text));
-        }
-    }
-
-    [Fact]
-    public void MakesTheKeysOfARequestThatNamesAModel()
-    {
-        Assert.Equal(CacheCodec.KeyPrefix, Spec.GetProperty("keyPrefix").GetString());
-        Assert.Equal(CacheCodec.ModelKeyPrefix, Spec.GetProperty("modelKeyPrefix").GetString());
-        var keys = Spec.GetProperty("modelKeys").EnumerateArray().ToList();
-        Assert.NotEmpty(keys);
-        foreach (var entry in keys)
-        {
-            var baseUrl = entry.GetProperty("baseUrl").GetString()!;
-            var model = entry.GetProperty("model").GetString()!;
+            // An example without a model is a request that names none.
+            var model = entry.TryGetProperty("model", out var named) ? named.GetString() : null;
             var text = entry.GetProperty("text").GetString()!;
             Assert.Equal(entry.GetProperty("key").GetString(), CacheCodec.Key(baseUrl, text, model));
+            // The address without the slashes at its end.
             Assert.Equal(entry.GetProperty("key").GetString(), CacheCodec.Key(baseUrl + "//", text, model));
         }
     }
 
     [Fact]
-    public async Task KeepsANamedModelsResultsUnderKeysOfTheirOwnAndNoModelsWhereTheyWere()
+    public async Task KeepsEachModelsResultsUnderAKeyOfItsOwnAndNoModelsUnderTheDefaults()
     {
         const string OneScore = "{\"model\":\"textdetox\",\"scores\":{\"toxicity\":0.9}}";
         var store = new MemoryStore();
@@ -175,14 +160,24 @@ public sealed class CacheStoreTests
             var named = await client.AnalyzeAsync("hello", new AnalyzeOptions { Model = "textdetox" });
             Assert.Equal("textdetox", named.Model);
             Assert.Equal(new Scores(0.9), named.Scores);
+            // The default model named is no model named: answered by the store, never sent.
+            Assert.Equal("original", (await client.AnalyzeAsync("hello", new AnalyzeOptions { Model = "original" })).Model);
         }
 
         Assert.Equal(new[] { "{\"text\":\"hello\"}", "{\"text\":\"hello\",\"model\":\"textdetox\"}" }, bodies);
         Assert.Equal(2, store.Values.Count);
         Assert.Equal(Ok, store.Values[CacheCodec.Key(BaseUrl, "hello")]);
         Assert.Equal(OneScore, store.Values[CacheCodec.Key(BaseUrl, "hello", "textdetox")]);
-        Assert.StartsWith(Spec.GetProperty("keyPrefix").GetString()!, CacheCodec.Key(BaseUrl, "hello"));
-        Assert.StartsWith(Spec.GetProperty("modelKeyPrefix").GetString()!, CacheCodec.Key(BaseUrl, "hello", "textdetox"));
+        Assert.Equal(CacheCodec.Key(BaseUrl, "hello"), CacheCodec.Key(BaseUrl, "hello", "original"));
+        Assert.StartsWith(Spec.GetProperty("keyPrefix").GetString()!, CacheCodec.Key(BaseUrl, "hello", "textdetox"));
+    }
+
+    [Fact]
+    public void ReadsTheDefaultModelsAnswerWithOnlyToxicityAsAResult()
+    {
+        var result = CacheCodec.Decode("{\"model\":\"original\",\"scores\":{\"toxicity\":0.4}}");
+        Assert.Equal("original", result!.Model);
+        Assert.Equal(new Scores(0.4), result.Scores);
     }
 
     [Fact]
@@ -194,7 +189,8 @@ public sealed class CacheStoreTests
             var store = new MemoryStore();
             var options = new DetoxifyOptions { ApiKey = null, BaseUrl = entry.GetProperty("baseUrl").GetString()! + "/", CacheStore = store, SplitLongTexts = false };
             using var client = new DetoxifyClient(new HttpClient(new Api()), options);
-            await client.AnalyzeAsync(entry.GetProperty("text").GetString()!);
+            var model = entry.TryGetProperty("model", out var named) ? named.GetString() : null;
+            await client.AnalyzeAsync(entry.GetProperty("text").GetString()!, new AnalyzeOptions { Model = model });
             Assert.Equal(new[] { entry.GetProperty("key").GetString()! }, store.Values.Keys);
             Assert.Equal(Ok, store.Values.Values.Single());
             Assert.Equal(new[] { TimeSpan.FromSeconds(21600) }, store.Lifetimes);
@@ -297,7 +293,7 @@ public sealed class CacheStoreTests
         var store = new MemoryStore();
         await Client(new Api(), store).AnalyzeAsync("a secret sentence");
         var (key, value) = store.Values.Single();
-        Assert.Matches("^detoxify:v1:[0-9a-f]{64}$", key);
+        Assert.Matches("^detoxify:v4:[0-9a-f]{64}$", key);
         Assert.DoesNotContain("secret", key + value);
     }
 
@@ -429,7 +425,7 @@ public sealed class CacheStoreTests
     public void TheTimeLimitIs250MsUnlessSetAndMustBeMoreThanZero()
     {
         Assert.Equal(Spec.GetProperty("timeoutMs").GetInt32(), new DetoxifyOptions().CacheTimeout.TotalMilliseconds);
-        Assert.Equal("detoxify:v1:", Spec.GetProperty("keyPrefix").GetString());
+        Assert.Equal(CacheCodec.KeyPrefix, Spec.GetProperty("keyPrefix").GetString());
         Assert.Throws<ArgumentOutOfRangeException>(() =>
             new DetoxifyClient(new DetoxifyOptions { ApiKey = null, CacheTimeout = TimeSpan.Zero }));
     }

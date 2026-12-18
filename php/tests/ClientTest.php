@@ -103,28 +103,37 @@ final class ClientTest extends TestCase
         );
     }
 
-    public function testKeepsEachModelsAnswerForATextApartAndNoModelsApartFromThem(): void
+    public function testKeepsEachModelsAnswerForATextApartAndNoModelsWithTheDefaults(): void
     {
         $client = self::clientFor('success');
         foreach ([1, 2] as $_) {
             $client->analyze('hi');
             $client->analyze('hi', model: 'textdetox');
+            // The default model named is no model named: answered from memory both times.
             $client->analyze('hi', model: 'original');
         }
         // A text that looks like a model and a text is still only a text.
         $client->analyze('9:textdetoxhi');
-        $client->analyze('-hi');
+        $client->analyze('8:originalhi');
 
         self::assertEquals(
             [
                 ['text' => 'hi'],
                 ['text' => 'hi', 'model' => 'textdetox'],
-                ['text' => 'hi', 'model' => 'original'],
                 ['text' => '9:textdetoxhi'],
-                ['text' => '-hi'],
+                ['text' => '8:originalhi'],
             ],
             self::bodiesSent('success'),
         );
+    }
+
+    public function testTheDefaultModelsAnswerWithOnlyToxicityIsAResult(): void
+    {
+        $result = self::clientFor('original_with_one_score', false)->analyze('hello');
+
+        self::assertSame('original', $result->model);
+        self::assertSame(['toxicity' => 0.4], $result->scores->toArray());
+        self::assertNull($result->scores->identityAttack);
     }
 
     public function testTakesAModelForEveryCallWhichACallMayReplaceAndRefusesAnEmptyName(): void

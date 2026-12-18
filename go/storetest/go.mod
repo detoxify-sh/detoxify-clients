@@ -1,9 +1,9 @@
-module detoxify.sh/go/storetest
+module detoxify.sh/go/v2/storetest
 
 go 1.26.0
 
 require (
-	detoxify.sh/go v0.0.0
+	detoxify.sh/go/v2 v2.0.0
 	github.com/go-sql-driver/mysql v1.11.0
 	github.com/jackc/pgx/v5 v5.13.0
 	github.com/redis/go-redis/v9 v9.24.1
@@ -30,4 +30,4 @@ require (
 	modernc.org/memory v1.12.1 // indirect
 )
 
-replace detoxify.sh/go => ../
+replace detoxify.sh/go/v2 => ../

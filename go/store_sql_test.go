@@ -132,27 +132,27 @@ func TestSQLStoreSendsTheSharedStatementsWithTheirValues(t *testing.T) {
 		if err := store.CreateTable(ctx); err != nil {
 			t.Fatal(err)
 		}
-		if _, found, err := store.Get(ctx, "detoxify:v1:abc"); found || err != nil {
+		if _, found, err := store.Get(ctx, "detoxify:v4:abc"); found || err != nil {
 			t.Fatalf("%s: a miss: found %v, error %v", dialect, found, err)
 		}
 		fake.answer = []string{"the value"}
-		if value, found, err := store.Get(ctx, "detoxify:v1:abc"); value != "the value" || !found || err != nil {
+		if value, found, err := store.Get(ctx, "detoxify:v4:abc"); value != "the value" || !found || err != nil {
 			t.Fatalf("%s: a hit: %q, %v, %v", dialect, value, found, err)
 		}
-		if err := store.Set(ctx, "detoxify:v1:abc", "{}", 6*time.Hour); err != nil {
+		if err := store.Set(ctx, "detoxify:v4:abc", "{}", 6*time.Hour); err != nil {
 			t.Fatal(err)
 		}
 		if err := store.PurgeExpired(ctx); err != nil {
 			t.Fatal(err)
 		}
 
-		get := placed(file.SQL.Get, file.SQL.Table, dialect) + " | string:detoxify:v1:abc, int64:1700000000"
+		get := placed(file.SQL.Get, file.SQL.Table, dialect) + " | string:detoxify:v4:abc, int64:1700000000"
 		want := []string{
 			placed(file.SQL.CreateTable, file.SQL.Table, dialect) + " | ",
 			get,
 			get,
 			placed(file.SQL.Set[string(dialect)], file.SQL.Table, dialect) +
-				" | string:detoxify:v1:abc, string:{}, int64:1700021600",
+				" | string:detoxify:v4:abc, string:{}, int64:1700021600",
 			placed(file.SQL.Purge, file.SQL.Table, dialect) + " | int64:1700000000",
 		}
 		if strings.Join(fake.sent, "\n") != strings.Join(want, "\n") {

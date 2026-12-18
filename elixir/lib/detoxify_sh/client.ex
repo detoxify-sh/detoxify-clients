@@ -74,7 +74,7 @@ defmodule DetoxifySh.Client do
 
   @create_options [:expires_in, :allowed_origins, :device_key, :max_units, :label]
 
-  # The model whose answer always has every score.
+  # The model that scores a request naming none.
   @original_model "original"
 
   @doc false
@@ -356,9 +356,9 @@ defmodule DetoxifySh.Client do
   defp analyze_one(client, text, model) do
     # The default cache is shared by every client in the node, so a result is kept per API,
     # not only per text: a client of one address never answers from another's results. One
-    # model's result is never another's, nor no model's: a key with a model is a tuple of
-    # another size, which no text can make.
-    key = if model, do: {client.base_url, model, text}, else: {client.base_url, text}
+    # model's result is never another's, and no model is the default model, as it is to the
+    # API.
+    key = {client.base_url, model || @original_model, text}
 
     case client.cache && Cache.get(client.cache, key) do
       {:ok, result} ->
@@ -566,8 +566,8 @@ defmodule DetoxifySh.Client do
 
   defp decode(_body), do: nil
 
-  # The default model must have its six scores. Any other must have `toxicity`. Either has
-  # whichever of the rest it sent as numbers.
+  # One rule, whatever the model: `toxicity` must be a number, and the result has whichever
+  # of the other scores the answer sent as numbers.
   defp result(%{"model" => model, "scores" => %{} = scores}) when is_binary(model) do
     values =
       for field <- Scores.fields(),
@@ -575,9 +575,7 @@ defmodule DetoxifySh.Client do
           is_number(value),
           do: {field, value / 1}
 
-    needed = if model == @original_model, do: Scores.original_fields(), else: [:toxicity]
-
-    if Enum.all?(needed, &Keyword.has_key?(values, &1)) do
+    if Keyword.has_key?(values, :toxicity) do
       {:ok, %Result{model: model, scores: struct!(Scores, values)}}
     else
       :error

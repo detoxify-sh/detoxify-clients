@@ -19,9 +19,9 @@ use crate::keys::Mode;
 use crate::lru::LruMap;
 use crate::segments::{max_text_length_of, segments_of};
 use crate::store::{
-    Cache, CacheOperation, DEFAULT_CACHE_TIMEOUT, ErrorHook, StoreCache, cache_key, model_cache_key,
+    Cache, CacheOperation, DEFAULT_CACHE_TIMEOUT, ErrorHook, StoreCache, cache_key,
 };
-use crate::{AnalyzeOptions, AnalyzeResult, Detoxify};
+use crate::{AnalyzeOptions, AnalyzeResult, Detoxify, ORIGINAL_MODEL};
 
 /// The production API.
 pub const DEFAULT_BASE_URL: &str = "https://api.detoxify.sh";
@@ -577,10 +577,7 @@ impl Settings {
 
     /// The key a store keeps this text's result under.
     pub(crate) fn store_key(&self, text: &str, model: Option<&str>) -> String {
-        match model {
-            Some(model) => model_cache_key(&self.base_url, model, text),
-            None => cache_key(&self.base_url, text),
-        }
+        cache_key(&self.base_url, model, text)
     }
 
     /// The publishable key in use, if there is one yet.
@@ -730,13 +727,13 @@ impl fmt::Debug for Settings {
     }
 }
 
-/// The memory cache's key: one model's result for a text is never another's, nor no model's.
-/// The model's length comes first so that no text can be mistaken for a model and a text.
+/// The memory cache's key: one model's result for a text is never another's, and no model is
+/// the default model. The model's length comes first so that no text can be mistaken for a
+/// model and a text.
 fn memory_key(text: &str, model: Option<&str>) -> String {
-    match model {
-        Some(model) => format!("{}:{model}{text}", model.len()),
-        None => format!("-{text}"),
-    }
+    let model = model.unwrap_or(ORIGINAL_MODEL);
+
+    format!("{}:{model}{text}", model.len())
 }
 
 /// The cache's lock. A panic while it was held may have left the map half changed, so a
@@ -1064,6 +1061,16 @@ mod tests {
         assert!(matches!(
             Settings::interpret::<AnalyzeResult>(200, None, fine),
             Outcome::Done(_)
+        ));
+        // The default model's answer is read like any other's: toxicity alone is a result.
+        assert!(matches!(
+            Settings::interpret::<AnalyzeResult>(
+                200,
+                None,
+                br#"{"model":"original","scores":{"toxicity":0.4}}"#
+            ),
+            Outcome::Done(AnalyzeResult { scores, .. })
+                if scores.toxicity == 0.4 && scores.insult.is_none()
         ));
         for (status, body, code, retried) in [
             (

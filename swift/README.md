@@ -9,7 +9,7 @@ Add it to your `Package.swift`:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/detoxify-sh/detoxify-clients", from: "2.0.0"),
+    .package(url: "https://github.com/detoxify-sh/detoxify-clients", from: "2.0.1"),
 ],
 targets: [
     .target(name: "App", dependencies: [
@@ -45,8 +45,9 @@ if result.scores.toxicity > 0.8 {
 ```
 
 `result.scores` has six probabilities from 0 to 1: `toxicity`, `severeToxicity`, `obscene`,
-`threat`, `insult` and `identityAttack`. Your application chooses the thresholds. (Another
-[model](#models) may return only `toxicity`; the other five are then `nil`.)
+`threat`, `insult` and `identityAttack`. Your application chooses the thresholds. (Only
+`toxicity` is certain to be there: each of the others is `nil` when the answer does not have
+it, as with another [model](#models) that returns only `toxicity`.)
 
 Given a function, the client fetches a key when it first needs one and again when the API says the
 key has expired, then repeats the request. Calls made together share one fetch, and what the
@@ -228,7 +229,7 @@ then throws `CancellationError`.
 ## Models
 
 The API has more than one model. Left to itself the client names none and the API uses its
-default, `original`, which returns all six scores. Name another for every call
+default, `original`, which returns six scores. Name another for every call
 the client makes, or for one call, which wins over the client's:
 
 ```swift
@@ -240,7 +241,8 @@ let other = try await detoxify.analyze(comment, model: "original")
 ```
 
 `textdetox` reads many languages and returns only `toxicity`. In `Scores`, `toxicity` is a
-`Double` and the other five are optional, `nil` when the model does not return them:
+`Double` and the others are optional, `nil` when the answer does not have them, whatever the
+model:
 
 ```swift
 if result.scores.toxicity > 0.8 || (result.scores.insult ?? 0) > 0.8 {
@@ -405,7 +407,7 @@ struct FileCacheStore: CacheStore {
     }
 
     private func file(_ key: String) -> URL {
-        // A key is "detoxify:v1:" (or "v3:") and a hash; a colon is not welcome in every file name.
+        // A key is "detoxify:v4:" and a hash; a colon is not welcome in every file name.
         directory.appendingPathComponent(key.replacingOccurrences(of: ":", with: "-"))
     }
 }
@@ -450,9 +452,9 @@ time has not come.
 
 What a store holds:
 
-- **The key is a hash, never the text**: `detoxify:v1:` and the SHA-256 of the API's address and
-  the text (`DetoxifyClient.cacheKey(baseURL:text:model:)`); for a call that names a model,
-  `detoxify:v3:` and a hash that takes in the model's name too. The value is the scores as JSON.
+- **The key is a hash, never the text**: `detoxify:v4:` and the SHA-256 of the API's address,
+  the model's name and the text (`DetoxifyClient.cacheKey(baseURL:text:model:)`). A call that
+  names no model has the key of one that names `original`. The value is the scores as JSON.
   A publishable key or an API key is never kept.
 - **Every Detoxify client uses the same keys and values**, so services in different languages
   share one store.

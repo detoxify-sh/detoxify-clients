@@ -88,7 +88,7 @@ class CacheTest {
   }
 
   @Test
-  void keepsEachModelsAnswerForATextApartAndNoModelsApartFromThem() {
+  void keepsEachModelsAnswerForATextApartAndNoModelsWithTheDefaults() {
     Detoxify detoxify = client().build();
 
     for (int round = 0; round < 2; round++) {
@@ -96,19 +96,19 @@ class CacheTest {
       assertEquals(
           new AnalyzeResult("textdetox", Scores.of(0.9, null, null, null, null, null)),
           detoxify.analyze("hi", AnalyzeOptions.model("textdetox")));
+      // The default model named is no model named: answered from memory both times.
       assertEquals(0.1, detoxify.analyze("hi", AnalyzeOptions.model("original")).getScores().getInsult());
     }
     // A text that looks like a model and a text is still only a text.
     detoxify.analyze("9:textdetoxhi");
-    detoxify.analyzeAsync("-hi").join();
+    detoxify.analyzeAsync("8:originalhi").join();
 
     assertEquals(
         Arrays.asList(
             "{\"text\":\"hi\"}",
             "{\"text\":\"hi\",\"model\":\"textdetox\"}",
-            "{\"text\":\"hi\",\"model\":\"original\"}",
             "{\"text\":\"9:textdetoxhi\"}",
-            "{\"text\":\"-hi\"}"),
+            "{\"text\":\"8:originalhi\"}"),
         bodies);
   }
 

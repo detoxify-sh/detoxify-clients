@@ -10,11 +10,11 @@ Maven:
 <dependency>
   <groupId>sh.detoxify</groupId>
   <artifactId>detoxify-client</artifactId>
-  <version>2.0.0</version>
+  <version>2.0.1</version>
 </dependency>
 ```
 
-Gradle: `implementation("sh.detoxify:detoxify-client:2.0.0")`.
+Gradle: `implementation("sh.detoxify:detoxify-client:2.0.1")`.
 
 ```java
 import sh.detoxify.client.AnalyzeResult;
@@ -349,9 +349,9 @@ to delete them.
 
 What a store holds:
 
-- **The key is a hash, never the text**: `detoxify:v1:` and the SHA-256 of the API's address
-  and the text; for a call that names a model, `detoxify:v3:` and the SHA-256 of the address,
-  the model and the text. The value is the scores as JSON.
+- **The key is a hash, never the text**: `detoxify:v4:` and the SHA-256 of the API's address,
+  the model and the text. A call that names no model and one that names `original` share a
+  key. The value is the scores as JSON.
 - **Every Detoxify client uses the same keys and values**, so services in different languages
   share one store.
 - **A result is kept six hours** from when it was fetched. `.withTtl(Duration)` on either store

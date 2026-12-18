@@ -5,7 +5,7 @@ from one command. It is one POSIX shell script that needs only `curl` and the st
 utilities, and runs on macOS, Linux and Windows (Git Bash, MSYS2 or WSL).
 
 ```sh
-curl -fsSLO https://raw.githubusercontent.com/detoxify-sh/detoxify-clients/refs/tags/shell/v2.0.0/shell/detoxify.sh
+curl -fsSLO https://raw.githubusercontent.com/detoxify-sh/detoxify-clients/refs/tags/shell/v2.0.1/shell/detoxify.sh
 chmod +x detoxify.sh
 ```
 
@@ -28,8 +28,8 @@ export DETOXIFY_API_KEY=dtx_…
 }
 ```
 
-The six scores are probabilities from 0 to 1 (another model may return only `toxicity`; see
-Models). Your script chooses the thresholds, and `--threshold` turns one into an exit status:
+The six scores are probabilities from 0 to 1 (only `toxicity` is certain to be there, and
+another model may return it alone; see Models). Your script chooses the thresholds, and `--threshold` turns one into an exit status:
 
 ```sh
 if ! ./detoxify.sh --quiet --threshold 0.8 "$comment"; then
@@ -89,7 +89,7 @@ identity_attack  0.00014
 ## Models
 
 Without a model named, the API scores with its default model, `original`, which reads English
-and returns all six scores. Name another for every run with the variable, or for one run
+and returns six scores. Name another for every run with the variable, or for one run
 with the option, which wins:
 
 ```sh
@@ -104,7 +104,7 @@ export DETOXIFY_MODEL=textdetox
 
 `textdetox` reads many languages and returns only `toxicity`: the other five scores are not
 in the JSON, and `--table` prints the one line. `--threshold` looks at the scores there are.
-A script that reads a score should not expect one the model does not return:
+A script that reads a score should expect only `toxicity`, whatever the model:
 
 ```sh
 toxicity=$(./detoxify.sh --table "$comment" | awk '$1 == "toxicity" { print $2 }')
@@ -316,8 +316,9 @@ least recently used go first), each for six hours after it was fetched, however 
 read. Errors are never kept.
 
 Results are kept in `$XDG_CACHE_HOME/detoxify.sh`, or `~/.cache/detoxify.sh` without that
-variable, in a directory only you can read. Each file is named by a SHA-256 of the address,
-the model if one was named, and the text, and holds the scores: the text itself is never written. Naming them needs
+variable, in a directory only you can read. Each file is named `v4-` and a SHA-256 of the
+address, the model (`original` when none is named) and the text, and holds the scores: the
+text itself is never written. Naming them needs
 `sha256sum`, `shasum` or `openssl`; without any of the three nothing is kept. Turn it off with
 `--no-cache` or `DETOXIFY_CACHE=0`, and empty it with `--clear-cache`.
 

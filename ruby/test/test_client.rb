@@ -101,7 +101,7 @@ class TestClient < Minitest::Test
     [client, bodies]
   end
 
-  def test_keeps_each_models_answer_for_a_text_apart_and_no_models_apart_from_them
+  def test_keeps_each_models_answer_for_a_text_apart_and_no_models_with_the_default_models
     client, bodies = recording_bodies
     2.times do
       assert_equal "original", client.analyze("hi").model
@@ -113,7 +113,7 @@ class TestClient < Minitest::Test
     client.analyze("textdetoxhi")
 
     assert_equal [
-      { "text" => "hi" }, { "text" => "hi", "model" => "textdetox" }, { "text" => "hi", "model" => "original" },
+      { "text" => "hi" }, { "text" => "hi", "model" => "textdetox" },
       { "text" => "9:textdetoxhi" }, { "text" => "textdetoxhi" }
     ], bodies
   end

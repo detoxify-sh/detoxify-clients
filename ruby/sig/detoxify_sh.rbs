@@ -105,7 +105,7 @@ module DetoxifySh
 
   module Store
     KEY_PREFIX: String
-    MODEL_KEY_PREFIX: String
+    DEFAULT_MODEL: String
     DEFAULT_TTL_SECONDS: Integer
     DEFAULT_TIMEOUT: Float
     def self?.store?: (untyped value) -> bool

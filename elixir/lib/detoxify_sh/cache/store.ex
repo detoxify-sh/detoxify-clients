@@ -34,9 +34,8 @@ defmodule DetoxifySh.Cache.Store do
   `DetoxifySh.new/1`). Each call runs in a process of its own, which is killed if it takes
   longer than the limit.
 
-  The key is `detoxify:v1:` and a SHA-256 (see `key/3`), never the text; for a request that
-  names a model it is `detoxify:v3:` and a SHA-256 that takes in the model too. The value is
-  the scores as JSON. Every Detoxify client, in every language, uses the same keys and values.
+  The key is `detoxify:v4:` and a SHA-256 (see `key/3`), never the text. The value is the
+  scores as JSON. Every Detoxify client, in every language, uses the same keys and values.
   """
 
   @typedoc "What the store was given in `cache: {module, options}`, or what its `c:init/1` made of it."
@@ -65,17 +64,14 @@ defmodule DetoxifySh.Cache.Store do
 
   @optional_callbacks init: 1
 
-  @key_prefix "detoxify:v1:"
-  # The prefix of a key for a request that names a model.
-  @model_key_prefix "detoxify:v3:"
+  @key_prefix "detoxify:v4:"
+  # The model that scores a request naming none.
+  @default_model "original"
   @ttl_seconds 6 * 60 * 60
   @timeout 250
 
   @doc false
   def key_prefix, do: @key_prefix
-
-  @doc false
-  def model_key_prefix, do: @model_key_prefix
 
   @doc false
   def ttl_seconds, do: @ttl_seconds
@@ -84,21 +80,18 @@ defmodule DetoxifySh.Cache.Store do
   def default_timeout, do: @timeout
 
   @doc """
-  The key a result is kept under: a hash of the API's address and the text, never the text
-  itself, so a store holds nothing a person wrote. `model` is the model the request names,
-  or `nil` when it names none.
+  The key a result is kept under: a hash of the API's address, the model and the text, never
+  the text itself, so a store holds nothing a person wrote. `model` is the model the request
+  names, or `nil` when it names none, which is the default model (`"original"`): the two are
+  one request to the API, and have one key.
   """
   @spec key(String.t(), String.t(), String.t() | nil) :: String.t()
   def key(base_url, text, model \\ nil)
 
-  # With no model named the key is what it was before there were models to name, so results
-  # kept then are still found. A named model has a prefix and a hash of its own.
-  def key(base_url, text, nil) do
-    @key_prefix <> hash([String.trim_trailing(base_url, "/"), "\n", text])
-  end
+  def key(base_url, text, nil), do: key(base_url, text, @default_model)
 
   def key(base_url, text, model) when is_binary(model) do
-    @model_key_prefix <> hash([String.trim_trailing(base_url, "/"), "\n", model, "\n", text])
+    @key_prefix <> hash([String.trim_trailing(base_url, "/"), "\n", model, "\n", text])
   end
 
   defp hash(data), do: Base.encode16(:crypto.hash(:sha256, data), case: :lower)

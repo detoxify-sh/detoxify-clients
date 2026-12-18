@@ -204,7 +204,7 @@ describe("the cache", () => {
     expect(answers).toEqual([]);
   });
 
-  it("keeps each model's answer for a text apart, and no model's apart from them", async () => {
+  it("keeps each model's answer for a text apart, and no model's with the default's", async () => {
     const bodies: { text: string; model?: string }[] = [];
     const client = new Detoxify({
       fetch: async (_: unknown, init?: RequestInit) => {
@@ -233,7 +233,6 @@ describe("the cache", () => {
     expect(bodies).toEqual([
       { text: "hi" },
       { model: "textdetox", text: "hi" },
-      { model: "original", text: "hi" },
       { text: "9:textdetoxhi" },
     ]);
   });

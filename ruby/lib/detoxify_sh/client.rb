@@ -11,10 +11,10 @@ module DetoxifySh
 
   SCORE_FIELDS = %i[toxicity severe_toxicity obscene threat insult identity_attack sexual_explicit].freeze
 
-  # Probabilities from 0 to 1 that the text is each of these. Which there are depends on the
-  # model: the default model ("original") has the first six, "unbiased" has all seven, and
-  # another may have only `toxicity`. A score the model does not return is nil, and `to_h`
-  # leaves it out.
+  # Probabilities from 0 to 1 that the text is each of these. `toxicity` is always there. The
+  # others are the ones the model's answer had: the default model ("original") answers with
+  # the first six, "unbiased" with all seven, and another may answer with `toxicity` alone. A
+  # score the answer did not have is nil, and `to_h` leaves it out.
   Scores = Data.define(*SCORE_FIELDS) do
     def initialize(toxicity:, severe_toxicity: nil, obscene: nil, threat: nil, insult: nil, identity_attack: nil,
                    sexual_explicit: nil)
@@ -292,11 +292,11 @@ module DetoxifySh
       return analyze_through_store(text, model) if @store
       return fetch_result(text, model) unless @cache
 
-      # The model beside the text, so one model's result for a text is never another's, nor
-      # no model's, and no text can be mistaken for a model and a text. The text is copied
-      # because a Hash copies only a key that is itself a String, and the caller may change
-      # theirs afterwards.
-      key = [model, text.frozen? ? text : text.dup.freeze].freeze
+      # The model beside the text, so one model's result for a text is never another's, and
+      # no text can be mistaken for a model and a text. No model named is the default model,
+      # as it is to the API. The text is copied because a Hash copies only a key that is
+      # itself a String, and the caller may change theirs afterwards.
+      key = [model || Store::DEFAULT_MODEL, text.frozen? ? text : text.dup.freeze].freeze
       cached = @cache.get(key)
       return cached if cached
 

@@ -61,12 +61,21 @@ const maxRetryAfter = 60 * time.Second
 // An answer larger than this is not the API's; reading it whole would only cost memory.
 const maxResponseBytes = 1 << 20
 
-// The model whose answer always has its six scores.
+// The model that scores a request naming none.
 const originalModel = "original"
+
+// modelOrDefault is the model a cache keeps a result under: a request that names no model
+// and one that names the default are one request to the API.
+func modelOrDefault(model string) string {
+	if model == "" {
+		return originalModel
+	}
+	return model
+}
 
 // Scores are probabilities from 0 to 1 that the text is each of these. Which there are
 // depends on the model: the default model ("original") has the first six, "unbiased" has all
-// seven, and another may have only Toxicity. A score the model does not return is nil.
+// seven, and another may have only Toxicity. A score the answer does not have is nil.
 type Scores struct {
 	Toxicity       float64  `json:"toxicity"`
 	SevereToxicity *float64 `json:"severe_toxicity,omitempty"`
@@ -81,10 +90,6 @@ type Scores struct {
 var optionalScores = [...]string{
 	"severe_toxicity", "obscene", "threat", "insult", "identity_attack", "sexual_explicit",
 }
-
-// How many of optionalScores, from the first, the default model always answers with;
-// sexual_explicit is another model's.
-const originalOptionalScores = 5
 
 // optional lists the scores a model may leave out, so that each rule about them is written
 // once and not six times.
@@ -435,7 +440,7 @@ func (c *Client) AnalyzeSegments(
 func (c *Client) analyzeOne(ctx context.Context, text, model string) (*AnalyzeResult, error) {
 	key := ""
 	if c.store != nil {
-		key = ModelCacheKey(c.baseURL, model, text)
+		key = CacheKey(c.baseURL, model, text)
 		if cached := c.fromStore(ctx, key); cached != nil {
 			return cached, nil
 		}
@@ -468,13 +473,11 @@ func (c *Client) analyzeOne(ctx context.Context, text, model string) (*AnalyzeRe
 	return result, nil
 }
 
-// memoryKey is the memory cache's key: one model's result for a text is never another's, nor
-// no model's. The model's length comes first so that no text can be mistaken for a model and
-// a text.
+// memoryKey is the memory cache's key: one model's result for a text is never another's, and
+// no model is the default model. The model's length comes first so that no text can be
+// mistaken for a model and a text.
 func memoryKey(text, model string) string {
-	if model == "" {
-		return "-" + text
-	}
+	model = modelOrDefault(model)
 	return strconv.Itoa(len(model)) + ":" + model + text
 }
 
@@ -618,11 +621,11 @@ func unexpected(status int, retryAfter time.Duration, given bool) *Error {
 }
 
 // readResult decodes a 200's body, or returns nil if it lacks any field the contract
-// promises. The default model must have its six scores. Any other must have toxicity. Either
-// has whichever of the rest it sent as numbers. Fields it does not know are ignored.
+// promises: a model, and toxicity as a number. It has whichever of the other scores the
+// answer sent as numbers, whatever the model. Fields it does not know are ignored.
 func readResult(raw []byte) *AnalyzeResult {
-	// The scores are read loosely, so that one a later model sends as something other than
-	// a number is left out rather than failing the whole answer.
+	// The scores are read loosely, so that one sent as something other than a number is
+	// left out rather than failing the whole answer.
 	var decoded struct {
 		Model  *string        `json:"model"`
 		Scores map[string]any `json:"scores"`
@@ -638,8 +641,6 @@ func readResult(raw []byte) *AnalyzeResult {
 	for i, score := range result.Scores.optional() {
 		if value, given := decoded.Scores[optionalScores[i]].(float64); given {
 			*score = &value
-		} else if result.Model == originalModel && i < originalOptionalScores {
-			return nil
 		}
 	}
 	return result

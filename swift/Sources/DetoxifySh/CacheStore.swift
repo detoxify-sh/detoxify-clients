@@ -50,26 +50,25 @@ public struct CacheTimeoutError: Error, Sendable, Hashable, CustomStringConverti
 }
 
 extension DetoxifyClient {
-    /// What every key in a store starts with, for a request that names no model. The version
-    /// is in it, so a later format never reads as this one.
-    public static let cacheKeyPrefix = "detoxify:v1:"
-    /// What a key starts with for a request that names a model.
-    public static let modelCacheKeyPrefix = "detoxify:v3:"
+    /// What every key in a store starts with. The version is in it, so a later format never
+    /// reads as this one.
+    public static let cacheKeyPrefix = "detoxify:v4:"
+    /// The model the API scores with when a request names none.
+    static let defaultModel = "original"
     /// How long a result is kept in a store, in seconds: six hours from when it was fetched.
     public static let cacheTTLSeconds = 6 * 60 * 60
     /// How long one read or write of a store may take, unless the client is told otherwise.
     public static let defaultCacheTimeout = Duration.milliseconds(250)
 
-    /// The key a result is kept under: a hash of the address, the model if one is named, and
-    /// the text, never the text itself, so a store holds nothing a person wrote. The same in
-    /// every Detoxify client, so clients in different languages share one store.
+    /// The key a result is kept under: a hash of the address, the model and the text, never
+    /// the text itself, so a store holds nothing a person wrote. The same in every Detoxify
+    /// client, so clients in different languages share one store.
     public static func cacheKey(baseURL: URL, text: String, model: String? = nil) -> String {
         var base = baseURL.absoluteString
         while base.hasSuffix("/") { base.removeLast() }
-        // With no model named the key is what it was before there were models to name, so
-        // results kept then are still found. A named model has a prefix and a hash of its own.
-        let hashed = model.map { "\(base)\n\($0)\n\(text)" } ?? "\(base)\n\(text)"
-        return (model == nil ? cacheKeyPrefix : modelCacheKeyPrefix)
+        // No model named is the default model named: one request to the API, so one key.
+        let hashed = "\(base)\n\(model ?? defaultModel)\n\(text)"
+        return cacheKeyPrefix
             + sha256(Data(hashed.utf8)).map { byte in
                 let hex = String(byte, radix: 16)
                 return hex.count == 1 ? "0" + hex : hex

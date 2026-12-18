@@ -19,9 +19,9 @@ if (scores.toxicity > 0.8) {
 }
 ```
 
-`scores` has six probabilities from 0 to 1: `toxicity`, `severe_toxicity`, `obscene`, `threat`,
-`insult` and `identity_attack`. Your application chooses the thresholds. (Another model may
-return fewer: see Models.)
+`scores` has probabilities from 0 to 1: `toxicity`, always, and with the default model
+`severe_toxicity`, `obscene`, `threat`, `insult` and `identity_attack`. Your application
+chooses the thresholds. (Another model may return fewer, or one more: see Models.)
 
 With CommonJS: `const { Detoxify } = require("detoxify-sh");`.
 
@@ -154,7 +154,8 @@ to 12,000 characters in one request.
 and the quickest to answer. It needs no paid plan and costs the same units, and takes up to
 12,000 characters in one request.
 
-Results are cached for each model apart.
+Results are cached for each model apart; no model named and `original` named are the same
+model.
 
 ## Long texts
 
@@ -274,8 +275,9 @@ and never creates it unasked. Rows past their time are never read; call
 
 What a store holds:
 
-- **The key is a hash, never the text**: `detoxify:v1:` and the SHA-256 of the API's address
-  and the text. The value is the scores as JSON.
+- **The key is a hash, never the text**: `detoxify:v4:` and the SHA-256 of the API's address,
+  the model and the text. A call that names no model and one that names `original` share a
+  key. The value is the scores as JSON.
 - **Every Detoxify client uses the same keys and values**, so services in different languages
   share one store.
 - **A result is kept six hours** from when it was fetched. `ttlSeconds` on either store

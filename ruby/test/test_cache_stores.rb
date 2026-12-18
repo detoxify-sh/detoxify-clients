@@ -290,7 +290,7 @@ class TestRealStores < Minitest::Test
 
     assert_equal DetoxifySh::Store.encode(RESULT), redis.get(key)
     assert_includes 1..60, redis.ttl(key)
-    assert_nil store.get("detoxify:v1:#{SecureRandom.hex(32)}")
+    assert_nil store.get("#{DetoxifySh::Store::KEY_PREFIX}#{SecureRandom.hex(32)}")
   ensure
     redis.del(key) if key
   end
@@ -343,7 +343,7 @@ class TestRealStores < Minitest::Test
     with_table(dialect, database, run: run) do |store, wait, table|
       key = assert_shares_results(store)
       assert_equal DetoxifySh::Store.encode(RESULT), store.get(key)
-      assert_nil store.get("detoxify:v1:#{SecureRandom.hex(32)}")
+      assert_nil store.get("#{DetoxifySh::Store::KEY_PREFIX}#{SecureRandom.hex(32)}")
 
       # Kept again, the row is replaced and its time starts over.
       wait.call(DetoxifySh::Store::DEFAULT_TTL_SECONDS - 1)

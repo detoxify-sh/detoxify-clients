@@ -109,7 +109,6 @@ defmodule DetoxifySh.StoreTest do
   describe "the shared cache format" do
     test "has this client's constants" do
       assert Store.key_prefix() == @spec_file["keyPrefix"]
-      assert Store.model_key_prefix() == @spec_file["modelKeyPrefix"]
       assert Store.ttl_seconds() == @spec_file["ttlSeconds"]
       assert Store.default_timeout() == @spec_file["timeoutMs"]
       assert DetoxifySh.new().cache_timeout == @spec_file["timeoutMs"]
@@ -117,19 +116,16 @@ defmodule DetoxifySh.StoreTest do
     end
 
     test "derives every example key" do
-      for %{"baseUrl" => base_url, "text" => text, "key" => key} <- @spec_file["keys"] do
-        assert Store.key(base_url, text) == key
-        assert Store.key(base_url <> "//", text) == key
+      # An example without a model is a request that names none.
+      for %{"baseUrl" => base_url, "text" => text, "key" => key} = example <- @spec_file["keys"] do
+        assert Store.key(base_url, text, example["model"]) == key
+        assert Store.key(base_url <> "//", text, example["model"]) == key
       end
     end
 
-    test "derives every example key of a request that names a model" do
-      for %{"baseUrl" => base_url, "model" => model, "text" => text, "key" => key} <-
-            @spec_file["modelKeys"] do
-        assert Store.key(base_url, text, model) == key
-        assert Store.key(base_url <> "//", text, model) == key
-        refute Store.key(base_url, text) == key
-      end
+    test "has one key for no model and the default model named" do
+      assert Store.key(@base, "hello") == Store.key(@base, "hello", "original")
+      refute Store.key(@base, "hello") == Store.key(@base, "hello", "textdetox")
     end
 
     test "writes every example result so that it is read back, with the scores it has in order" do
@@ -228,7 +224,7 @@ defmodule DetoxifySh.StoreTest do
       assert map_size(kept(agent)) == 2
     end
 
-    test "keeps a named model's results under keys of their own, and no model's where they were",
+    test "keeps each model's results under keys of their own, and no model's as the default's",
          %{agent: agent} do
       one = {200, Jason.encode!(%{model: "textdetox", scores: %{toxicity: 0.9}})}
       store = {FakeStore, agent: agent}
@@ -244,8 +240,10 @@ defmodule DetoxifySh.StoreTest do
 
       assert scores.insult == nil
 
-      # Each again: answered by the store, one entry each.
-      assert {:ok, %{model: "original"}} = DetoxifySh.analyze(client, "hello")
+      # Each again: answered by the store, one entry each. The default model named is no
+      # model named.
+      assert {:ok, %{model: "original"} = plain} = DetoxifySh.analyze(client, "hello")
+      assert {:ok, ^plain} = DetoxifySh.analyze(client, "hello", model: "original")
 
       assert {:ok, %{scores: ^scores}} =
                DetoxifySh.analyze(
@@ -262,8 +260,8 @@ defmodule DetoxifySh.StoreTest do
                  {~s({"model":"textdetox","scores":{"toxicity":0.9}}), 21_600}
              }
 
-      assert kept(agent) |> Map.keys() |> Enum.map(&String.slice(&1, 0, 12)) |> Enum.sort() ==
-               [@spec_file["keyPrefix"], @spec_file["modelKeyPrefix"]]
+      assert kept(agent) |> Map.keys() |> Enum.map(&String.slice(&1, 0, 12)) ==
+               [@spec_file["keyPrefix"], @spec_file["keyPrefix"]]
     end
 
     test "keeps each segment of a long text under its own key", %{agent: agent} do

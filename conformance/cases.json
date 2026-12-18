@@ -19,8 +19,8 @@
     "expect.segments, when listed: the k-th request's text has that many UTF-16 code units, and the requests' texts joined are the start of the case's text. When not listed, every request's text is the case's text.",
     "A segment the client has cached is not sent again, so a case's segments all differ.",
     "Models. The API has several models, and a caller may name one: client.model is the client's own option, used for every call, and call.model is an option of one call (analyze or analyzeSegments), which wins over the client's. With neither, no model is in force and the body is exactly {text}, as it always was; with one, the body is exactly {text, model}, the name sent as it was given, known to the client or not. expect.models, when listed, is each request's model in order, null where the body had none.",
-    "A result's scores depend on its model. For the model 'original' all six are numbers, or the response is unexpected_response. For any other model toxicity is a number, or the response is unexpected_response, and each of the other six (the other five of 'original', and sexual_explicit) is in the result when the response has it as a number and absent (the language's own way of saying so: undefined, nil, null, None, a missing key) when it has not. A result of 'original' has sexual_explicit on the same terms: when the response has it as a number. analyze over segments returns, for each score the first segment has, the highest among the segments that have it.",
-    "maxTextLengths is the longest text each model takes; a text is split at the limit of the model in force, and at maxTextLength when none is or when the client does not know the model. The client's cache keeps a model's result apart from another's and from no model's.",
+    "A result's scores are the ones its answer has, whatever the model. toxicity is a number, or the response is unexpected_response. Each of the other six (severe_toxicity, obscene, threat, insult, identity_attack, sexual_explicit) is in the result when the response has it as a number and absent (the language's own way of saying so: undefined, nil, null, None, a missing key) when it has not. analyze over segments returns, for each score the first segment has, the highest among the segments that have it.",
+    "maxTextLengths is the longest text each model takes; a text is split at the limit of the model in force, and at maxTextLength when none is or when the client does not know the model. The client's cache keeps a model's result apart from another's. No model in force and 'original' named are one model to it, as they are to the API.",
     "Publishable keys. client.mode is 'server' or 'client'. A case without one means server mode, and its runner says so to the client, unless the case gives a publishable key (client.publishableKey or client.publishableKeys): then the runner leaves the mode unsaid, and the client must take it to be client mode. (Left to itself with no key of either kind, a client is in server mode except where it can only be on someone else's device: the Node.js client in a browser or React Native, Swift on iOS, tvOS, watchOS and visionOS, Java on Android, Dart under Flutter. An explicit mode always wins. No case can show that; each such client's own tests do.) In client mode the credential is client.publishableKey, a string; or client.publishableKeys, for which the runner gives the client a function that returns them in order (the last repeating) and counts its calls (expect.keyFetches).",
     "The function is asked for a key before the first request that needs one, and again, once for each request's worth of text (each segment), when the API answers publishable_key_expired; the request is then sent again at once with the new key, without a wait and without using up a retry. Calls in flight together share one fetch, where the language has calls in flight together. What the function raises is the call's error, unchanged; a key it returns that starts 'dtx_' is invalid_configuration and is not sent.",
     "expect.authorizations, when listed, is each request's Authorization header in order.",
@@ -1904,7 +1904,7 @@
     },
     {
       "name": "model_without_toxicity",
-      "description": "A model's answer with no toxicity score is unexpected_response, not retried.",
+      "description": "An answer with no toxicity score is unexpected_response, not retried, whatever the model.",
       "client": {
         "apiKey": "dtx_conformance_0123456789abcdef",
         "model": "textdetox"
@@ -1936,8 +1936,8 @@
       }
     },
     {
-      "name": "original_needs_all_six",
-      "description": "The default model's answer with a score missing is unexpected_response, as it always was.",
+      "name": "original_with_one_score",
+      "description": "The one rule holds for the default model too: an answer with toxicity alone is a result with that one score.",
       "client": {
         "apiKey": "dtx_conformance_0123456789abcdef"
       },
@@ -1954,16 +1954,13 @@
         }
       ],
       "expect": {
-        "error": {
-          "class": "DetoxifyError",
-          "code": "unexpected_response",
-          "status": 200,
-          "helpUrl": null,
-          "details": null,
-          "retryAfter": null
+        "result": {
+          "model": "original",
+          "scores": {
+            "toxicity": 0.4
+          }
         },
         "attempts": 1,
-        "delays": [],
         "models": [null]
       }
     },

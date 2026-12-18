@@ -1,9 +1,6 @@
 /// What `DetoxifyClient.analyze(_:model:)` returns, and `analyzeSegments(_:model:)` for each
 /// segment.
 public struct AnalyzeResult: Sendable, Hashable, Codable {
-    /// The model whose answer always has every score.
-    static let originalModel = "original"
-
     /// The model that produced the scores.
     public var model: String
     public var scores: Scores
@@ -12,24 +9,12 @@ public struct AnalyzeResult: Sendable, Hashable, Codable {
         self.model = model
         self.scores = scores
     }
-
-    /// Reads the API's answer with its checks: the default model must have its six scores;
-    /// any other must have `toxicity`. Either has whichever of the rest it sent as numbers.
-    public init(from decoder: any Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        model = try container.decode(String.self, forKey: .model)
-        scores = try container.decode(Scores.self, forKey: .scores)
-        if model == Self.originalModel, scores.ofOriginal.contains(where: { $0.score == nil }) {
-            throw DecodingError.dataCorruptedError(
-                forKey: .scores, in: container,
-                debugDescription: "The model \(Self.originalModel) has all six scores.")
-        }
-    }
 }
 
-/// Probabilities from 0 to 1 that the text is each of these. Which there are depends on the
-/// model: the default model (`original`) has the first six, `unbiased` has all seven, and
-/// another may have only `toxicity`, the rest then being nil.
+/// Probabilities from 0 to 1 that the text is each of these. `toxicity` is always there. Each
+/// of the others is there when the answer had it and nil when it had not: today the default
+/// model (`original`) answers with the first six, `unbiased` with all seven, and another may
+/// answer with `toxicity` alone.
 ///
 /// Encoded and decoded with the API's names (`severe_toxicity`, `identity_attack`), so a result
 /// can be stored or passed on in the same shape the API uses; a score that is nil is left out.
@@ -94,11 +79,6 @@ public struct Scores: Sendable, Hashable, Codable {
 
     /// Every score under the API's name for it, in the API's order.
     var inOrder: [(name: String, score: Double?)] {
-        ofOriginal + [(CodingKeys.sexualExplicit.rawValue, sexualExplicit)]
-    }
-
-    /// The six `original` always answers with; `sexual_explicit` is another model's.
-    var ofOriginal: [(name: String, score: Double?)] {
         [
             (CodingKeys.toxicity.rawValue, toxicity),
             (CodingKeys.severeToxicity.rawValue, severeToxicity),
@@ -106,6 +86,7 @@ public struct Scores: Sendable, Hashable, Codable {
             (CodingKeys.threat.rawValue, threat),
             (CodingKeys.insult.rawValue, insult),
             (CodingKeys.identityAttack.rawValue, identityAttack),
+            (CodingKeys.sexualExplicit.rawValue, sexualExplicit),
         ]
     }
 

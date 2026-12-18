@@ -138,7 +138,7 @@ final class RecordingStatement extends \PDOStatement
 
 final class AdaptersTest extends TestCase
 {
-    private const KEY = 'detoxify:v1:718e45e4f5aa6ef644a89be5211a8cf2c4495b1398f429c1bf33afa7fe90cbdf';
+    private const KEY = 'detoxify:v4:b0025028a5619742c262bfadd7b4f2a71215540db57d61302e39171ab572d0e2';
 
     /** @return array<string, array{object}> */
     public static function redisClients(): array

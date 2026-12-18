@@ -6,7 +6,7 @@ feature, and needs Rust 1.85 or later.
 
 ```toml
 [dependencies]
-detoxify-sh = "2.0.0"
+detoxify-sh = "2.0.1"
 ```
 
 ```rust
@@ -356,9 +356,9 @@ and never creates it unasked. Rows past their time are never read; call
 
 What a store holds:
 
-- **The key is a hash, never the text**: `detoxify:v1:` and the SHA-256 of the API's address
-  and the text, or `detoxify:v3:` and the SHA-256 of the address, the model and the text for a
-  request that names a model. The value is the scores as JSON.
+- **The key is a hash, never the text**: `detoxify:v4:` and the SHA-256 of the API's address,
+  the model and the text. A request that names no model has the key of one that names
+  `original`. The value is the scores as JSON.
 - **Every Detoxify client uses the same keys and values**, so services in different languages
   share one store.
 - **A result is kept six hours** from when it was fetched. `.ttl_seconds(n)` on either store
@@ -413,7 +413,7 @@ For code without an async runtime, turn on the `blocking` feature:
 
 ```toml
 [dependencies]
-detoxify-sh = { version = "2.0.0", features = ["blocking"] }
+detoxify-sh = { version = "2.0.1", features = ["blocking"] }
 ```
 
 ```rust

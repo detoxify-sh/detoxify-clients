@@ -32,12 +32,9 @@ const SCORE_NAMES = Object.keys(SEVEN.scores);
 const CACHE = JSON.parse(
   readFileSync(new URL("../../conformance/cache.json", import.meta.url), "utf8"),
 );
-/** The name of the file a result is kept in. */
-const entryName = (baseUrl, text, model) =>
-  (model === undefined ? "" : "v3-") +
-  createHash("sha256")
-    .update(model === undefined ? `${baseUrl}\n${text}` : `${baseUrl}\n${model}\n${text}`)
-    .digest("hex");
+/** The name of the file a result is kept in. No model named is the default model. */
+const entryName = (baseUrl, text, model = "original") =>
+  `v4-${createHash("sha256").update(`${baseUrl}\n${model}\n${text}`).digest("hex")}`;
 const KEY = "dtx_cli_test_0123456789abcdef";
 const PUBLISHABLE = "dtxp_cli_test_0123456789abcdef";
 const MINTED = {
@@ -572,10 +569,10 @@ for (const machine of machines) {
         );
       });
 
-      test("without toxicity, or the default model without all six, is not a result", async () => {
+      test("without toxicity is not a result, whatever the model", async () => {
         for (const body of [
           { model: "textdetox", scores: { insult: 0.3 } },
-          { model: "original", scores: { toxicity: 0.4 } },
+          { model: "original", scores: { insult: 0.3 } },
         ]) {
           answer = () => ({ body });
           const ran = await run(["--no-cache", "--model", "textdetox", "hello"]);
@@ -583,6 +580,22 @@ for (const machine of machines) {
           assert.equal(ran.status, 10);
           assert.equal(JSON.parse(ran.stderr).error.code, "unexpected_response");
         }
+      });
+
+      test("the default model's answer with toxicity alone is a result", async () => {
+        const body = { model: "original", scores: { toxicity: 0.4 } };
+
+        answer = () => ({ body });
+        const ran = await run(["--no-cache", "hello"]);
+
+        assert.equal(ran.status, 0, ran.stderr);
+        assert.deepEqual(JSON.parse(ran.stdout), body);
+        const table = await run(["--no-cache", "--table", "hello"]);
+
+        assert.equal(table.stdout, "toxicity         0.4\n");
+        // A score that is not there reaches nothing, even a threshold of 0.
+        assert.equal((await run(["--no-cache", "-q", "-t", "0.5", "hello"])).status, 0);
+        assert.equal((await run(["--no-cache", "-q", "-t", "0.4", "hello"])).status, 1);
       });
 
       test("refused for the plan is a permission error", async () => {
@@ -976,7 +989,7 @@ for (const machine of machines) {
 
         const files = (await inDir("kept", "ls -A && cat ./*")).stdout;
 
-        assert.match(files, /^[0-9a-f]{64}\n\d+\n\{"model":"original"/);
+        assert.match(files, /^v4-[0-9a-f]{64}\n\d+\n\{"model":"original"/);
         assert.ok(!files.includes("secret"));
 
         // Another text, and the same text at another address, are fetched.
@@ -985,7 +998,7 @@ for (const machine of machines) {
         assert.equal(requests.length, 3);
       });
 
-      test("keeps each model's result for a text apart, and no model's apart from them", async () => {
+      test("keeps each model's result for a text apart, and no model's with the default's", async () => {
         const env = { DETOXIFY_CACHE_DIR: "models" };
 
         answer = byModel;
@@ -1003,19 +1016,13 @@ for (const machine of machines) {
 
         assert.deepEqual(
           requests.map((request) => request.body),
-          [
-            { text: "hi" },
-            { text: "hi", model: "textdetox" },
-            { text: "hi", model: "original" },
-            { text: "textdetox\nhi" },
-          ],
+          [{ text: "hi" }, { text: "hi", model: "textdetox" }, { text: "textdetox\nhi" }],
         );
         assert.deepEqual(
           (await inDir("models", "ls")).stdout.trim().split(/\r?\n/).sort(),
           [
             entryName(machine.url, "hi"),
             entryName(machine.url, "hi", "textdetox"),
-            entryName(machine.url, "hi", "original"),
             entryName(machine.url, "textdetox\nhi"),
           ].sort(),
         );
@@ -1044,25 +1051,40 @@ for (const machine of machines) {
         );
       });
 
-      test("does not read a named model's result kept when there were six scores, and clears it", async () => {
-        const env = { DETOXIFY_CACHE_DIR: "six-scores" };
-        const old = entryName(machine.url, "hello", "unbiased").replace(/^v3-/, "v2-");
+      test("does not read a result kept under an earlier format's name, and clears it", async () => {
+        const env = { DETOXIFY_CACHE_DIR: "earlier-formats" };
+        const hash = entryName(machine.url, "hello", "unbiased").replace(/^v4-/, "");
+        // The names earlier versions gave: the digits alone (of the address and the text,
+        // for no model), and after "v2-" or "v3-" for a model that was named.
+        const earlier = [
+          createHash("sha256").update(`${machine.url}\nhello`).digest("hex"),
+          hash,
+          `v2-${hash}`,
+          `v3-${hash}`,
+        ];
         const six = JSON.stringify({ model: "unbiased", scores: SCORES });
 
         answer = () => ({ body: SEVEN });
         await machine.shell(
           [
-            `mkdir -p ${quote(`${machine.dir}/six-scores`)} && cd ${quote(`${machine.dir}/six-scores`)} || exit 1`,
-            `{ date +%s; printf '%s\\n' ${quote(six)}; } > ${quote(old)}`,
+            `mkdir -p ${quote(`${machine.dir}/earlier-formats`)} && cd ${quote(`${machine.dir}/earlier-formats`)} || exit 1`,
+            ...earlier.map((old) => `{ date +%s; printf '%s\\n' ${quote(six)}; } > ${quote(old)}`),
           ].join("\n"),
         );
         const ran = await run(["--model", "unbiased", "hello"], { env });
 
         assert.equal(requests.length, 1);
         assert.deepEqual(JSON.parse(ran.stdout), SEVEN);
-        assert.equal(Number((await inDir("six-scores", "ls | wc -l")).stdout), 2);
+        const plain = await run(["hello"], { env });
+
+        assert.equal(requests.length, 2);
+        assert.deepEqual(JSON.parse(plain.stdout), SEVEN);
+        assert.equal(
+          Number((await inDir("earlier-formats", "ls | wc -l")).stdout),
+          earlier.length + 2,
+        );
         await run(["--clear-cache"], { env });
-        assert.equal((await inDir("six-scores", "ls")).stdout.trim(), "");
+        assert.equal((await inDir("earlier-formats", "ls")).stdout.trim(), "");
       });
 
       describe("the shared cache format", () => {
@@ -1085,17 +1107,12 @@ for (const machine of machines) {
         const stored = JSON.stringify(RESULT);
 
         test("a file's name is the example key of its address, model and text", async () => {
-          assert.equal(CACHE.keyPrefix, "detoxify:v1:");
-          assert.equal(CACHE.modelKeyPrefix, "detoxify:v3:");
+          assert.equal(CACHE.keyPrefix, "detoxify:v4:");
 
-          for (const [index, example] of [...CACHE.keys, ...CACHE.modelKeys].entries()) {
+          for (const [index, example] of CACHE.keys.entries()) {
             const { baseUrl, text, model, key } = example;
-            // Without a model the name is the key's hash, as it always was; with one,
-            // "v3-" in place of the prefix, which no file's name could hold on Windows.
-            const name =
-              model === undefined
-                ? key.slice(CACHE.keyPrefix.length)
-                : `v3-${key.slice(CACHE.modelKeyPrefix.length)}`;
+            // "v4-" in place of the prefix, which no file's name could hold on Windows.
+            const name = `v4-${key.slice(CACHE.keyPrefix.length)}`;
 
             assert.equal(name, entryName(baseUrl, text, model));
             const dir = `example-${index}`;

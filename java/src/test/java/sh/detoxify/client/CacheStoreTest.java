@@ -74,7 +74,6 @@ class CacheStoreTest {
     Map<?, ?> spec = RecordingApi.spec();
 
     assertEquals(spec.get("keyPrefix"), StoreCache.KEY_PREFIX);
-    assertEquals(spec.get("modelKeyPrefix"), StoreCache.MODEL_KEY_PREFIX);
     assertEquals(((Double) spec.get("ttlSeconds")).longValue(), StoreCache.TTL_SECONDS);
     assertEquals(
         ((Double) spec.get("timeoutMs")).longValue(), StoreCache.DEFAULT_TIMEOUT.toMillis());
@@ -88,20 +87,7 @@ class CacheStoreTest {
     for (Object entry : keys) {
       Map<?, ?> example = (Map<?, ?>) entry;
 
-      assertEquals(
-          example.get("key"),
-          StoreCache.key((String) example.get("baseUrl"), (String) example.get("text")));
-    }
-  }
-
-  @Test
-  void makesTheKeysEveryClientMakesForARequestThatNamesAModel() throws IOException {
-    List<?> keys = (List<?>) RecordingApi.spec().get("modelKeys");
-
-    assertFalse(keys.isEmpty());
-    for (Object entry : keys) {
-      Map<?, ?> example = (Map<?, ?>) entry;
-
+      // An example without a model is a request that names none.
       assertEquals(
           example.get("key"),
           StoreCache.key(
@@ -112,7 +98,7 @@ class CacheStoreTest {
   }
 
   @Test
-  void keepsANamedModelsResultsUnderKeysOfTheirOwnAndNoModelsWhereTheyWere() {
+  void keepsEachModelsResultsUnderAKeyOfItsOwnAndNoModelsUnderTheDefaults() {
     MapStore store = new MapStore();
     Detoxify detoxify = api.client().cacheStore(store).build();
     AnalyzeResult oneScore =
@@ -125,6 +111,10 @@ class CacheStoreTest {
     assertEquals(oneScore, detoxify.analyzeAsync("hello", AnalyzeOptions.model("textdetox")).join());
     // And by a client whose own model it is.
     assertEquals(oneScore, api.client().cacheStore(store).model("textdetox").build().analyze("hello"));
+    // The default model named is no model named: answered by the store, never sent.
+    assertEquals("original", detoxify.analyze("hello", AnalyzeOptions.model("original")).getModel());
+    assertEquals(
+        "original", api.client().cacheStore(store).model("original").build().analyze("hello").getModel());
 
     assertEquals(Arrays.asList("hello", "hello"), api.texts);
     assertEquals(Arrays.asList(null, "textdetox"), api.models);
@@ -133,8 +123,7 @@ class CacheStoreTest {
     expected.put(StoreCache.key(api.url(), "hello"), RecordingApi.OK);
     expected.put(StoreCache.key(api.url(), "hello", "textdetox"), RecordingApi.ONE_SCORE);
     assertEquals(expected, store.entries);
-    assertTrue(StoreCache.key(api.url(), "hello").startsWith("detoxify:v1:"));
-    assertTrue(StoreCache.key(api.url(), "hello", "textdetox").startsWith("detoxify:v3:"));
+    assertEquals(StoreCache.key(api.url(), "hello"), StoreCache.key(api.url(), "hello", "original"));
   }
 
   @Test
@@ -191,6 +180,13 @@ class CacheStoreTest {
   }
 
   @Test
+  void readsTheDefaultModelsAnswerWithOnlyToxicityAsAResult() {
+    assertEquals(
+        new AnalyzeResult("original", Scores.of(0.4, null, null, null, null, null)),
+        StoreCache.decode("{\"model\":\"original\",\"scores\":{\"toxicity\":0.4}}"));
+  }
+
+  @Test
   void sharesAHitBetweenTwoClients() {
     MapStore store = new MapStore();
     AnalyzeResult first = api.client().cacheStore(store).build().analyze("hi");
@@ -222,7 +218,7 @@ class CacheStoreTest {
     assertEquals(1, store.entries.size());
     store.entries.forEach(
         (key, value) -> {
-          assertTrue(key.matches("detoxify:v1:[0-9a-f]{64}"), key);
+          assertTrue(key.matches("detoxify:v4:[0-9a-f]{64}"), key);
           assertFalse(value.contains(text));
           assertEquals(RecordingApi.OK, value);
         });

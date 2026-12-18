@@ -10,6 +10,7 @@ import { LRUCache, type CacheOptions } from "./lru.js";
 import {
   DEFAULT_CACHE_TIMEOUT_MS,
   DEFAULT_CACHE_TTL_SECONDS,
+  DEFAULT_MODEL,
   SCORE_FIELDS,
   cacheKey,
   decodeResult,
@@ -23,9 +24,9 @@ import { maxTextLengthOf, segmentsOf } from "./segments.js";
 import { VERSION } from "./version.js";
 
 /**
- * Probabilities from 0 to 1 that the text is each of these. Which there are depends on the
- * model: the default model (`original`) has the first six, `unbiased` has all seven, and
- * another may have only `toxicity`.
+ * Probabilities from 0 to 1 that the text is each of these. `toxicity` is always there. The
+ * others are the ones the model's answer had: the default model (`original`) answers with
+ * the first six, `unbiased` with all seven, and another may answer with `toxicity` alone.
  */
 export interface Scores {
   toxicity: number;
@@ -649,11 +650,12 @@ function checkedModel(model: unknown): string | undefined {
 }
 
 /**
- * The memory cache's key: one model's result for a text is never another's, nor no model's.
- * The model's length comes first so that no text can be mistaken for a model and a text.
+ * The memory cache's key: one model's result for a text is never another's. No model named
+ * is the default model, as it is to the API. The model's length comes first so that no text
+ * can be mistaken for a model and a text.
  */
-const memoryKey = (text: string, model: string | undefined) =>
-  model === undefined ? `-${text}` : `${model.length}:${model}${text}`;
+const memoryKey = (text: string, model: string = DEFAULT_MODEL) =>
+  `${model.length}:${model}${text}`;
 
 /** A publishable key as given or fetched, or the reason it cannot be one. */
 function checkedPublishableKey(key: unknown): string {

@@ -327,11 +327,13 @@ class Detoxify {
     return model;
   }
 
-  /// The memory cache's key: one model's result for a text is never another's, nor no
-  /// model's. The model's length comes first so that no text can be mistaken for a model and
-  /// a text.
-  static String _memoryKey(String text, String? model) =>
-      model == null ? '-$text' : '${model.length}:$model$text';
+  /// The memory cache's key: one model's result for a text is never another's, and no model
+  /// named is the default model, as it is to the API. The model's length comes first so that
+  /// no text can be mistaken for a model and a text.
+  static String _memoryKey(String text, String? model) {
+    final name = model ?? defaultModel;
+    return '${name.length}:$name$text';
+  }
 
   /// A publishable key as given or fetched, or the reason it cannot be one. The key is never
   /// part of the message.

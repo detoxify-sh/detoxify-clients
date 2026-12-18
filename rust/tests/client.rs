@@ -265,7 +265,7 @@ fn with_model(model: &str) -> AnalyzeOptions {
 }
 
 #[tokio::test]
-async fn each_models_answer_for_a_text_is_kept_apart_and_no_models_apart_from_them() {
+async fn each_models_answer_for_a_text_is_kept_apart_and_no_model_is_the_default_model() {
     let server = Server::start(&[(200, SCORES), (200, ONE_SCORE), (200, SCORES)]);
     let detoxify = client(&server).build().unwrap();
 
@@ -286,7 +286,8 @@ async fn each_models_answer_for_a_text_is_kept_apart_and_no_models_apart_from_th
         // A score the model does not return is absent, not zero.
         assert_eq!(one.scores.insult, None);
         assert_eq!(one.scores.identity_attack, None);
-        assert_eq!(named.scores.insult, Some(0.1));
+        // The default model named is no model named: one entry, so never sent.
+        assert_eq!(named, plain);
     }
     // A text that looks like a model and a text is still only a text.
     detoxify.analyze("9:textdetoxhi").await.unwrap();
@@ -296,7 +297,6 @@ async fn each_models_answer_for_a_text_is_kept_apart_and_no_models_apart_from_th
         [
             serde_json::json!({ "text": "hi" }),
             serde_json::json!({ "text": "hi", "model": "textdetox" }),
-            serde_json::json!({ "text": "hi", "model": "original" }),
             serde_json::json!({ "text": "9:textdetoxhi" }),
         ]
     );

@@ -138,10 +138,12 @@ actor ResultCache {
         lru.set(result, for: Self.key(text, model), now: now())
     }
 
-    /// One model's result for a text is never another's, nor no model's. The model's length
-    /// comes first so that no text can be mistaken for a model and a text.
+    /// One model's result for a text is never another's; no model named is the default model,
+    /// as it is to the API. The model's length comes first so that no text can be mistaken
+    /// for a model and a text.
     static func key(_ text: String, _ model: String?) -> Data {
-        Data((model.map { "\($0.utf8.count):\($0)" } ?? "-").utf8) + Data(text.utf8)
+        let model = model ?? DetoxifyClient.defaultModel
+        return Data("\(model.utf8.count):\(model)".utf8) + Data(text.utf8)
     }
 
     var count: Int { lru.count }

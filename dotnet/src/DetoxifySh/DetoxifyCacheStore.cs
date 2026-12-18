@@ -46,21 +46,17 @@ namespace DetoxifySh
     /// </summary>
     internal static class CacheCodec
     {
-        public const string KeyPrefix = "detoxify:v1:";
+        public const string KeyPrefix = "detoxify:v4:";
 
-        /// <summary>The prefix of a key for a request that names a model.</summary>
-        public const string ModelKeyPrefix = "detoxify:v3:";
-
-        /// <summary>A hash of the address and the text, so a store holds nothing a person wrote.</summary>
+        /// <summary>A hash of the address, the model and the text, so a store holds nothing a person wrote.</summary>
         public static string Key(string baseUrl, string text, string? model = null)
         {
-            // With no model named the key is what it was before there were models to name, so
-            // results kept then are still found. A named model has a prefix and a hash of its own.
-            var prefix = model is null ? KeyPrefix : ModelKeyPrefix;
-            var hashed = baseUrl.TrimEnd('/') + "\n" + (model is null ? text : model + "\n" + text);
+            // No model named and the default model named are the same request to the API, and
+            // have one key.
+            var hashed = baseUrl.TrimEnd('/') + "\n" + (model ?? DetoxifyClient.DefaultModel) + "\n" + text;
             using var sha = SHA256.Create();
             var digest = sha.ComputeHash(Encoding.UTF8.GetBytes(hashed));
-            var key = new StringBuilder(prefix, prefix.Length + digest.Length * 2);
+            var key = new StringBuilder(KeyPrefix, KeyPrefix.Length + digest.Length * 2);
             foreach (var value in digest) key.Append(value.ToString("x2"));
             return key.ToString();
         }

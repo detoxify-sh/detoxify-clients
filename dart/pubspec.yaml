@@ -2,7 +2,7 @@ name: detoxify_sh
 description: >-
   Client for the Detoxify API: toxicity scores for any text, from one call. For Flutter apps,
   with a publishable key, and for server-side Dart, such as Dart Frog and Shelf.
-version: 2.0.0
+version: 2.0.1
 homepage: https://detoxify.sh
 repository: https://github.com/detoxify-sh/detoxify-clients
 documentation: https://detoxify.sh/docs/

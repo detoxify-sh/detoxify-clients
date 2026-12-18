@@ -4,9 +4,9 @@ import hashlib
 from typing import Callable, Literal, Protocol
 
 #: What every key starts with. The version is here, so a later format never reads as this one.
-CACHE_KEY_PREFIX = "detoxify:v1:"
-#: What the key of a request that names a model starts with.
-MODEL_CACHE_KEY_PREFIX = "detoxify:v3:"
+CACHE_KEY_PREFIX = "detoxify:v4:"
+# The model a request that names none is scored by.
+DEFAULT_MODEL = "original"
 #: How long, in seconds, a store is asked to keep a result: six hours.
 DEFAULT_CACHE_TTL_SECONDS = 6 * 60 * 60
 #: How long, in seconds, one read or write of a store may take.
@@ -53,17 +53,15 @@ def is_cache_store(value: object) -> bool:
 def cache_key(base_url: str, text: str, model: str | None = None) -> str:
     """The key a result is kept under.
 
-    A hash of the address and the text, never the text itself, so a store holds nothing a
-    person wrote. The same in every Detoxify client, so clients in different languages
-    share one store. ``model`` is the model the request names, if it names one.
+    A hash of the address, the model and the text, never the text itself, so a store holds
+    nothing a person wrote. The same in every Detoxify client, so clients in different
+    languages share one store. ``model`` is the model the request names, if it names one.
     """
     base = base_url.rstrip("/")
-    if model is None:
-        # The key it was before there were models to name, so results kept then are still found.
-        return CACHE_KEY_PREFIX + hashlib.sha256(f"{base}\n{text}".encode("utf-8")).hexdigest()
+    # No model named and the default named are one request to the API, so they are one key.
+    hashed = f"{base}\n{DEFAULT_MODEL if model is None else model}\n{text}"
 
-    # A named model has a prefix and a hash of its own: never read as another's, or as no model's.
-    return MODEL_CACHE_KEY_PREFIX + hashlib.sha256(f"{base}\n{model}\n{text}".encode("utf-8")).hexdigest()
+    return CACHE_KEY_PREFIX + hashlib.sha256(hashed.encode("utf-8")).hexdigest()
 
 
 def checked_ttl(ttl_seconds: int | None) -> int | None:

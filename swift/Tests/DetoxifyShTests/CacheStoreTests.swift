@@ -14,15 +14,8 @@ import Testing
 struct CacheFile: Decodable {
     struct Key: Decodable, Sendable, CustomTestStringConvertible {
         var baseUrl: String
-        var text: String
-        var key: String
-
-        var testDescription: String { key }
-    }
-
-    struct ModelKey: Decodable, Sendable, CustomTestStringConvertible {
-        var baseUrl: String
-        var model: String
+        /// Absent for a request that names no model.
+        var model: String?
         var text: String
         var key: String
 
@@ -37,11 +30,9 @@ struct CacheFile: Decodable {
     }
 
     var keyPrefix: String
-    var modelKeyPrefix: String
     var ttlSeconds: Int
     var timeoutMs: Int
     var keys: [Key]
-    var modelKeys: [ModelKey]
     var values: [Value]
     var invalidValues: [String]
 }
@@ -137,7 +128,6 @@ private func client(
 @Suite struct CacheFormatTests {
     @Test func agreesWithTheSharedNumbers() {
         #expect(DetoxifyClient.cacheKeyPrefix == cacheFile.keyPrefix)
-        #expect(DetoxifyClient.modelCacheKeyPrefix == cacheFile.modelKeyPrefix)
         #expect(DetoxifyClient.cacheTTLSeconds == cacheFile.ttlSeconds)
         #expect(DetoxifyClient.defaultCacheTimeout == .milliseconds(cacheFile.timeoutMs))
     }
@@ -145,23 +135,29 @@ private func client(
     @Test(arguments: cacheFile.keys)
     func makesTheSharedKey(_ example: CacheFile.Key) {
         let base = URL(string: example.baseUrl)!
-        #expect(DetoxifyClient.cacheKey(baseURL: base, text: example.text) == example.key)
-        // A slash at the end of the address, or several, changes nothing.
-        let slashed = URL(string: example.baseUrl + "//")!
-        #expect(DetoxifyClient.cacheKey(baseURL: slashed, text: example.text) == example.key)
-    }
-
-    @Test(arguments: cacheFile.modelKeys)
-    func makesTheSharedKeyOfARequestThatNamesAModel(_ example: CacheFile.ModelKey) {
-        let base = URL(string: example.baseUrl)!
         let key = DetoxifyClient.cacheKey(baseURL: base, text: example.text, model: example.model)
         #expect(key == example.key)
+        #expect(key.hasPrefix(cacheFile.keyPrefix))
+        // A slash at the end of the address, or several, changes nothing.
         let slashed = URL(string: example.baseUrl + "//")!
         #expect(
             DetoxifyClient.cacheKey(baseURL: slashed, text: example.text, model: example.model)
                 == example.key)
-        // Never the key of the same text with no model.
-        #expect(key != DetoxifyClient.cacheKey(baseURL: base, text: example.text))
+    }
+
+    @Test func noModelAndTheDefaultModelNamedHaveOneKey() {
+        let base = URL(string: "https://api.example.test")!
+        func key(_ model: String?) -> String {
+            DetoxifyClient.cacheKey(baseURL: base, text: "hello", model: model)
+        }
+        #expect(key(nil) == key("original"))
+        #expect(key(nil) != key("textdetox"))
+    }
+
+    @Test func readsADefaultModelsAnswerWithOneScore() {
+        #expect(
+            DetoxifyClient.decodeCached(#"{"model":"original","scores":{"toxicity":0.4}}"#)
+                == AnalyzeResult(model: "original", scores: Scores(toxicity: 0.4)))
     }
 
     @Test(arguments: cacheFile.values)
@@ -186,13 +182,12 @@ private func client(
                 continue
             }
             #expect(Set(fields.keys) == ["model", "scores"])
-            // The scores the result has: all six for the default model, fewer for another.
+            // The scores the result has, and no others.
             guard case .object(let expected) = try JSON.from(example.result.scores) else {
                 Issue.record("the scores are not an object")
                 continue
             }
             #expect(scores == expected)
-            #expect(example.result.model != "original" || scores.count == 6)
         }
     }
 
@@ -239,24 +234,23 @@ private func client(
         #expect(calls.current == 2)
     }
 
-    @Test func keepsAModelsResultApartFromAnothersAndFromNoModels() async throws {
+    @Test func keepsAModelsResultApartFromAnothers() async throws {
         let store = FakeStore()
         let calls = Locked(0)
         let client = client(host: "store-models.test", store: store, calls: calls)
         _ = try await client.analyze("same")
         _ = try await client.analyze("same", model: "textdetox")
+        #expect(calls.current == 2)
+        // No model named and the default model named are one entry.
         _ = try await client.analyze("same", model: "original")
-        #expect(calls.current == 3)
         _ = try await client.analyze("same")
         _ = try await client.analyze("same", model: "textdetox")
-        _ = try await client.analyze("same", model: "original")
-        #expect(calls.current == 3)
+        #expect(calls.current == 2)
         let base = client.baseURL
         #expect(
             Set(store.kept.current.keys) == [
                 DetoxifyClient.cacheKey(baseURL: base, text: "same"),
                 DetoxifyClient.cacheKey(baseURL: base, text: "same", model: "textdetox"),
-                DetoxifyClient.cacheKey(baseURL: base, text: "same", model: "original"),
             ])
     }
 
@@ -448,7 +442,7 @@ struct FileCacheStore: CacheStore {
     }
 
     private func file(_ key: String) -> URL {
-        // A key is "detoxify:v1:" and a hash; a colon is not welcome in every file name.
+        // A key is "detoxify:v4:" and a hash; a colon is not welcome in every file name.
         directory.appendingPathComponent(key.replacingOccurrences(of: ":", with: "-"))
     }
 }
@@ -489,11 +483,11 @@ struct FileCacheStore: CacheStore {
     @Test func forgetsAResultPastItsTime() async throws {
         try await withDirectory { directory in
             let store = FileCacheStore(directory: directory)
-            #expect(try await store.get("detoxify:v1:none") == nil)
-            try await store.set("detoxify:v1:kept", value: "value", ttlSeconds: 60)
-            try await store.set("detoxify:v1:past", value: "value", ttlSeconds: -1)
-            #expect(try await store.get("detoxify:v1:kept") == "value")
-            #expect(try await store.get("detoxify:v1:past") == nil)
+            #expect(try await store.get("detoxify:v4:none") == nil)
+            try await store.set("detoxify:v4:kept", value: "value", ttlSeconds: 60)
+            try await store.set("detoxify:v4:past", value: "value", ttlSeconds: -1)
+            #expect(try await store.get("detoxify:v4:kept") == "value")
+            #expect(try await store.get("detoxify:v4:past") == nil)
         }
     }
 }

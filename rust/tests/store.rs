@@ -15,7 +15,7 @@ use detoxify_sh::cache::{
 };
 use detoxify_sh::{
     AnalyzeResult, CacheFuture, CacheOperation, CacheStore, DEFAULT_CACHE_TIMEOUT, Detoxify,
-    MAX_TEXT_LENGTH, PublishableKeyParams, cache_key, model_cache_key,
+    MAX_TEXT_LENGTH, PublishableKeyParams, cache_key,
 };
 use serde_json::Value;
 
@@ -208,14 +208,19 @@ fn keys_are_the_shared_ones() {
     let spec = spec();
 
     for example in spec["keys"].as_array().unwrap() {
-        let (base_url, text) = (
+        // An example without a model is a request that names none.
+        let (base_url, model, text) = (
             example["baseUrl"].as_str().unwrap(),
+            example["model"].as_str(),
             example["text"].as_str().unwrap(),
         );
 
-        assert_eq!(cache_key(base_url, text), example["key"], "{text}");
+        assert_eq!(cache_key(base_url, model, text), example["key"], "{text}");
         // The address's own slashes at its end are not part of it.
-        assert_eq!(cache_key(&format!("{base_url}//"), text), example["key"]);
+        assert_eq!(
+            cache_key(&format!("{base_url}//"), model, text),
+            example["key"]
+        );
         assert!(
             example["key"]
                 .as_str()
@@ -226,48 +231,42 @@ fn keys_are_the_shared_ones() {
 }
 
 #[test]
-fn keys_of_requests_that_name_a_model_are_the_shared_ones() {
-    let spec = spec();
-    let examples = spec["modelKeys"].as_array().unwrap();
+fn no_model_and_the_default_model_named_have_one_key() {
+    let address = "https://api.example.test";
 
-    assert!(!examples.is_empty());
-    for example in examples {
-        let (base_url, model, text) = (
-            example["baseUrl"].as_str().unwrap(),
-            example["model"].as_str().unwrap(),
-            example["text"].as_str().unwrap(),
-        );
-
-        assert_eq!(
-            model_cache_key(base_url, model, text),
-            example["key"],
-            "{text}"
-        );
-        assert_eq!(
-            model_cache_key(&format!("{base_url}//"), model, text),
-            example["key"]
-        );
-        assert!(
-            example["key"]
-                .as_str()
-                .unwrap()
-                .starts_with(spec["modelKeyPrefix"].as_str().unwrap())
-        );
-    }
+    assert_eq!(
+        cache_key(address, None, "hello"),
+        cache_key(address, Some("original"), "hello")
+    );
+    assert_ne!(
+        cache_key(address, None, "hello"),
+        cache_key(address, Some("textdetox"), "hello")
+    );
 }
 
 const ONE_SCORE: &str = r#"{"model":"textdetox","scores":{"toxicity":0.9}}"#;
 
 #[tokio::test]
-async fn a_named_models_results_have_keys_of_their_own_and_no_models_are_where_they_were() {
+async fn each_models_results_have_keys_of_their_own_and_no_model_is_the_default_model() {
     let server = Server::start(&[(200, SCORES), (200, ONE_SCORE)]);
     let store = FakeStore::working();
     let detoxify = client(&server).cache(store.clone()).build().unwrap();
     let textdetox = || detoxify_sh::AnalyzeOptions::new().model("textdetox");
 
-    // Each twice: the second is answered by the store.
+    // Each twice: the second is answered by the store. The default model named is no model
+    // named, so it is answered by the store the first time too.
     for _ in 0..2 {
-        assert_eq!(detoxify.analyze("hello").await.unwrap().model, "original");
+        let plain = detoxify.analyze("hello").await.unwrap();
+        let named = detoxify
+            .analyze_with(
+                "hello",
+                detoxify_sh::AnalyzeOptions::new().model("original"),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(plain.model, "original");
+        assert_eq!(named, plain);
         let one = detoxify.analyze_with("hello", textdetox()).await.unwrap();
 
         assert_eq!((one.scores.toxicity, one.scores.insult), (0.9, None));
@@ -277,17 +276,23 @@ async fn a_named_models_results_have_keys_of_their_own_and_no_models_are_where_t
 
     entries.sort();
     // A one-score result is written with the one score, and nothing for the rest.
-    assert_eq!(
-        entries,
-        [
-            (cache_key(&server.url, "hello"), SCORES.to_string(), 21_600),
-            (
-                model_cache_key(&server.url, "textdetox", "hello"),
-                ONE_SCORE.to_string(),
-                21_600
-            ),
-        ]
-    );
+    let mut expected = [
+        (
+            cache_key(&server.url, None, "hello"),
+            SCORES.to_string(),
+            21_600,
+        ),
+        (
+            cache_key(&server.url, Some("textdetox"), "hello"),
+            ONE_SCORE.to_string(),
+            21_600,
+        ),
+    ];
+
+    // Both sorted: a key is a hash of the server's address, which differs on every run, so
+    // which of the two comes first does too.
+    expected.sort();
+    assert_eq!(entries, expected);
     // A client whose own model it is finds the same entry.
     let other = client(&server)
         .model("textdetox")
@@ -314,7 +319,7 @@ async fn a_result_is_written_with_the_scores_it_has_in_the_apis_order() {
     detoxify.analyze("hello").await.unwrap();
     assert_eq!(
         store
-            .value(&model_cache_key(&server.url, "a-later-model", "hello"))
+            .value(&cache_key(&server.url, Some("a-later-model"), "hello"))
             .as_deref(),
         Some(r#"{"model":"a-later-model","scores":{"toxicity":0.9,"insult":0.7}}"#)
     );
@@ -333,7 +338,7 @@ async fn values_any_client_wrote_are_read() {
     let server = Server::start(&[(200, SCORES)]);
 
     for example in spec()["values"].as_array().unwrap() {
-        let key = cache_key(&server.url, "hello");
+        let key = cache_key(&server.url, None, "hello");
         let store = FakeStore::holding(&key, example["value"].as_str().unwrap());
         let detoxify = client(&server).cache(store).build().unwrap();
         let expected: AnalyzeResult = serde_json::from_value(example["result"].clone()).unwrap();
@@ -363,7 +368,7 @@ async fn a_value_that_is_not_a_result_is_a_miss_and_is_replaced() {
     let spec = spec();
     let invalid = strings(&spec["invalidValues"]);
     let server = Server::start(&[(200, SCORES)]);
-    let key = cache_key(&server.url, "hello");
+    let key = cache_key(&server.url, None, "hello");
 
     for (index, value) in invalid.iter().enumerate() {
         let store = FakeStore::holding(&key, value);
@@ -397,7 +402,7 @@ async fn two_clients_share_a_hit_and_the_store_never_holds_the_text() {
     assert_eq!(
         store.entries(),
         [(
-            cache_key(&server.url, text),
+            cache_key(&server.url, None, text),
             SCORES.to_string(),
             spec()["ttlSeconds"].as_u64().unwrap()
         )]
@@ -536,7 +541,7 @@ async fn each_segment_of_a_long_text_has_a_key_of_its_own() {
     assert_eq!(server.count(), 1, "the second segment is the first's text");
     assert_eq!(
         store.entries()[0].0,
-        cache_key(&server.url, &sentence),
+        cache_key(&server.url, None, &sentence),
         "keyed by the segment as it was sent"
     );
 }
@@ -591,7 +596,7 @@ fn the_blocking_client_uses_a_store_too() {
         second.analyze("hello").unwrap()
     );
     assert_eq!(server.count(), 1);
-    assert_eq!(store.entries()[0].0, cache_key(&server.url, "hello"));
+    assert_eq!(store.entries()[0].0, cache_key(&server.url, None, "hello"));
 
     // Used from several threads at once, each driving its own call.
     std::thread::scope(|scope| {
@@ -789,7 +794,7 @@ async fn a_client_keeps_results_through_the_sql_store() {
 
     detoxify.analyze("hello").await.unwrap();
     let sent = recorder.sent.lock().unwrap();
-    let key = format!("'{}'", cache_key(&server.url, "hello"));
+    let key = format!("'{}'", cache_key(&server.url, None, "hello"));
 
     assert_eq!(sent[0].1, [key.clone(), "50".to_string()]);
     assert_eq!(
@@ -865,7 +870,10 @@ async fn the_redis_store_gets_and_sets_with_a_lifetime() {
     detoxify.analyze("hello").await.unwrap();
     assert_eq!(
         redis.commands.lock().unwrap().last().unwrap(),
-        &format!("SET {} {SCORES} EX 21600", cache_key(&server.url, "hello"))
+        &format!(
+            "SET {} {SCORES} EX 21600",
+            cache_key(&server.url, None, "hello")
+        )
     );
 }
 
@@ -906,7 +914,7 @@ async fn a_real_redis_keeps_results() {
     let manager = redis::aio::ConnectionManager::new(redis).await.unwrap();
     let server = Server::start(&[(200, SCORES)]);
     let text = random_text();
-    let key = cache_key(&server.url, &text);
+    let key = cache_key(&server.url, None, &text);
     // Either kind of connection, and a second client that finds what the first kept.
     let (builder, heard) = listening(&server);
     let first = builder
@@ -992,7 +1000,7 @@ where
         };
         let server = Server::start(&[(200, SCORES)]);
         let text = random_text();
-        let key = cache_key(&server.url, &text);
+        let key = cache_key(&server.url, None, &text);
         let (builder, heard) = listening(&server);
         let first = builder.cache(store.clone()).build().unwrap();
         let second = client(&server).cache(store.clone()).build().unwrap();

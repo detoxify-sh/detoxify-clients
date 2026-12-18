@@ -12,7 +12,7 @@ errors, the same retries, the same defaults.
 | PHP                       | [`detoxify-sh/detoxify-sh`](https://packagist.org/packages/detoxify-sh/detoxify-sh)                | `composer require detoxify-sh/detoxify-sh` |
 | Java                      | [`sh.detoxify:detoxify-client`](https://central.sonatype.com/artifact/sh.detoxify/detoxify-client) | Maven or Gradle, see [java/](java/)        |
 | .NET and ASP.NET Core     | [`DetoxifySh`](https://www.nuget.org/packages/DetoxifySh)                                          | `dotnet add package DetoxifySh`            |
-| Go                        | [`detoxify.sh/go`](https://pkg.go.dev/detoxify.sh/go)                                              | `go get detoxify.sh/go`                    |
+| Go                        | [`detoxify.sh/go/v2`](https://pkg.go.dev/detoxify.sh/go/v2)                                        | `go get detoxify.sh/go/v2`                 |
 | Rust                      | [`detoxify-sh`](https://crates.io/crates/detoxify-sh)                                              | `cargo add detoxify-sh`                    |
 | Elixir                    | [`detoxify_sh`](https://hex.pm/packages/detoxify_sh)                                               | in `mix.exs`, see [elixir/](elixir/)       |
 | Swift                     | `DetoxifySh` (SwiftPM, this repository)                                                            | in `Package.swift`, see [swift/](swift/)   |

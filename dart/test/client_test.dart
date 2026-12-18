@@ -263,6 +263,29 @@ void main() {
   });
 
   group('a model', () {
+    test('is read by one rule: toxicity, and whichever others the answer has',
+        () async {
+      _Response original(Map<String, Object?> scores) => (
+            status: 200,
+            body: {'model': 'original', 'scores': scores},
+            headers: const {},
+          );
+      final api = await _Api.start([
+        () => original({'toxicity': 0.4}),
+        () => original({'insult': 0.7}),
+      ]);
+      final client = _client(api, cache: null, maxRetries: 0);
+
+      expect(
+          await client.analyze('hi'),
+          const AnalyzeResult(
+              model: 'original', scores: Scores(toxicity: 0.4)));
+      await expectLater(
+          client.analyze('hi'),
+          throwsA(isA<DetoxifyException>()
+              .having((error) => error.code, 'code', 'unexpected_response')));
+    });
+
     test(
         'is taken for every call, which a call may replace, and refused when it is not a name',
         () async {
@@ -845,7 +868,7 @@ void main() {
     });
 
     test(
-        "keeps each model's answer for a text apart, and no model's apart from them",
+        "keeps each model's answer for a text apart, and no model's with the default's",
         () async {
       late final _Api api;
       api = await _Api.start([
@@ -866,7 +889,6 @@ void main() {
       expect(api.bodies, [
         {'text': 'hi'},
         {'text': 'hi', 'model': 'textdetox'},
-        {'text': 'hi', 'model': 'original'},
         {'text': '9:textdetoxhi'},
       ]);
     });

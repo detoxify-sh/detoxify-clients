@@ -80,7 +80,7 @@ namespace DetoxifySh
     public sealed class DetoxifyClient : IDetoxifyClient, IDisposable
     {
         /// <summary>This library's version, sent in its User-Agent: the one in the repository's VERSION.</summary>
-        public const string Version = "2.0.0";
+        public const string Version = "2.0.1";
 
         /// <summary>
         /// The longest text the API takes in one request, in UTF-16 code units (a string's <c>Length</c>),
@@ -91,15 +91,15 @@ namespace DetoxifySh
         /// <summary>The longest text each model takes. A model that costs more to run takes less at once.</summary>
         public static IReadOnlyDictionary<string, int> MaxTextLengths { get; } = new Dictionary<string, int>(StringComparer.Ordinal)
         {
-            [OriginalModel] = MaxTextLength,
+            [DefaultModel] = MaxTextLength,
             ["unbiased"] = 2_000,
             ["multilingual"] = 12_000,
             ["textdetox"] = 1_500,
             ["granite"] = 12_000,
         };
 
-        // The model whose answer always has its six scores.
-        private const string OriginalModel = "original";
+        // The model the API scores with when a request names none, so the two are one to a cache.
+        internal const string DefaultModel = "original";
 
         // Codes that may succeed if the same call is made again.
         private static readonly HashSet<string> RetriedCodes = new HashSet<string>
@@ -111,10 +111,6 @@ namespace DetoxifySh
         {
             "toxicity", "severe_toxicity", "obscene", "threat", "insult", "identity_attack", "sexual_explicit",
         };
-
-        // How many of ScoreFields, from the first, the default model always answers with;
-        // sexual_explicit is another model's.
-        private const int OriginalScoreFields = 6;
 
         // The longest wait a Retry-After can ask for; a longer one is waited this long.
         private const int MaxRetryAfterSeconds = 60;
@@ -618,8 +614,8 @@ namespace DetoxifySh
             }
         }
 
-        // The API's answer to analyze, checked; null when it is not one. The default model must have
-        // its six scores. Any other must have toxicity. Either has whichever of the rest it sent as numbers.
+        // The API's answer to analyze, checked; null when it is not one. It must have toxicity,
+        // whatever the model, and has whichever of the other scores it sent as numbers.
         internal static AnalyzeResult? ReadResult(JsonElement? json)
         {
             if (json is not JsonElement root
@@ -630,12 +626,11 @@ namespace DetoxifySh
                 return null;
             }
             var name = model.GetString()!;
-            var original = name == OriginalModel;
             var values = new double?[ScoreFields.Length];
             for (var i = 0; i < ScoreFields.Length; i++)
             {
                 if (scores.TryGetProperty(ScoreFields[i], out var value) && value.ValueKind == JsonValueKind.Number) values[i] = value.GetDouble();
-                else if (i == 0 || (original && i < OriginalScoreFields)) return null;
+                else if (i == 0) return null;
             }
             return new AnalyzeResult(name, new Scores(values[0]!.Value, values[1], values[2], values[3], values[4], values[5], values[6]));
         }

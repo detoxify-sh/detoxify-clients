@@ -12,7 +12,7 @@ import (
 	"os"
 	"strings"
 
-	detoxify "detoxify.sh/go"
+	detoxify "detoxify.sh/go/v2"
 )
 
 func main() {

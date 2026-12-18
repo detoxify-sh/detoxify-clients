@@ -16,14 +16,9 @@ module DetoxifySh
   # A store never fails a call: a `get` that raises or is slow is a miss, and a `set` that
   # raises or is slow is dropped (see the client's cache_timeout and on_cache_error).
   module Store
-    KEY_PREFIX = "detoxify:v1:"
-    # The prefix of a key for a request that names a model.
-    MODEL_KEY_PREFIX = "detoxify:v3:"
-    # The model whose answer always has its six scores.
-    ORIGINAL_MODEL = "original"
-    # The six "original" always answers with; `sexual_explicit` is another model's.
-    ORIGINAL_FIELDS = %i[toxicity severe_toxicity obscene threat insult identity_attack].freeze
-    private_constant :ORIGINAL_MODEL, :ORIGINAL_FIELDS
+    KEY_PREFIX = "detoxify:v4:"
+    # The model a request that names none is scored by.
+    DEFAULT_MODEL = "original"
     # How long a client asks a store to keep a result: six hours.
     DEFAULT_TTL_SECONDS = 6 * 60 * 60
     # How long a client waits for one get or one set, in seconds.
@@ -36,17 +31,15 @@ module DetoxifySh
       value.respond_to?(:get) && value.respond_to?(:set)
     end
 
-    # The key a result is kept under: a hash of the address and the text, never the text
-    # itself, so a store holds nothing a person wrote. The same in every Detoxify client, so
-    # clients in different languages share one store.
+    # The key a result is kept under: a hash of the address, the model and the text, never
+    # the text itself, so a store holds nothing a person wrote. The same in every Detoxify
+    # client, so clients in different languages share one store.
     #
-    # With no model named the key is what it was before there were models to name, so results
-    # kept then are still found. A named model has a prefix and a hash of its own.
+    # No model named and the default named are one request to the API, so they are one key.
     def key(base_url, text, model = nil)
       address = base_url.to_s.sub(%r{/+\z}, "")
-      hashed = "#{address}\n".b
-      hashed << model.encode(Encoding::UTF_8).b << "\n".b if model
-      (model ? MODEL_KEY_PREFIX : KEY_PREFIX) + Digest::SHA256.hexdigest(hashed << text.encode(Encoding::UTF_8).b)
+      hashed = "#{address}\n".b << (model || DEFAULT_MODEL).encode(Encoding::UTF_8).b << "\n".b
+      KEY_PREFIX + Digest::SHA256.hexdigest(hashed << text.encode(Encoding::UTF_8).b)
     end
 
     # A result as a store keeps it: the API's own JSON, and nothing else. The scores are the
@@ -65,15 +58,13 @@ module DetoxifySh
       nil
     end
 
-    # The API's answer to analyze, checked; nil when it is not one. The default model must
-    # have its six scores. Any other must have `toxicity`. Either has whichever of the rest
-    # it sent as numbers.
+    # The API's answer to analyze, checked; nil when it is not one. It must have `toxicity`,
+    # whatever the model, and has whichever of the other scores it sent as numbers.
     def read_result(data)
       return nil unless data.is_a?(Hash) && data["model"].is_a?(String) && data["scores"].is_a?(Hash)
 
       values = SCORE_FIELDS.to_h { |field| [field, data["scores"][field.to_s]] }.select { |_, value| value.is_a?(Numeric) }
       return nil unless values.key?(:toxicity)
-      return nil if data["model"] == ORIGINAL_MODEL && !ORIGINAL_FIELDS.all? { |field| values.key?(field) }
 
       # The model's name is frozen too, so a cached result cannot be changed by whoever reads it.
       AnalyzeResult.new(model: data["model"].freeze, scores: Scores.new(**values.transform_values(&:to_f)))

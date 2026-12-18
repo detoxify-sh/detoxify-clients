@@ -68,7 +68,7 @@ import java.util.function.Supplier;
  */
 public final class Detoxify {
   /** This library's version, sent in its User-Agent: the one in the repository's VERSION. */
-  public static final String VERSION = "2.0.0";
+  public static final String VERSION = "2.0.1";
 
   public static final String DEFAULT_BASE_URL = "https://api.detoxify.sh";
 
@@ -99,8 +99,8 @@ public final class Detoxify {
     return length == null ? MAX_TEXT_LENGTH : length;
   }
 
-  /** The model whose answer always has its six scores. */
-  private static final String ORIGINAL_MODEL = "original";
+  /** The model the API scores with when a request names none, so the two are one to a cache. */
+  static final String DEFAULT_MODEL = "original";
 
   /** Codes that may succeed if the same call is made again. */
   private static final Set<String> RETRIED_CODES =
@@ -122,12 +122,6 @@ public final class Detoxify {
     "identity_attack",
     "sexual_explicit"
   };
-
-  /**
-   * How many of SCORE_FIELDS, from the first, the default model always answers with; {@code
-   * sexual_explicit} is another model's.
-   */
-  private static final int ORIGINAL_SCORE_FIELDS = 6;
 
   /** The runtime, for the User-Agent. Android's java.version says nothing ("0"). */
   private static final String RUNTIME =
@@ -572,11 +566,14 @@ public final class Detoxify {
   }
 
   /**
-   * The memory cache's key: one model's result for a text is never another's, nor no model's.
-   * The model's length comes first so that no text can be mistaken for a model and a text.
+   * The memory cache's key: one model's result for a text is never another's, and no model is
+   * the default model named. The model's length comes first so that no text can be mistaken for
+   * a model and a text.
    */
   static String memoryKey(String text, String model) {
-    return model == null ? "-" + text : model.length() + ":" + model + text;
+    String named = model == null ? DEFAULT_MODEL : model;
+
+    return named.length() + ":" + named + text;
   }
 
   /** A model's name as given, or null for none; an empty one is a mistake in the setup. */
@@ -844,9 +841,8 @@ public final class Detoxify {
   }
 
   /**
-   * The API's answer to analyze, checked; null when it is not one. The default model must have
-   * its six scores. Any other must have toxicity. Either has whichever of the rest it sent as
-   * numbers.
+   * The API's answer to analyze, checked; null when it is not one. It must have toxicity,
+   * whatever the model, and has whichever of the other scores it sent as numbers.
    */
   static AnalyzeResult readResult(Object json) {
     if (!(json instanceof Map)) return null;
@@ -855,14 +851,13 @@ public final class Detoxify {
     Object scores = fields.get("scores");
 
     if (!(model instanceof String) || !(scores instanceof Map)) return null;
-    boolean original = ORIGINAL_MODEL.equals(model);
     Double[] values = new Double[SCORE_FIELDS.length];
 
     for (int i = 0; i < SCORE_FIELDS.length; i++) {
       Object value = ((Map<?, ?>) scores).get(SCORE_FIELDS[i]);
 
       if (value instanceof Double) values[i] = (Double) value;
-      else if (i == 0 || (original && i < ORIGINAL_SCORE_FIELDS)) return null;
+      else if (i == 0) return null;
     }
     return new AnalyzeResult(
         (String) model,

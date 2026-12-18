@@ -78,7 +78,7 @@ public sealed class CacheTests
     }
 
     [Fact]
-    public async Task KeepsEachModelsAnswerForATextApartAndNoModelsApartFromThem()
+    public async Task KeepsEachModelsAnswerForATextApartAndNoModelsWithTheDefaults()
     {
         var handler = new Models();
         var client = new DetoxifyClient(new HttpClient(handler), new DetoxifyOptions { ApiKey = null });
@@ -89,18 +89,20 @@ public sealed class CacheTests
             var one = await client.AnalyzeAsync("hi", new AnalyzeOptions { Model = "textdetox" });
             Assert.Equal(new Scores(0.9), one.Scores);
             Assert.Null(one.Scores.Insult);
+            // The default model named is no model named: answered from memory both times.
             Assert.NotNull((await client.AnalyzeAsync("hi", new AnalyzeOptions { Model = "original" })).Scores.IdentityAttack);
         }
         // A text that looks like a model and a text is still only a text.
         await client.AnalyzeAsync("9:textdetoxhi");
+        await client.AnalyzeAsync("8:originalhi");
 
         Assert.Equal(
             new[]
             {
                 "{\"text\":\"hi\"}",
                 "{\"text\":\"hi\",\"model\":\"textdetox\"}",
-                "{\"text\":\"hi\",\"model\":\"original\"}",
                 "{\"text\":\"9:textdetoxhi\"}",
+                "{\"text\":\"8:originalhi\"}",
             },
             handler.Bodies);
     }

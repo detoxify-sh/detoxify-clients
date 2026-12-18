@@ -14,7 +14,7 @@ or in `pubspec.yaml`:
 
 ```yaml
 dependencies:
-  detoxify_sh: ^2.0.0
+  detoxify_sh: ^2.0.1
 ```
 
 ## In an app
@@ -42,8 +42,10 @@ Future<bool> shouldHold(String comment) async {
 
 `scores` has six probabilities from 0 to 1: `toxicity`, `severeToxicity`, `obscene`, `threat`,
 `insult` and `identityAttack`. Your application chooses the thresholds. `result.toJson()` gives
-them under the API's own names (`severe_toxicity`, `identity_attack`). Another model may return
-only `toxicity`, or a seventh score: see [Choosing a model](#choosing-a-model).
+them under the API's own names (`severe_toxicity`, `identity_attack`). Only `toxicity` is
+certain to be there: each of the others is `null` when the answer does not have it. Another
+model may return only `toxicity`, or a seventh score: see
+[Choosing a model](#choosing-a-model).
 
 On your server, in a route only your signed-in users can reach:
 
@@ -258,8 +260,8 @@ final result = await detoxify.analyze('Ты замечательный чело�
 final other = await detoxify.analyze('You are a wonderful person', model: 'original');
 ```
 
-`textdetox` reads many languages and returns only `toxicity`. The other five scores are then
-`null` (and have no entry in `toJson()`), so read them as nullable:
+`textdetox` reads many languages and returns only `toxicity`. A score the answer does not have
+is `null` (and has no entry in `toJson()`), whatever the model, so read the others as nullable:
 
 ```dart
 print(result.scores.toxicity); // always there
@@ -460,8 +462,9 @@ it needs the space.
 
 What a store holds:
 
-- **The key is a hash, never the text**: `detoxify:v1:` and the SHA-256 of the API's address and
-  the text. The value is the scores as JSON.
+- **The key is a hash, never the text**: `detoxify:v4:` and the SHA-256 of the API's address,
+  the model's name and the text. A call that names no model has the key of one that names
+  `original`. The value is the scores as JSON.
 - **Every Detoxify client uses the same keys and values**, so services in different languages
   share one store. Other clients, such as the one for Node.js, come with stores for Redis,
   PostgreSQL, MariaDB, MySQL and SQLite. To share a table with them from Dart, send the same

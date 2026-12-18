@@ -108,6 +108,7 @@ final class StubProtocol: URLProtocol, @unchecked Sendable {
         var url: URL
         var headers: [String: String]
         var body: Data
+        var timeoutInterval: TimeInterval = 0
     }
 
     typealias Handler =
@@ -132,7 +133,8 @@ final class StubProtocol: URLProtocol, @unchecked Sendable {
     override func startLoading() {
         let url = request.url!
         let request = Seen(
-            url: url, headers: request.allHTTPHeaderFields ?? [:], body: Self.body(of: request))
+            url: url, headers: request.allHTTPHeaderFields ?? [:], body: Self.body(of: request),
+            timeoutInterval: request.timeoutInterval)
         let host = url.host ?? ""
         Self.seen.withValue { $0[host, default: []].append(request) }
         do {

@@ -35,6 +35,28 @@ private func ok(_: StubProtocol.Seen) -> (status: Int, headers: [String: String]
 }
 
 @Suite struct ClientTests {
+    // The client's own timer bounds an attempt. URLSession's is only behind it, and off
+    // Apple's platforms it is counted in whole seconds, rounding down: 200 milliseconds
+    // would be none, and the attempt would fail before it was sent.
+    @Test func givesTheSessionAWholeSecondTimeoutLaterThanItsOwn() async throws {
+        for (name, timeout, backstop) in [
+            ("short", Duration.milliseconds(200), 2.0), ("uneven", .milliseconds(1500), 3.0),
+            ("whole", .seconds(30), 31.0),
+        ] {
+            let host = "timeout-\(name).test"
+            let client = DetoxifyClient(
+                apiKey: nil, baseURL: URL(string: "https://\(host)")!, timeout: timeout,
+                session: StubProtocol.session(host: host, ok))
+
+            // With other tests running, an attempt given 200 milliseconds may run out of
+            // them and be made again: every attempt carries the same timeout.
+            _ = try? await client.analyze("hi")
+            let seen = StubProtocol.requests(host: host).map(\.timeoutInterval)
+
+            #expect(!seen.isEmpty && seen.allSatisfy { $0 == backstop }, "\(name): \(seen)")
+        }
+    }
+
     @Test func callsTheGivenBaseURLWithoutADoubledSlash() async throws {
         #expect(DetoxifyClient.defaultBaseURL.absoluteString == "https://api.detoxify.sh")
         let client = DetoxifyClient(

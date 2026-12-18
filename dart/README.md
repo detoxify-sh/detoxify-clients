@@ -14,7 +14,7 @@ or in `pubspec.yaml`:
 
 ```yaml
 dependencies:
-  detoxify_sh: ^2.0.1
+  detoxify_sh: ^2.0.2
 ```
 
 ## In an app

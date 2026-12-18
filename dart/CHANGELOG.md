@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.0.2
+
+- Released with every other client at one version, 2.0.2.
+
 ## 2.0.1
 
 - Released with every other client at one version, 2.0.1.

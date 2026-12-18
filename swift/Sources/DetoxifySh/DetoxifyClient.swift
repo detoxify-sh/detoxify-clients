@@ -639,8 +639,11 @@ public final class DetoxifyClient: Sendable {
         request.httpMethod = "POST"
         request.httpBody = body
         // A backstop only: URLSession's own timeout is reset by every byte that arrives, so
-        // the race below is what bounds the whole attempt.
-        request.timeoutInterval = timeout.timeInterval
+        // the race below is what bounds the whole attempt. It is whole seconds, and later
+        // than the race: off Apple's platforms URLSession counts its timeout in whole
+        // seconds, rounding down, so one of less than a second failed the attempt at once,
+        // before the request had been sent.
+        request.timeoutInterval = timeout.timeInterval.rounded(.up) + 1
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")

@@ -71,8 +71,8 @@ private func units(_ segments: [String]) -> [[UInt16]] { segments.map { Array($0
 
 @Suite struct LongTextTests {
     private static let long =
-        String(repeating: "First part. ", count: 1_500)
-        + String(repeating: "Second part. ", count: 1_000)
+        String(repeating: "First part. ", count: 900)
+        + String(repeating: "Second part. ", count: 600)
 
     private static func scores(_ toxicity: Double, _ insult: Double) -> Scores {
         Scores(

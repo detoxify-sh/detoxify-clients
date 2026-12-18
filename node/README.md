@@ -20,7 +20,8 @@ if (scores.toxicity > 0.8) {
 ```
 
 `scores` has six probabilities from 0 to 1: `toxicity`, `severe_toxicity`, `obscene`, `threat`,
-`insult` and `identity_attack`. Your application chooses the thresholds.
+`insult` and `identity_attack`. Your application chooses the thresholds. (Another model may
+return fewer: see Models.)
 
 With CommonJS: `const { Detoxify } = require("detoxify-sh");`.
 
@@ -30,6 +31,7 @@ With CommonJS: `const { Detoxify } = require("detoxify-sh");`.
 new Detoxify({
   mode: "server", // or "client"; see In a browser or an app
   apiKey: "dtx_…", // default: process.env.DETOXIFY_API_KEY; null calls without a key
+  model: "textdetox", // default: none, the API's own default; see Models
   baseUrl: "https://api.detoxify.sh", // the default
   timeoutMs: 30_000, // per attempt
   maxRetries: 2,
@@ -120,10 +122,44 @@ A publishable key cannot be revoked alone. Deleting the API key that minted them
 them within five minutes. The console's Usage page lists each publishable key, what it used and
 how often it was refused.
 
+## Models
+
+With no model named, the API scores with its default, `original`: English, six scores. Name
+another for every call, or for one:
+
+```js
+const detoxify = new Detoxify({ model: "textdetox" });
+
+const { scores } = await detoxify.analyze("Ты замечательный человек");
+const other = await detoxify.analyze("You are wonderful", { model: "original" });
+```
+
+`textdetox` reads many languages and returns one score, `toxicity`. The other five are absent
+from its result (`scores.insult` is `undefined`), so check a score is there before comparing it,
+unless you only ever use one model. It needs an account on a paid plan: without one the call
+throws a `PermissionDeniedError` with the code `model_not_allowed` and a `helpUrl`. It costs
+more units than the default for the same text, and takes up to 1,500 characters in one request
+(`MAX_TEXT_LENGTHS`), which the client splits a longer text at.
+
+`unbiased` is English, like the default, and fairer to text that names an identity (a
+religion, a race, a sexuality). It returns the six scores and a seventh,
+`scores.sexual_explicit`, which no other model has. It needs no paid plan and costs the same
+units, and takes up to 2,000 characters in one request.
+
+`multilingual` returns the same seven scores for text in English, French, Spanish, Italian,
+Portuguese, Turkish or Russian. It needs no paid plan and costs the same units, and takes up
+to 12,000 characters in one request.
+
+`granite` is English and returns one score, `toxicity`, like `textdetox`. It is a small model
+and the quickest to answer. It needs no paid plan and costs the same units, and takes up to
+12,000 characters in one request.
+
+Results are cached for each model apart.
+
 ## Long texts
 
-The API takes up to 20,000 characters in one request (`MAX_TEXT_LENGTH`, counted as JavaScript
-counts a string's `length`). A longer text is sent as several requests, one after another, each
+The API takes up to 12,000 characters in one request (`MAX_TEXT_LENGTH`, counted as JavaScript
+counts a string's `length`; a model may take fewer, see Models). A longer text is sent as several requests, one after another, each
 cut after a sentence where one ends in reach, otherwise after a word.
 
 - `analyze(text)` returns one result: for each score, the highest among the segments. A text is as
@@ -154,16 +190,16 @@ Everything the client throws is a `DetoxifyError`, with:
 
 Catch a subclass to handle one kind of problem:
 
-| Class                     | When                                                                    |
-| ------------------------- | ----------------------------------------------------------------------- |
-| `InvalidRequestError`     | The text is empty or too long (`invalid_request`, `payload_too_large`). |
-| `AuthenticationError`     | The key was not accepted, or a publishable key has expired.             |
-| `PermissionDeniedError`   | A publishable key used from an origin or device it is not locked to.    |
-| `QuotaExceededError`      | The month, the anonymous day or a publishable key's units are used up.  |
-| `AccountSuspendedError`   | Unpaid usage must be paid first. See `helpUrl`.                         |
-| `RateLimitError`          | Too many requests in a short time.                                      |
-| `ServiceUnavailableError` | The service could not answer right now.                                 |
-| `NetworkError`            | The API could not be reached, or did not answer in time.                |
+| Class                     | When                                                                         |
+| ------------------------- | ---------------------------------------------------------------------------- |
+| `InvalidRequestError`     | The text is empty or too long (`invalid_request`, `payload_too_large`).      |
+| `AuthenticationError`     | The key was not accepted, or a publishable key has expired.                  |
+| `PermissionDeniedError`   | A publishable key used where it is not locked to, or a model the plan lacks. |
+| `QuotaExceededError`      | The month, the anonymous day or a publishable key's units are used up.       |
+| `AccountSuspendedError`   | Unpaid usage must be paid first. See `helpUrl`.                              |
+| `RateLimitError`          | Too many requests in a short time.                                           |
+| `ServiceUnavailableError` | The service could not answer right now.                                      |
+| `NetworkError`            | The API could not be reached, or did not answer in time.                     |
 
 ```js
 import { QuotaExceededError } from "detoxify-sh";
@@ -199,7 +235,7 @@ used go first), each for `maxAgeMs` after it was fetched, however often it is re
 null` keeps results until they are pushed out. Errors are never kept.
 
 The cache belongs to the client, so keep one client and reuse it. A request's text can be up
-to 20,000 characters, so at the default size the cache holds a few tens of megabytes at most. Turn it off with
+to 12,000 characters, so at the default size the cache holds a few tens of megabytes at most. Turn it off with
 `cache: false` (or `null`, or `maxSize: 0`).
 
 ### A shared cache: Redis, PostgreSQL, MariaDB and others

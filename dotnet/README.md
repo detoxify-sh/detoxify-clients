@@ -41,7 +41,8 @@ var result = await detoxify.AnalyzeAsync("You are a wonderful person");
 Keep one client for the life of the app rather than one per call.
 
 `result.Scores` has six probabilities from 0 to 1: `Toxicity`, `SevereToxicity`, `Obscene`,
-`Threat`, `Insult` and `IdentityAttack`. Your application chooses the thresholds.
+`Threat`, `Insult` and `IdentityAttack`. Your application chooses the thresholds. `Toxicity` is
+a `double`; the other five are `double?`, because another model may not return them (see Models).
 
 ## Configuration
 
@@ -51,6 +52,7 @@ Keep one client for the life of the app rather than one per call.
   `Server` otherwise; see In an app.
 - `ApiKey`: `DETOXIFY_API_KEY` until it is set; null calls without a key. Server mode only.
 - `PublishableKey`, `PublishableKeyProvider`, `DeviceKey`: client mode only; see In an app.
+- `Model`: the model for every call; null (the default) is the API's default model. See Models.
 - `BaseUrl`: defaults to `https://api.detoxify.sh`.
 - `Timeout`: per attempt, default 30 seconds (`"00:00:30"` in configuration).
 - `MaxRetries`: default 2.
@@ -147,14 +149,52 @@ A publishable key cannot be revoked alone. Deleting the API key that minted them
 them within five minutes. The console's Usage page lists each publishable key, what it used and
 how often it was refused.
 
+## Models
+
+With no model named, the API scores with its default model, `original`, which returns all six
+scores. Name another for every call with the `Model` option, or for one call with
+`AnalyzeOptions`, which wins over the client's:
+
+```csharp
+services.AddDetoxify(options => options.Model = "textdetox");
+
+// Or for one call:
+var result = await detoxify.AnalyzeAsync("Ты замечательный человек", new AnalyzeOptions { Model = "textdetox" });
+
+if (result.Scores.Toxicity > 0.8) { /* ... */ }
+var insult = result.Scores.Insult; // null: this model does not return it
+```
+
+`AnalyzeSegmentsAsync` takes the same options.
+
+`textdetox` reads many languages and returns only `Toxicity`: the other five scores are null.
+It needs a paid plan (otherwise a `PermissionDeniedException` with the code `model_not_allowed`,
+and where to subscribe in `HelpUrl`) and costs more units for a request. Its longest text is 1,500
+characters; the client splits longer ones (see Long texts). Results are cached for each model
+separately.
+
+`unbiased` is English, like the default, and fairer to text that names an identity (a religion,
+a race, a sexuality). It returns the six scores and a seventh, `Scores.SexualExplicit`, which no
+other model has and which is null from them. It needs no paid plan and costs the same units, and
+its longest text is 2,000 characters.
+
+`multilingual` returns the same seven scores for text in English, French, Spanish, Italian,
+Portuguese, Turkish or Russian. It needs no paid plan and costs the same units, and takes up
+to 12,000 characters in one request.
+
+`granite` is English and returns one score, `toxicity`, like `textdetox`. It is a small model
+and the quickest to answer. It needs no paid plan and costs the same units, and takes up to
+12,000 characters in one request.
+
 ## Long texts
 
-The API takes up to 20,000 characters in one request (`DetoxifyClient.MaxTextLength`, counted as
-.NET counts a string's `Length`). A longer text is sent as several requests, one after another,
+The API takes up to 12,000 characters in one request (`DetoxifyClient.MaxTextLength`, counted as
+.NET counts a string's `Length`), or the model's own limit when you name one
+(`DetoxifyClient.MaxTextLengths`). A longer text is sent as several requests, one after another,
 each cut after a sentence where one ends in reach, otherwise after a word.
 
-- `AnalyzeAsync(text)` returns one result: for each score, the highest among the segments. A text
-  is as toxic as its worst part.
+- `AnalyzeAsync(text)` returns one result: for each score the model returns, the highest among
+  the segments. A text is as toxic as its worst part.
 - `AnalyzeSegmentsAsync(text)` returns a list with one result for each segment, in order. It is
   always a list, of one result for a text that fits in one request.
 
@@ -182,16 +222,16 @@ Everything the client throws is a `DetoxifyException`, with:
 
 Catch a subclass to handle one kind of problem:
 
-| Class                         | When                                                                    |
-| ----------------------------- | ----------------------------------------------------------------------- |
-| `InvalidRequestException`     | The text is empty or too long (`invalid_request`, `payload_too_large`). |
-| `AuthenticationException`     | The key was not accepted, or a publishable key has expired.             |
-| `PermissionDeniedException`   | A publishable key used from an origin or device it is not locked to.    |
-| `QuotaExceededException`      | The month, the anonymous day or a publishable key's units are used up.  |
-| `AccountSuspendedException`   | Unpaid usage must be paid first. See `HelpUrl`.                         |
-| `RateLimitException`          | Too many requests in a short time.                                      |
-| `ServiceUnavailableException` | The service could not answer right now.                                 |
-| `NetworkException`            | The API could not be reached, or did not answer in time.                |
+| Class                         | When                                                                                                                             |
+| ----------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| `InvalidRequestException`     | The text is empty or too long (`invalid_request`, `payload_too_large`).                                                          |
+| `AuthenticationException`     | The key was not accepted, or a publishable key has expired.                                                                      |
+| `PermissionDeniedException`   | A publishable key used from an origin or device it is not locked to, or a model the plan does not include (`model_not_allowed`). |
+| `QuotaExceededException`      | The month, the anonymous day or a publishable key's units are used up.                                                           |
+| `AccountSuspendedException`   | Unpaid usage must be paid first. See `HelpUrl`.                                                                                  |
+| `RateLimitException`          | Too many requests in a short time.                                                                                               |
+| `ServiceUnavailableException` | The service could not answer right now.                                                                                          |
+| `NetworkException`            | The API could not be reached, or did not answer in time.                                                                         |
 
 ## Retries
 
@@ -225,7 +265,7 @@ services.AddDetoxify(options => options.Cache = new DetoxifyCacheOptions
 
 With `AddDetoxify`, every client the container makes shares one cache, a singleton
 `DetoxifyResultCache`. A client made with `new` has its own, so keep that client for the life of
-the app. The cache is safe to share between threads. A request's text can be up to 20,000 characters, so
+the app. The cache is safe to share between threads. A request's text can be up to 12,000 characters, so
 at the default size the cache holds a few tens of megabytes at most.
 
 ## A shared cache: Redis, PostgreSQL, MariaDB and others

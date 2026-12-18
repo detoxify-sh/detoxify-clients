@@ -1,5 +1,18 @@
 # Changelog
 
+## 2.0.0
+
+- Released with every other client at one version, 2.0.0.
+- `Scores.sexualExplicit`: a seventh score, from the models that have it (`unbiased`).
+- A named model's results are kept in a cache store under a new key prefix,
+  `detoxify:v3:`, so they are not shared with a client older than this one.
+
+## 1.3.0
+
+- Released with every other client at one version, 1.3.0.
+- A model can be named for the client and for one call. A model other than the default
+  may return only `toxicity`, so the other five scores are now nullable.
+
 ## 1.2.0
 
 - Released with every other client at one version, 1.2.0.

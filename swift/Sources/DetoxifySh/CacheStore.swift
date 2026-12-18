@@ -50,23 +50,27 @@ public struct CacheTimeoutError: Error, Sendable, Hashable, CustomStringConverti
 }
 
 extension DetoxifyClient {
-    /// What every key in a store starts with. The version is in it, so a later format never
-    /// reads as this one.
+    /// What every key in a store starts with, for a request that names no model. The version
+    /// is in it, so a later format never reads as this one.
     public static let cacheKeyPrefix = "detoxify:v1:"
+    /// What a key starts with for a request that names a model.
+    public static let modelCacheKeyPrefix = "detoxify:v3:"
     /// How long a result is kept in a store, in seconds: six hours from when it was fetched.
     public static let cacheTTLSeconds = 6 * 60 * 60
     /// How long one read or write of a store may take, unless the client is told otherwise.
     public static let defaultCacheTimeout = Duration.milliseconds(250)
 
-    /// The key a result is kept under: a hash of the address and the text, never the text
-    /// itself, so a store holds nothing a person wrote. The same in every Detoxify client, so
-    /// clients in different languages share one store.
-    public static func cacheKey(baseURL: URL, text: String) -> String {
+    /// The key a result is kept under: a hash of the address, the model if one is named, and
+    /// the text, never the text itself, so a store holds nothing a person wrote. The same in
+    /// every Detoxify client, so clients in different languages share one store.
+    public static func cacheKey(baseURL: URL, text: String, model: String? = nil) -> String {
         var base = baseURL.absoluteString
         while base.hasSuffix("/") { base.removeLast() }
-        let digest = sha256(Data("\(base)\n\(text)".utf8))
-        return cacheKeyPrefix
-            + digest.map { byte in
+        // With no model named the key is what it was before there were models to name, so
+        // results kept then are still found. A named model has a prefix and a hash of its own.
+        let hashed = model.map { "\(base)\n\($0)\n\(text)" } ?? "\(base)\n\(text)"
+        return (model == nil ? cacheKeyPrefix : modelCacheKeyPrefix)
+            + sha256(Data(hashed.utf8)).map { byte in
                 let hex = String(byte, radix: 16)
                 return hex.count == 1 ? "0" + hex : hex
             }.joined()
@@ -75,9 +79,16 @@ extension DetoxifyClient {
     /// A result as a store keeps it: the API's own JSON, and nothing else.
     static func encodeCached(_ result: AnalyzeResult) throws -> String {
         let encoder = JSONEncoder()
-        // Only so that the same result is always the same string.
-        encoder.outputFormatting = [.sortedKeys]
-        return String(decoding: try encoder.encode(result), as: UTF8.self)
+        encoder.outputFormatting = [.withoutEscapingSlashes]
+        func json(_ value: some Encodable) throws -> String {
+            String(decoding: try encoder.encode(value), as: UTF8.self)
+        }
+        // Written by hand, because an encoder has no say in the order of an object's keys:
+        // the scores the result has, in the API's order.
+        let scores = try result.scores.inOrder.compactMap { name, score in
+            try score.map { "\(try json(name)):\(try json($0))" }
+        }
+        return "{\"model\":\(try json(result.model)),\"scores\":{\(scores.joined(separator: ","))}}"
     }
 
     /// What a store answered, as a result, read as a response from the API is; nil for
@@ -140,6 +151,7 @@ extension DetoxifyClient {
     /// The other parameters are as in the initializer without a key.
     public convenience init(
         mode: Mode = .platformDefault,
+        model: String? = nil,
         baseURL: URL = DetoxifyClient.defaultBaseURL,
         timeout: Duration = .seconds(30),
         maxRetries: Int = 2,
@@ -150,7 +162,7 @@ extension DetoxifyClient {
         session: URLSession = .shared
     ) {
         self.init(
-            mode: mode, apiKey: .environment, baseURL: baseURL, timeout: timeout,
+            mode: mode, apiKey: .environment, model: model, baseURL: baseURL, timeout: timeout,
             maxRetries: maxRetries, cache: nil, store: cache, cacheTimeout: cacheTimeout,
             onCacheError: onCacheError, splitLongTexts: splitLongTexts, session: session,
             sleep: { try await Task.sleep(for: $0) }, now: monotonicNow)
@@ -162,6 +174,7 @@ extension DetoxifyClient {
     public convenience init(
         mode: Mode = .platformDefault,
         apiKey: String?,
+        model: String? = nil,
         baseURL: URL = DetoxifyClient.defaultBaseURL,
         timeout: Duration = .seconds(30),
         maxRetries: Int = 2,
@@ -172,7 +185,7 @@ extension DetoxifyClient {
         session: URLSession = .shared
     ) {
         self.init(
-            mode: mode, apiKey: .given(apiKey), baseURL: baseURL, timeout: timeout,
+            mode: mode, apiKey: .given(apiKey), model: model, baseURL: baseURL, timeout: timeout,
             maxRetries: maxRetries, cache: nil, store: cache, cacheTimeout: cacheTimeout,
             onCacheError: onCacheError, splitLongTexts: splitLongTexts, session: session,
             sleep: { try await Task.sleep(for: $0) }, now: monotonicNow)
@@ -185,6 +198,7 @@ extension DetoxifyClient {
         mode: Mode = .client,
         publishableKey: String,
         deviceKey: DeviceKey? = nil,
+        model: String? = nil,
         baseURL: URL = DetoxifyClient.defaultBaseURL,
         timeout: Duration = .seconds(30),
         maxRetries: Int = 2,
@@ -196,7 +210,8 @@ extension DetoxifyClient {
     ) {
         self.init(
             mode: mode, apiKey: .environment, publishableKey: publishableKey,
-            deviceKey: deviceKey, baseURL: baseURL, timeout: timeout, maxRetries: maxRetries,
+            deviceKey: deviceKey, model: model, baseURL: baseURL, timeout: timeout,
+            maxRetries: maxRetries,
             cache: nil, store: cache, cacheTimeout: cacheTimeout, onCacheError: onCacheError,
             splitLongTexts: splitLongTexts, session: session,
             sleep: { try await Task.sleep(for: $0) }, now: monotonicNow)
@@ -209,6 +224,7 @@ extension DetoxifyClient {
         mode: Mode = .client,
         publishableKey: @escaping PublishableKeyProvider,
         deviceKey: DeviceKey? = nil,
+        model: String? = nil,
         baseURL: URL = DetoxifyClient.defaultBaseURL,
         timeout: Duration = .seconds(30),
         maxRetries: Int = 2,
@@ -220,7 +236,8 @@ extension DetoxifyClient {
     ) {
         self.init(
             mode: mode, apiKey: .environment, publishableKeyProvider: publishableKey,
-            deviceKey: deviceKey, baseURL: baseURL, timeout: timeout, maxRetries: maxRetries,
+            deviceKey: deviceKey, model: model, baseURL: baseURL, timeout: timeout,
+            maxRetries: maxRetries,
             cache: nil, store: cache, cacheTimeout: cacheTimeout, onCacheError: onCacheError,
             splitLongTexts: splitLongTexts, session: session,
             sleep: { try await Task.sleep(for: $0) }, now: monotonicNow)
@@ -235,6 +252,7 @@ extension DetoxifyClient {
             mode: Mode = .client,
             publishableKey: @escaping DevicePublishableKeyProvider,
             deviceKey: DeviceKey? = nil,
+            model: String? = nil,
             baseURL: URL = DetoxifyClient.defaultBaseURL,
             timeout: Duration = .seconds(30),
             maxRetries: Int = 2,
@@ -248,7 +266,8 @@ extension DetoxifyClient {
             self.init(
                 mode: mode, apiKey: .environment,
                 publishableKeyProvider: { try await publishableKey(device) }, deviceKey: device,
-                baseURL: baseURL, timeout: timeout, maxRetries: maxRetries, cache: nil,
+                model: model, baseURL: baseURL, timeout: timeout, maxRetries: maxRetries,
+                cache: nil,
                 store: cache, cacheTimeout: cacheTimeout, onCacheError: onCacheError,
                 splitLongTexts: splitLongTexts, session: session,
                 sleep: { try await Task.sleep(for: $0) }, now: monotonicNow)

@@ -13,19 +13,23 @@ try
 {
     var result = await detoxify.AnalyzeAsync(Environment.GetEnvironmentVariable("DETOXIFY_TEXT") ?? "hello");
     var s = result.Scores;
+    // A model may return only toxicity: the scores it does not return are null, and left out here.
+    var scores = new Dictionary<string, double> { ["toxicity"] = s.Toxicity };
+    void Add(string name, double? score)
+    {
+        if (score is double value) scores[name] = value;
+    }
+    Add("severe_toxicity", s.SevereToxicity);
+    Add("obscene", s.Obscene);
+    Add("threat", s.Threat);
+    Add("insult", s.Insult);
+    Add("identity_attack", s.IdentityAttack);
+    Add("sexual_explicit", s.SexualExplicit);
     Console.WriteLine(JsonSerializer.Serialize(new
     {
         ok = true,
         model = result.Model,
-        scores = new Dictionary<string, double>
-        {
-            ["toxicity"] = s.Toxicity,
-            ["severe_toxicity"] = s.SevereToxicity,
-            ["obscene"] = s.Obscene,
-            ["threat"] = s.Threat,
-            ["insult"] = s.Insult,
-            ["identity_attack"] = s.IdentityAttack,
-        },
+        scores,
     }));
 }
 catch (DetoxifyException e)

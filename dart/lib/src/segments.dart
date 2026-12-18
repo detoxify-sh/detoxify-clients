@@ -1,5 +1,18 @@
-/// The longest text the API takes in one request, in UTF-16 code units (a `String`'s `length`).
-const maxTextLength = 20000;
+/// The longest text the API takes in one request, in UTF-16 code units (a `String`'s `length`),
+/// when no model is named.
+const maxTextLength = 12000;
+
+/// The longest text each model takes. A model that costs more to run takes less at once.
+const maxTextLengths = <String, int>{
+  'original': maxTextLength,
+  'unbiased': 2000,
+  'multilingual': 12000,
+  'textdetox': 1500,
+  'granite': 12000,
+};
+
+/// Where a text for this model is split: its own limit, or the default's for one unknown here.
+int maxTextLengthOf(String? model) => maxTextLengths[model] ?? maxTextLength;
 
 const _space = 0x20;
 const _tab = 0x09;

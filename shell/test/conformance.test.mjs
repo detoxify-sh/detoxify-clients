@@ -7,6 +7,8 @@
  *
  * Where a case gives the client a function that returns publishable keys, the script is
  * given a key command: a small script that prints the next key and counts its own runs.
+ * A client's model is the script's variable (DETOXIFY_MODEL) and a call's model its option
+ * (--model), which is how the two are told apart on a command line.
  * The script cannot sign a device's proofs, so the cases that require them are skipped.
  */
 import assert from "node:assert/strict";
@@ -40,6 +42,18 @@ after(async () => {
 
 test("the script carries the API's longest text", () => {
   assert.equal(Number(/^MAX_TEXT_LENGTH=(\d+)$/m.exec(scriptSource)?.[1]), CASES.maxTextLength);
+});
+
+test("the script carries each model's longest text", () => {
+  const table = /^MAX_TEXT_LENGTHS="([^"]*)"$/m.exec(scriptSource)?.[1] ?? "";
+  const carried = Object.fromEntries(
+    table
+      .split(" ")
+      .filter(Boolean)
+      .map((pair) => [pair.split("=")[0], Number(pair.split("=")[1])]),
+  );
+
+  assert.deepEqual(carried, CASES.maxTextLengths);
 });
 
 /** What this client lacks of the things a case may require. */
@@ -98,6 +112,7 @@ async function play(machine, shell, entry) {
   if (client.maxRetries !== undefined) args.push("--retries", String(client.maxRetries));
   if (client.timeoutMs !== undefined) args.push("--timeout", String(client.timeoutMs / 1000));
   if (client.splitLongTexts === false) args.push("--no-split");
+  if (entry.call?.model !== undefined) args.push("--model", entry.call.model);
   if (entry.method === "analyzeSegments") args.push("--segments");
   if (minting) args.push(...mintOptions(entry.params));
 
@@ -106,7 +121,10 @@ async function play(machine, shell, entry) {
   const ran = await machine.run(shell, {
     args: minting ? args : short ? [...args, "--", text] : args,
     stdin: minting || short ? undefined : text,
-    env: entry.env ?? {},
+    env: {
+      ...(client.model === undefined ? {} : { DETOXIFY_MODEL: client.model }),
+      ...entry.env,
+    },
     before: [
       "rm -f keys key-fetches next-key",
       ...(keys
@@ -220,21 +238,33 @@ async function play(machine, shell, entry) {
       return null;
     }
 
-    assert.deepEqual(Object.keys(body), ["text"]);
-
-    return body.text;
+    return body;
   });
 
   if (minting) return;
 
+  // The model in force: the call's, else the client's, else none, and then none is sent.
+  const model = entry.call?.model ?? client.model;
+
+  for (const body of sent) {
+    assert.deepEqual(Object.keys(body), model === undefined ? ["text"] : ["text", "model"]);
+  }
+  assert.deepEqual(
+    sent.map((body) => body.model ?? null),
+    expect.models ?? sent.map(() => model ?? null),
+  );
+
   if (expect.segments) {
     assert.deepEqual(
-      sent.map((segment) => segment.length),
+      sent.map((body) => body.text.length),
       expect.segments,
     );
-    assert.ok(text.startsWith(sent.join("")), "the segments are not the start of the text");
+    assert.ok(
+      text.startsWith(sent.map((body) => body.text).join("")),
+      "the segments are not the start of the text",
+    );
   } else {
-    for (const segment of sent) assert.equal(segment, text);
+    for (const body of sent) assert.equal(body.text, text);
   }
 }
 

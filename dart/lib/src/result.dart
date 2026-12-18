@@ -1,29 +1,36 @@
-/// Probabilities from 0 to 1 that the text is each of these.
+/// Probabilities from 0 to 1 that the text is each of these. Which there are depends on the
+/// model: the default model (`original`) has the first six, `unbiased` has all seven, and
+/// another may have only [toxicity].
+/// A score the model does not return is null.
 final class Scores {
   const Scores({
     required this.toxicity,
-    required this.severeToxicity,
-    required this.obscene,
-    required this.threat,
-    required this.insult,
-    required this.identityAttack,
+    this.severeToxicity,
+    this.obscene,
+    this.threat,
+    this.insult,
+    this.identityAttack,
+    this.sexualExplicit,
   });
 
   final double toxicity;
-  final double severeToxicity;
-  final double obscene;
-  final double threat;
-  final double insult;
-  final double identityAttack;
+  final double? severeToxicity;
+  final double? obscene;
+  final double? threat;
+  final double? insult;
+  final double? identityAttack;
+  final double? sexualExplicit;
 
-  /// The scores under the API's own names (`severe_toxicity`, `identity_attack`, ...).
+  /// The scores there are, under the API's own names (`severe_toxicity`, `identity_attack`,
+  /// ...) and in its order. A score the model does not return has no entry.
   Map<String, double> toJson() => {
         'toxicity': toxicity,
-        'severe_toxicity': severeToxicity,
-        'obscene': obscene,
-        'threat': threat,
-        'insult': insult,
-        'identity_attack': identityAttack,
+        if (severeToxicity != null) 'severe_toxicity': severeToxicity!,
+        if (obscene != null) 'obscene': obscene!,
+        if (threat != null) 'threat': threat!,
+        if (insult != null) 'insult': insult!,
+        if (identityAttack != null) 'identity_attack': identityAttack!,
+        if (sexualExplicit != null) 'sexual_explicit': sexualExplicit!,
       };
 
   @override
@@ -34,11 +41,12 @@ final class Scores {
       other.obscene == obscene &&
       other.threat == threat &&
       other.insult == insult &&
-      other.identityAttack == identityAttack;
+      other.identityAttack == identityAttack &&
+      other.sexualExplicit == sexualExplicit;
 
   @override
-  int get hashCode => Object.hash(
-      toxicity, severeToxicity, obscene, threat, insult, identityAttack);
+  int get hashCode => Object.hash(toxicity, severeToxicity, obscene, threat,
+      insult, identityAttack, sexualExplicit);
 
   @override
   String toString() => 'Scores(${toJson()})';
@@ -68,8 +76,12 @@ final class AnalyzeResult {
       'AnalyzeResult(model: $model, scores: ${scores.toJson()})';
 }
 
-/// The result in a decoded JSON body, or null if the body is not one. Fields this client does
-/// not know are ignored.
+/// The model whose answer always has its six scores.
+const _originalModel = 'original';
+
+/// The result in a decoded JSON body, or null if the body is not one. The default model must
+/// have its six scores. Any other must have `toxicity`. Either has whichever of the rest it
+/// sent as numbers. Fields this client does not know are ignored.
 AnalyzeResult? readResult(Object? json) {
   if (json is! Map<String, Object?>) return null;
   final model = json['model'];
@@ -80,17 +92,15 @@ AnalyzeResult? readResult(Object? json) {
   double? score(String name) =>
       switch (scores[name]) { final num value => value.toDouble(), _ => null };
   final toxicity = score('toxicity');
-  final severeToxicity = score('severe_toxicity');
-  final obscene = score('obscene');
-  final threat = score('threat');
-  final insult = score('insult');
-  final identityAttack = score('identity_attack');
-  if (toxicity == null ||
-      severeToxicity == null ||
-      obscene == null ||
-      threat == null ||
-      insult == null ||
-      identityAttack == null) {
+  // The six `original` always answers with; `sexual_explicit` is another model's.
+  final rest = [
+    score('severe_toxicity'),
+    score('obscene'),
+    score('threat'),
+    score('insult'),
+    score('identity_attack'),
+  ];
+  if (toxicity == null || (model == _originalModel && rest.contains(null))) {
     return null;
   }
 
@@ -98,11 +108,12 @@ AnalyzeResult? readResult(Object? json) {
     model: model,
     scores: Scores(
       toxicity: toxicity,
-      severeToxicity: severeToxicity,
-      obscene: obscene,
-      threat: threat,
-      insult: insult,
-      identityAttack: identityAttack,
+      severeToxicity: rest[0],
+      obscene: rest[1],
+      threat: rest[2],
+      insult: rest[3],
+      identityAttack: rest[4],
+      sexualExplicit: score('sexual_explicit'),
     ),
   );
 }

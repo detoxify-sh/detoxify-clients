@@ -28,6 +28,8 @@ SCORES = {
     "insult": 0.7,
     "identity_attack": 0.02,
 }
+# The API's order for a value's scores: the six of "original", then the one only another model has.
+ORDER = (*SCORES, "sexual_explicit")
 VALUE: str = CACHE["values"][0]["value"]
 
 
@@ -91,8 +93,23 @@ def test_makes_the_keys_every_client_makes(case: dict[str, str]) -> None:
     assert list(store.entries) == [case["key"]]
 
 
+@pytest.mark.parametrize("case", CACHE["modelKeys"])
+def test_makes_the_keys_of_a_request_that_names_a_model(case: dict[str, str]) -> None:
+    assert detoxify_sh.cache_key(case["baseUrl"], case["text"], case["model"]) == case["key"]
+    assert detoxify_sh.cache_key(case["baseUrl"] + "//", case["text"], case["model"]) == case["key"]
+    # And that is the key the client asks its store for, the model named by the client or the call.
+    mock, _ = api()
+    for named in ({"model": case["model"]}, {}):
+        store = MemoryStore()
+        detoxify_sh.Detoxify(
+            None, base_url=case["baseUrl"], http_client=httpx.Client(transport=mock), cache=store, **named
+        ).analyze(case["text"], **({} if named else {"model": case["model"]}))
+        assert list(store.entries) == [case["key"]]
+
+
 def test_the_constants_are_the_shared_ones() -> None:
     assert detoxify_sh.CACHE_KEY_PREFIX == CACHE["keyPrefix"]
+    assert detoxify_sh.MODEL_CACHE_KEY_PREFIX == CACHE["modelKeyPrefix"]
     assert detoxify_sh.DEFAULT_CACHE_TTL_SECONDS == CACHE["ttlSeconds"]
     assert detoxify_sh.DEFAULT_CACHE_TIMEOUT * 1000 == CACHE["timeoutMs"]
 
@@ -107,6 +124,60 @@ def test_reads_the_values_every_client_writes(case: dict[str, Any]) -> None:
     assert result == detoxify_sh.AnalyzeResult(
         model=case["result"]["model"], scores=detoxify_sh.Scores(**case["result"]["scores"])
     )
+
+
+@pytest.mark.parametrize("case", CACHE["values"])
+def test_writes_each_value_as_it_reads_it(case: dict[str, Any]) -> None:
+    # The API answers what the example holds; what the store is given reads as the same result.
+    mock = httpx.MockTransport(lambda request: httpx.Response(200, content=case["value"]))
+    store = MemoryStore()
+    client(mock, cache=store).analyze("hi")
+    [(_, written, _)] = store.sets
+    assert json.loads(written) == case["result"]
+    # Compactly, model first, and the scores the result has in the API's order.
+    assert " " not in written and "\n" not in written
+    assert list(json.loads(written)) == ["model", "scores"]
+    assert list(json.loads(written)["scores"]) == [name for name in ORDER if name in case["result"]["scores"]]
+
+
+def test_writes_a_result_of_one_score_as_one_score() -> None:
+    mock = httpx.MockTransport(
+        lambda request: httpx.Response(200, json={"model": "textdetox", "scores": {"toxicity": 0.9, "new": 1}})
+    )
+    store = MemoryStore()
+    client(mock, cache=store).analyze("hi", model="textdetox")
+    assert store.sets == [
+        (
+            detoxify_sh.cache_key(BASE, "hi", "textdetox"),
+            '{"model":"textdetox","scores":{"toxicity":0.9}}',
+            CACHE["ttlSeconds"],
+        )
+    ]
+
+
+def test_a_named_models_results_have_keys_of_their_own_and_no_models_stay_where_they_were() -> None:
+    bodies: list[dict[str, str]] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        bodies.append(body)
+        if body.get("model") == "textdetox":
+            return httpx.Response(200, json={"model": "textdetox", "scores": {"toxicity": 0.9}})
+        return httpx.Response(200, json={"model": "original", "scores": SCORES})
+
+    store = MemoryStore()
+    detoxify = client(httpx.MockTransport(handle), cache=store)
+    one_score = detoxify_sh.AnalyzeResult(model="textdetox", scores=detoxify_sh.Scores(toxicity=0.9))
+    # Each twice: the second is answered by the store, one entry each.
+    for _ in range(2):
+        assert detoxify.analyze("hello").model == "original"
+        assert detoxify.analyze("hello", model="textdetox") == one_score
+    assert bodies == [{"text": "hello"}, {"text": "hello", "model": "textdetox"}]
+    assert store.entries == {
+        detoxify_sh.cache_key(BASE, "hello"): VALUE,
+        detoxify_sh.cache_key(BASE, "hello", "textdetox"): '{"model":"textdetox","scores":{"toxicity":0.9}}',
+    }
+    assert [key[:12] for key in store.entries] == [CACHE["keyPrefix"], CACHE["modelKeyPrefix"]]
 
 
 @pytest.mark.parametrize("value", CACHE["invalidValues"])
@@ -167,7 +238,7 @@ def test_an_error_is_not_kept() -> None:
 def test_each_segment_of_a_long_text_has_a_key_of_its_own() -> None:
     mock, texts = api()
     store = MemoryStore()
-    client(mock, cache=store).analyze("One. " * 5000)
+    client(mock, cache=store).analyze("One. " * 3000)
     assert len(texts) > 1
     assert [key for key, _, _ in store.sets] == [detoxify_sh.cache_key(BASE, text) for text in texts]
 

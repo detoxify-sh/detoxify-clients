@@ -25,6 +25,15 @@ typedef _Response = ({int status, Object? body, Map<String, String> headers});
 
 _Response _ok() => (status: 200, body: _okBody, headers: const {});
 
+_Response _oneScore(double toxicity) => (
+      status: 200,
+      body: {
+        'model': 'textdetox',
+        'scores': {'toxicity': toxicity}
+      },
+      headers: const {},
+    );
+
 _Response _invalid() => (
       status: 400,
       body: {
@@ -71,6 +80,7 @@ class _Api {
   final HttpServer _server;
   final List<_Response Function()> _responses;
   final texts = <String>[];
+  final bodies = <Map<String, Object?>>[];
   final authorizations = <String?>[];
   final proofs = <String?>[];
   final paths = <String>[];
@@ -82,6 +92,7 @@ class _Api {
         as Map<String, Object?>;
     // A request to mint has no text; it is recorded as an empty one, to keep the count.
     texts.add(body['text'] as String? ?? '');
+    bodies.add(body);
     authorizations.add(request.headers.value(HttpHeaders.authorizationHeader));
     proofs.add(request.headers.value('dpop'));
     paths.add(request.uri.path);
@@ -104,9 +115,11 @@ Detoxify _client(
   CacheOptions? cache = const CacheOptions(),
   List<Duration>? delays,
   int maxRetries = 2,
+  String? model,
 }) {
   final client = Detoxify(
     apiKey: apiKey,
+    model: model,
     useEnvironmentKey: useEnvironmentKey,
     environment: environment,
     baseUrl: api.url,
@@ -246,6 +259,135 @@ void main() {
       final result = await _client(api).analyze('hi');
       expect(result.scores.toxicity, 1.0);
       expect(result.scores.identityAttack, 0.0);
+    });
+  });
+
+  group('a model', () {
+    test(
+        'is taken for every call, which a call may replace, and refused when it is not a name',
+        () async {
+      final api = await _Api.start([() => _oneScore(0.9)]);
+      final client = _client(api, cache: null, model: 'textdetox');
+
+      expect(client.model, 'textdetox');
+      expect(_client(api).model, isNull);
+      await client.analyze('hi');
+      await client.analyze('hi', model: 'another');
+      await client.analyzeSegments('hi', model: 'a-third');
+      expect(api.bodies, [
+        {'text': 'hi', 'model': 'textdetox'},
+        {'text': 'hi', 'model': 'another'},
+        {'text': 'hi', 'model': 'a-third'},
+      ]);
+      expect(
+          await _refusal(() => Detoxify(model: '')), 'invalid_configuration');
+      expect(await _refusal(() => client.analyze('hi', model: '')),
+          'invalid_configuration');
+      expect(api.bodies, hasLength(3));
+    });
+
+    test('with one score leaves the others null, and out of its JSON',
+        () async {
+      final api = await _Api.start([() => _oneScore(0.9)]);
+      final result = await _client(api).analyze('hi', model: 'textdetox');
+
+      expect(result.model, 'textdetox');
+      expect(result.scores.toxicity, 0.9);
+      expect(result.scores.severeToxicity, isNull);
+      expect(result.scores.obscene, isNull);
+      expect(result.scores.threat, isNull);
+      expect(result.scores.insult, isNull);
+      expect(result.scores.identityAttack, isNull);
+      expect(result.toJson(), {
+        'model': 'textdetox',
+        'scores': {'toxicity': 0.9}
+      });
+      expect(result.scores, const Scores(toxicity: 0.9));
+      expect(result.scores, isNot(const Scores(toxicity: 0.9, insult: 0.1)));
+    });
+
+    test('with a seventh score has it, the highest among segments', () async {
+      _Response seven(double sexualExplicit) => (
+            status: 200,
+            body: {
+              'model': 'unbiased',
+              'scores': {
+                ...(_okBody['scores']! as Map<String, double>),
+                'sexual_explicit': sexualExplicit,
+              },
+            },
+            headers: const {},
+          );
+      final api = await _Api.start([() => seven(0.2), () => seven(0.7), _ok]);
+      final client = _client(api, cache: null, model: 'unbiased');
+      // Longer than the model takes at once, so it is sent as two segments.
+      final result = await client.analyze('${'a' * 1500} ${'b' * 1500}');
+
+      expect(api.texts, hasLength(2));
+      expect(result.scores.sexualExplicit, 0.7);
+      expect(result.toJson()['scores'], {
+        'toxicity': 0.1,
+        'severe_toxicity': 0.1,
+        'obscene': 0.1,
+        'threat': 0.1,
+        'insult': 0.1,
+        'identity_attack': 0.1,
+        'sexual_explicit': 0.7,
+      });
+      expect((result.toJson()['scores']! as Map).keys.last, 'sexual_explicit');
+      // The default model is not asked for it.
+      expect(
+          (await client.analyze('hi', model: 'original')).scores.sexualExplicit,
+          isNull);
+    });
+
+    test(
+        "splits at its own limit, and analyze returns the highest of each score the first segment has",
+        () async {
+      _Response scores(Map<String, double> scores) => (
+            status: 200,
+            body: {'model': 'a-later-model', 'scores': scores},
+            headers: const {},
+          );
+      final text = '${'First part. ' * 100}${'Second part. ' * 100}';
+
+      expect(text.length, greaterThan(maxTextLengths['textdetox']!));
+      expect(text.length, lessThan(maxTextLength));
+      final api = await _Api.start([
+        () => _oneScore(0.2),
+        () => _oneScore(0.9),
+        // A model unknown here is split where the default is: not at all.
+        () => scores({'toxicity': 0.3}),
+        // No model named: the default's limit too.
+        _ok,
+      ]);
+      final client = _client(api, model: 'textdetox');
+
+      expect((await client.analyze(text)).toJson(), {
+        'model': 'textdetox',
+        'scores': {'toxicity': 0.9}
+      });
+      expect(api.texts, hasLength(2));
+      expect(api.texts.join(), text);
+      expect(api.texts.map((segment) => segment.length),
+          everyElement(lessThanOrEqualTo(maxTextLengths['textdetox']!)));
+      await client.analyze(text, model: 'a-later-model');
+      await _client(api).analyze(text);
+      expect(api.texts.skip(2), [text, text]);
+
+      // A score only some segments have: the first segment decides which there are.
+      final mixed = await _Api.start([
+        () => scores({'toxicity': 0.2, 'insult': 0.4}),
+        () => scores({'toxicity': 0.9, 'threat': 0.8}),
+      ]);
+      final long = '${'a' * (maxTextLength - 1)}. ${'b' * 10}';
+
+      expect(
+          (await _client(mixed).analyze(long, model: 'a-later-model')).toJson(),
+          {
+            'model': 'a-later-model',
+            'scores': {'toxicity': 0.9, 'insult': 0.4}
+          });
     });
   });
 
@@ -700,6 +842,33 @@ void main() {
         await client.analyze(text);
       }
       expect(api.texts, ['hi', 'hi ', 'Hi']);
+    });
+
+    test(
+        "keeps each model's answer for a text apart, and no model's apart from them",
+        () async {
+      late final _Api api;
+      api = await _Api.start([
+        () => api.bodies.last['model'] == 'textdetox' ? _oneScore(0.9) : _ok(),
+      ]);
+      final client = _client(api);
+
+      for (var round = 0; round < 2; round++) {
+        expect((await client.analyze('hi')).model, 'original');
+        expect((await client.analyze('hi', model: 'textdetox')).scores,
+            const Scores(toxicity: 0.9));
+        expect((await client.analyze('hi', model: 'original')).scores.toJson(),
+            hasLength(6));
+      }
+      // A text that looks like a model and a text is still only a text.
+      await client.analyze('9:textdetoxhi');
+
+      expect(api.bodies, [
+        {'text': 'hi'},
+        {'text': 'hi', 'model': 'textdetox'},
+        {'text': 'hi', 'model': 'original'},
+        {'text': '9:textdetoxhi'},
+      ]);
     });
 
     test('does not keep an error', () async {

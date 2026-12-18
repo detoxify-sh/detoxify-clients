@@ -22,7 +22,7 @@ use crate::config::{BuildError, Builder, Credential, Outcome, Settings};
 use crate::error::BoxError;
 use crate::keys::MintedKey;
 use crate::segments::worst_of;
-use crate::{AnalyzeResult, Error, PublishableKey, PublishableKeyParams};
+use crate::{AnalyzeOptions, AnalyzeResult, Error, PublishableKey, PublishableKeyParams};
 
 pub(crate) type Sleep = Arc<dyn Fn(Duration) + Send + Sync>;
 pub(crate) type KeyFn = Arc<dyn Fn() -> Result<String, BoxError> + Send + Sync>;
@@ -100,41 +100,63 @@ impl Detoxify {
 
     /// Scores one piece of text. See [`crate::Detoxify::analyze`].
     pub fn analyze(&self, text: &str) -> Result<AnalyzeResult, Error> {
-        self.analyze_segments(text).map(worst_of)
+        self.analyze_with(text, AnalyzeOptions::new())
+    }
+
+    /// Scores one piece of text with a model of the call's own. See
+    /// [`crate::Detoxify::analyze_with`].
+    pub fn analyze_with(
+        &self,
+        text: &str,
+        options: AnalyzeOptions,
+    ) -> Result<AnalyzeResult, Error> {
+        self.analyze_segments_with(text, options).map(worst_of)
     }
 
     /// Scores a text segment by segment. See [`crate::Detoxify::analyze_segments`].
     pub fn analyze_segments(&self, text: &str) -> Result<Vec<AnalyzeResult>, Error> {
-        self.inner
-            .settings
-            .segments(text)
+        self.analyze_segments_with(text, AnalyzeOptions::new())
+    }
+
+    /// Scores a text segment by segment with a model of the call's own. See
+    /// [`crate::Detoxify::analyze_segments_with`].
+    pub fn analyze_segments_with(
+        &self,
+        text: &str,
+        options: AnalyzeOptions,
+    ) -> Result<Vec<AnalyzeResult>, Error> {
+        let settings = &self.inner.settings;
+        let model = settings.model_of(&options)?;
+
+        settings
+            .segments(text, model)
             .into_iter()
-            .map(|segment| self.analyze_one(segment))
+            .map(|segment| self.analyze_one(segment, model))
             .collect()
     }
 
     /// One request's worth of text: from the cache, or from the API.
-    fn analyze_one(&self, text: &str) -> Result<AnalyzeResult, Error> {
+    fn analyze_one(&self, text: &str, model: Option<&str>) -> Result<AnalyzeResult, Error> {
         let settings = &self.inner.settings;
 
         if let (Some(shared), Some(runtime)) = (&settings.shared, &self.inner.runtime) {
-            let key = settings.store_key(text);
+            let key = settings.store_key(text, model);
 
             if let Some(result) = runtime.block_on(shared.get(&key)) {
                 return Ok(result);
             }
-            let result = self.call(&settings.url, Settings::body(text))?;
+            let result = self.call(&settings.url, Settings::body(text, model))?;
 
             runtime.block_on(shared.set(&key, &result));
 
             return Ok(result);
         }
-        if let Some(result) = settings.cached(text) {
+        if let Some(result) = settings.cached(text, model) {
             return Ok(result);
         }
-        let result = self.call(&settings.url, Settings::body(text))?;
+        let result = self.call(&settings.url, Settings::body(text, model))?;
 
-        settings.store(text, &result);
+        settings.store(text, model, &result);
 
         Ok(result)
     }

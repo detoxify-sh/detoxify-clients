@@ -33,8 +33,8 @@ type Error struct {
 	Message string
 	// Details lists per-field problems, on invalid_request.
 	Details []ErrorDetail
-	// HelpURL is where a person can resolve it: subscribe, pay, or sign up. On quota and
-	// suspension; empty otherwise.
+	// HelpURL is where a person can resolve it: subscribe, pay, or sign up. On quota,
+	// suspension and a model the plan does not include; empty otherwise.
 	HelpURL string
 	// RetryAfter is how long the API asked us to wait before trying again, or 0 if it did not
 	// say.
@@ -75,7 +75,8 @@ type AuthenticationError Error
 
 // PermissionDeniedError: the key is genuine and may not be used this way (key_not_allowed): a
 // publishable key from an origin or device it is not locked to, or used for anything but
-// analyzing.
+// analyzing. Or the account's plan does not include the model named (model_not_allowed);
+// HelpURL says where to get one that does.
 type PermissionDeniedError Error
 
 // QuotaExceededError: the allowance is used up: the free plan's month (quota_exceeded), the
@@ -129,7 +130,7 @@ func errorFor(e *Error) error {
 		return (*InvalidRequestError)(e)
 	case "unauthorized", "publishable_key_expired":
 		return (*AuthenticationError)(e)
-	case "key_not_allowed":
+	case "key_not_allowed", "model_not_allowed":
 		return (*PermissionDeniedError)(e)
 	case "quota_exceeded", "anonymous_quota_exceeded", "publishable_key_exhausted":
 		return (*QuotaExceededError)(e)

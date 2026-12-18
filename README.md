@@ -27,7 +27,7 @@ Each folder's README has a quick start, configuration, errors and retries for it
 
 - **One call.** `analyze(text)` returns the model and six scores from 0 to 1: `toxicity`,
   `severe_toxicity`, `obscene`, `threat`, `insult` and `identity_attack`.
-- **Long texts in parts.** The API takes up to 20,000 characters in one request. A longer text
+- **Long texts in parts.** The API takes up to 12,000 characters in one request. A longer text
   is sent as several, cut between sentences, and `analyze` returns each score's highest among
   them; a second call returns every segment's own scores. Each segment is charged as a
   request. An option turns splitting off.

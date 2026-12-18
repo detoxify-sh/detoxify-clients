@@ -3,7 +3,7 @@ defmodule DetoxifySh.MixProject do
 
   # The one place the version is written here, equal to the repository's VERSION. The client
   # reads it back at compile time for its User-Agent.
-  @version "1.2.0"
+  @version "2.0.0"
 
   def project do
     [

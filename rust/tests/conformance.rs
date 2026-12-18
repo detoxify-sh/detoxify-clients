@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use detoxify_sh::{DeviceKey, Error, Mode, PublishableKey, PublishableKeyParams};
+use detoxify_sh::{AnalyzeOptions, DeviceKey, Error, Mode, PublishableKey, PublishableKeyParams};
 use p256::ecdsa::signature::Signer;
 use p256::ecdsa::{Signature, SigningKey};
 use serde_json::{Value, json};
@@ -47,6 +47,16 @@ fn conformance() {
         Some(detoxify_sh::MAX_TEXT_LENGTH as u64),
         suite["maxTextLength"].as_u64(),
         "MAX_TEXT_LENGTH is the API's longest text"
+    );
+    let limits: serde_json::Map<String, Value> = detoxify_sh::MAX_TEXT_LENGTHS
+        .iter()
+        .map(|&(model, limit)| (model.to_string(), json!(limit)))
+        .collect();
+
+    assert_eq!(
+        Value::Object(limits),
+        suite["maxTextLengths"],
+        "MAX_TEXT_LENGTHS is each model's longest text"
     );
     let saved_key = std::env::var("DETOXIFY_API_KEY").ok();
     let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -142,6 +152,11 @@ fn play(
         move || keys[fetches.fetch_add(1, Ordering::SeqCst).min(keys.len() - 1)].clone()
     };
     let device_key = (options["deviceKey"] == true).then(device_key);
+    // What the call says for itself: nothing, unless the case names a model for it.
+    let call = || match case["call"]["model"].as_str() {
+        Some(model) => AnalyzeOptions::new().model(model),
+        None => AnalyzeOptions::new(),
+    };
     let mut problems = Vec::new();
 
     control(server, "DELETE", name);
@@ -187,6 +202,9 @@ fn play(
             if let Some(split) = options["splitLongTexts"].as_bool() {
                 builder = builder.split_long_texts(split);
             }
+            if let Some(model) = options["model"].as_str() {
+                builder = builder.model(model);
+            }
             builder
         }};
     }
@@ -213,10 +231,21 @@ fn play(
                 Ok(client) => runtime.block_on(async {
                     if minting {
                         client.create_publishable_key(params).await.map(minted)
+                    } else if case["call"].is_null() {
+                        // A case with nothing to say for its call goes the short way.
+                        if by_segment {
+                            client.analyze_segments(text).await.map(|list| json!(list))
+                        } else {
+                            client.analyze(text).await.map(|result| json!(result))
+                        }
                     } else if by_segment {
-                        client.analyze_segments(text).await.map(|list| json!(list))
+                        let results = client.analyze_segments_with(text, call()).await;
+
+                        results.map(|list| json!(list))
                     } else {
-                        client.analyze(text).await.map(|result| json!(result))
+                        let result = client.analyze_with(text, call()).await;
+
+                        result.map(|result| json!(result))
                     }
                 }),
             }
@@ -235,10 +264,20 @@ fn play(
                 Ok(client) => {
                     if minting {
                         client.create_publishable_key(params).map(minted)
+                    } else if case["call"].is_null() {
+                        if by_segment {
+                            client.analyze_segments(text).map(|list| json!(list))
+                        } else {
+                            client.analyze(text).map(|result| json!(result))
+                        }
                     } else if by_segment {
-                        client.analyze_segments(text).map(|list| json!(list))
+                        client
+                            .analyze_segments_with(text, call())
+                            .map(|list| json!(list))
                     } else {
-                        client.analyze(text).map(|result| json!(result))
+                        client
+                            .analyze_with(text, call())
+                            .map(|result| json!(result))
                     }
                 }
             }
@@ -389,6 +428,12 @@ fn play(
         }
     }
     let mut sent = Vec::new();
+    let mut models = Vec::new();
+    // The model in force: the call's, else the client's, else none.
+    let in_force = match &case["call"]["model"] {
+        Value::Null => &options["model"],
+        model => model,
+    };
     let path = if minting {
         "/v1/publishable-keys"
     } else {
@@ -429,17 +474,32 @@ fn play(
             }
             continue;
         }
-        // The body is exactly {text}: the case's text, or with `segments` one piece of it.
+        // The body is exactly {text}, or exactly {text, model} when it names a model: the
+        // case's text, or with `segments` one piece of it.
         match body.as_ref().and_then(Value::as_object) {
             Some(body)
-                if body.len() == 1
-                    && body["text"]
-                        .as_str()
+                if body.len() == 1 + usize::from(body.contains_key("model"))
+                    && body.get("model").is_none_or(Value::is_string)
+                    && body
+                        .get("text")
+                        .and_then(Value::as_str)
                         .is_some_and(|sent| !expect["segments"].is_null() || sent == text) =>
             {
                 sent.push(body["text"].as_str().unwrap().to_string());
+                models.push(body.get("model").cloned().unwrap_or(Value::Null));
             }
             _ => problems.push(format!("request {index}: body {}", request["body"])),
+        }
+    }
+    if !minting {
+        // Each request's model as listed, or else the one in force for every request.
+        let wanted = match expect["models"].as_array() {
+            Some(listed) => listed.clone(),
+            None => vec![in_force.clone(); models.len()],
+        };
+
+        if models != wanted {
+            problems.push(format!("models {models:?}, expected {wanted:?}"));
         }
     }
     if let Some(segments) = expect["segments"].as_array() {

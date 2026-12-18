@@ -12,7 +12,7 @@ use crate::config::{BuildError, Builder, Credential, Outcome, Settings};
 use crate::error::BoxError;
 use crate::keys::MintedKey;
 use crate::segments::worst_of;
-use crate::{AnalyzeResult, Error, PublishableKey, PublishableKeyParams};
+use crate::{AnalyzeOptions, AnalyzeResult, Error, PublishableKey, PublishableKeyParams};
 
 pub(crate) type Sleep =
     Arc<dyn Fn(Duration) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
@@ -135,12 +135,24 @@ impl Detoxify {
 
     /// Scores one piece of text. The API says whether it is empty ([`Error::InvalidRequest`]).
     ///
-    /// A text too long for one request ([`MAX_TEXT_LENGTH`](crate::MAX_TEXT_LENGTH)) is sent
-    /// in segments (see [`Builder::split_long_texts`]), and each score is the highest among
-    /// them: a text is as toxic as its worst part. Use [`Detoxify::analyze_segments`] for
-    /// each segment's own scores.
+    /// A text too long for one request ([`MAX_TEXT_LENGTHS`](crate::MAX_TEXT_LENGTHS)) is
+    /// sent in segments (see [`Builder::split_long_texts`]), and each score is the highest
+    /// among them: a text is as toxic as its worst part. Use [`Detoxify::analyze_segments`]
+    /// for each segment's own scores.
     pub async fn analyze(&self, text: &str) -> Result<AnalyzeResult, Error> {
-        self.analyze_segments(text).await.map(worst_of)
+        self.analyze_with(text, AnalyzeOptions::new()).await
+    }
+
+    /// [`Detoxify::analyze`] with what this one call says for itself: its model, which wins
+    /// over the client's ([`Builder::model`]).
+    pub async fn analyze_with(
+        &self,
+        text: &str,
+        options: AnalyzeOptions,
+    ) -> Result<AnalyzeResult, Error> {
+        self.analyze_segments_with(text, options)
+            .await
+            .map(worst_of)
     }
 
     /// Scores a text segment by segment: one result for each segment it was sent in, in
@@ -148,38 +160,55 @@ impl Detoxify {
     /// [`Builder::split_long_texts`] is off). Segments are sent one after another; the first
     /// error is returned and nothing more is sent.
     pub async fn analyze_segments(&self, text: &str) -> Result<Vec<AnalyzeResult>, Error> {
-        let segments = self.inner.settings.segments(text);
+        self.analyze_segments_with(text, AnalyzeOptions::new())
+            .await
+    }
+
+    /// [`Detoxify::analyze_segments`] with what this one call says for itself: its model,
+    /// which wins over the client's ([`Builder::model`]).
+    pub async fn analyze_segments_with(
+        &self,
+        text: &str,
+        options: AnalyzeOptions,
+    ) -> Result<Vec<AnalyzeResult>, Error> {
+        let settings = &self.inner.settings;
+        let model = settings.model_of(&options)?;
+        let segments = settings.segments(text, model);
         let mut results = Vec::with_capacity(segments.len());
 
         for segment in segments {
-            results.push(self.analyze_one(segment).await?);
+            results.push(self.analyze_one(segment, model).await?);
         }
 
         Ok(results)
     }
 
     /// One request's worth of text: from the cache, or from the API.
-    async fn analyze_one(&self, text: &str) -> Result<AnalyzeResult, Error> {
+    async fn analyze_one(&self, text: &str, model: Option<&str>) -> Result<AnalyzeResult, Error> {
         let settings = &self.inner.settings;
 
         if let Some(shared) = &settings.shared {
-            let key = settings.store_key(text);
+            let key = settings.store_key(text, model);
 
             if let Some(result) = shared.get(&key).await {
                 return Ok(result);
             }
-            let result = self.call(&settings.url, Settings::body(text)).await?;
+            let result = self
+                .call(&settings.url, Settings::body(text, model))
+                .await?;
 
             shared.set(&key, &result).await;
 
             return Ok(result);
         }
-        if let Some(result) = settings.cached(text) {
+        if let Some(result) = settings.cached(text, model) {
             return Ok(result);
         }
-        let result = self.call(&settings.url, Settings::body(text)).await?;
+        let result = self
+            .call(&settings.url, Settings::body(text, model))
+            .await?;
 
-        settings.store(text, &result);
+        settings.store(text, model, &result);
 
         Ok(result)
     }

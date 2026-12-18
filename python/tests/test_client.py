@@ -139,6 +139,88 @@ def test_calls_the_api_for_a_different_text() -> None:
     assert texts == ["hi", "hi ", "Hi"]
 
 
+def by_model(bodies: list[dict[str, str]]) -> httpx.MockTransport:
+    """An API where "textdetox" answers its one score and anything else all six."""
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        bodies.append(body)
+        if body.get("model") == "textdetox":
+            return httpx.Response(200, json={"model": "textdetox", "scores": {"toxicity": 0.9}})
+        return ok()
+
+    return httpx.MockTransport(handle)
+
+
+def test_keeps_each_models_answer_for_a_text_apart_and_no_models_apart_from_them() -> None:
+    bodies: list[dict[str, str]] = []
+    client = detoxify_sh.Detoxify(http_client=httpx.Client(transport=by_model(bodies)))
+    for _ in range(2):
+        assert client.analyze("hi").model == "original"
+        assert client.analyze("hi", model="textdetox").scores == detoxify_sh.Scores(toxicity=0.9)
+        assert client.analyze("hi", model="original").scores == detoxify_sh.Scores(**SCORES)
+    # A text that looks like a model and a text is still only a text.
+    client.analyze("9:textdetoxhi")
+    assert bodies == [
+        {"text": "hi"},
+        {"text": "hi", "model": "textdetox"},
+        {"text": "hi", "model": "original"},
+        {"text": "9:textdetoxhi"},
+    ]
+
+
+def test_the_async_client_keeps_models_apart_too() -> None:
+    bodies: list[dict[str, str]] = []
+
+    async def run() -> None:
+        async with detoxify_sh.AsyncDetoxify(
+            http_client=httpx.AsyncClient(transport=by_model(bodies)), model="textdetox"
+        ) as client:
+            for _ in range(2):
+                assert (await client.analyze("hi")).scores == detoxify_sh.Scores(toxicity=0.9)
+                assert (await client.analyze("hi", model="original")).scores.insult == 0.1
+                assert [each.model for each in await client.analyze_segments("hi", model="another")] == ["original"]
+
+    asyncio.run(run())
+    assert bodies == [
+        {"text": "hi", "model": "textdetox"},
+        {"text": "hi", "model": "original"},
+        {"text": "hi", "model": "another"},
+    ]
+
+
+def test_takes_a_model_for_every_call_which_a_call_may_replace_and_refuses_one_that_is_not_a_name() -> None:
+    bodies: list[dict[str, str]] = []
+    client = detoxify_sh.Detoxify(http_client=httpx.Client(transport=by_model(bodies)), cache=False, model="textdetox")
+    assert client.model == "textdetox"
+    assert detoxify_sh.Detoxify().model is None
+    client.analyze("hi")
+    client.analyze("hi", model="another")
+    client.analyze_segments("hi", model="original")
+    assert [body.get("model") for body in bodies] == ["textdetox", "another", "original"]
+    for wrong in ("", 7):
+        with pytest.raises(detoxify_sh.DetoxifyError) as raised:
+            detoxify_sh.Detoxify(model=wrong)  # type: ignore[arg-type]
+        assert raised.value.code == "invalid_configuration"
+        with pytest.raises(detoxify_sh.DetoxifyError):
+            client.analyze("hi", model=wrong)  # type: ignore[arg-type]
+    assert len(bodies) == 3
+
+
+def test_a_score_the_model_does_not_return_is_none() -> None:
+    bodies: list[dict[str, str]] = []
+    client = detoxify_sh.Detoxify(http_client=httpx.Client(transport=by_model(bodies)), model="textdetox")
+    scores = client.analyze("hi").scores
+    assert scores.toxicity == 0.9
+    assert (scores.severe_toxicity, scores.obscene, scores.threat, scores.insult, scores.identity_attack) == (
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+
+
 def test_does_not_keep_an_error() -> None:
     mock, texts = recording(invalid(), ok())
     client = detoxify_sh.Detoxify(http_client=httpx.Client(transport=mock))

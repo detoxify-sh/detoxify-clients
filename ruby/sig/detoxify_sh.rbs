@@ -2,6 +2,7 @@ module DetoxifySh
   VERSION: String
   DEFAULT_BASE_URL: String
   MAX_TEXT_LENGTH: Integer
+  MAX_TEXT_LENGTHS: Hash[String, Integer]
   SCORE_FIELDS: Array[Symbol]
 
   class ErrorDetail
@@ -11,14 +12,19 @@ module DetoxifySh
   end
 
   def self.segments_of: (String text, ?Integer limit) -> Array[String]
+  def self.max_text_length_of: (String? model) -> Integer
 
   class Scores
     attr_reader toxicity: Float
-    attr_reader severe_toxicity: Float
-    attr_reader obscene: Float
-    attr_reader threat: Float
-    attr_reader insult: Float
-    attr_reader identity_attack: Float
+    attr_reader severe_toxicity: Float?
+    attr_reader obscene: Float?
+    attr_reader threat: Float?
+    attr_reader insult: Float?
+    attr_reader identity_attack: Float?
+    attr_reader sexual_explicit: Float?
+    def initialize: (toxicity: Float, ?severe_toxicity: Float?, ?obscene: Float?, ?threat: Float?, ?insult: Float?, ?identity_attack: Float?, ?sexual_explicit: Float?) -> void
+    def to_h: () -> Hash[Symbol, Float]
+            | [K, V] () { (Symbol, Float) -> [K, V] } -> Hash[K, V]
   end
 
   class AnalyzeResult
@@ -99,10 +105,11 @@ module DetoxifySh
 
   module Store
     KEY_PREFIX: String
+    MODEL_KEY_PREFIX: String
     DEFAULT_TTL_SECONDS: Integer
     DEFAULT_TIMEOUT: Float
     def self?.store?: (untyped value) -> bool
-    def self?.key: (String base_url, String text) -> String
+    def self?.key: (String base_url, String text, ?String? model) -> String
     def self?.encode: (AnalyzeResult result) -> String
     def self?.decode: (untyped value) -> AnalyzeResult?
     def self?.read_result: (untyped data) -> AnalyzeResult?
@@ -148,13 +155,14 @@ module DetoxifySh
   class Client
     MODES: Array[mode]
     attr_reader mode: mode
+    attr_reader model: String?
     attr_reader base_url: String
     attr_reader timeout: Numeric
     attr_reader max_retries: Integer
     attr_reader split_long_texts: bool
-    def initialize: (?api_key: String | Symbol | nil, ?base_url: String, ?timeout: Numeric, ?max_retries: Integer, ?cache: bool | cache_options | _CacheStore | nil, ?split_long_texts: boolish, ?sleep: ^(Float) -> untyped, ?mode: mode | String | nil, ?publishable_key: String | _PublishableKeySource | nil, ?cache_timeout: Numeric?, ?on_cache_error: (^(StandardError error, cache_operation operation) -> untyped)?) -> void
+    def initialize: (?api_key: String | Symbol | nil, ?base_url: String, ?timeout: Numeric, ?max_retries: Integer, ?cache: bool | cache_options | _CacheStore | nil, ?split_long_texts: boolish, ?sleep: ^(Float) -> untyped, ?mode: mode | String | nil, ?publishable_key: String | _PublishableKeySource | nil, ?cache_timeout: Numeric?, ?on_cache_error: (^(StandardError error, cache_operation operation) -> untyped)?, ?model: String?) -> void
     def create_publishable_key: (?expires_in: Integer?, ?allowed_origins: Array[String]?, ?device_key: String?, ?max_units: Integer?, ?label: String?) -> PublishableKey
-    def analyze: (String text) -> AnalyzeResult
-    def analyze_segments: (String text) -> Array[AnalyzeResult]
+    def analyze: (String text, ?model: String?) -> AnalyzeResult
+    def analyze_segments: (String text, ?model: String?) -> Array[AnalyzeResult]
   end
 end

@@ -19,17 +19,22 @@ import {
   type CacheOperation,
   type CacheStore,
 } from "./store.js";
-import { segmentsOf } from "./segments.js";
+import { maxTextLengthOf, segmentsOf } from "./segments.js";
 import { VERSION } from "./version.js";
 
-/** Probabilities from 0 to 1 that the text is each of these. */
+/**
+ * Probabilities from 0 to 1 that the text is each of these. Which there are depends on the
+ * model: the default model (`original`) has the first six, `unbiased` has all seven, and
+ * another may have only `toxicity`.
+ */
 export interface Scores {
   toxicity: number;
-  severe_toxicity: number;
-  obscene: number;
-  threat: number;
-  insult: number;
-  identity_attack: number;
+  severe_toxicity?: number;
+  obscene?: number;
+  threat?: number;
+  insult?: number;
+  identity_attack?: number;
+  sexual_explicit?: number;
 }
 
 export interface AnalyzeResult {
@@ -107,6 +112,12 @@ export interface DetoxifyOptions {
    * request is then signed with it.
    */
   deviceKey?: DeviceKey | null;
+  /**
+   * The model to score with, for every call that does not name one itself: `textdetox`, say,
+   * which reads many languages, returns only `toxicity`, needs a paid plan and costs more
+   * units. Default: none, which is the API's default model (`original`).
+   */
+  model?: string;
   /** Defaults to https://api.detoxify.sh. */
   baseUrl?: string;
   /** How long one attempt may take, in milliseconds. Default 30000. */
@@ -131,7 +142,7 @@ export interface DetoxifyOptions {
   /** Told when a cache store fails or is too slow. Nothing is logged otherwise. */
   onCacheError?: (error: unknown, operation: CacheOperation) => void;
   /**
-   * Sends a text longer than the API takes in one request (`MAX_TEXT_LENGTH`) as several,
+   * Sends a text longer than the model takes in one request (`MAX_TEXT_LENGTHS`) as several,
    * cut between sentences where it can be. Default true. Each segment is a request of its
    * own, and is charged as one. With `false` a long text is sent whole and the API refuses
    * it (`InvalidRequestError`).
@@ -144,6 +155,8 @@ export interface DetoxifyOptions {
 }
 
 export interface AnalyzeOptions {
+  /** The model to score this text with, in place of the client's (`DetoxifyOptions.model`). */
+  model?: string;
   /** Cancels the call, including any wait before a retry. */
   signal?: AbortSignal;
 }
@@ -208,6 +221,8 @@ const sleepFor = (milliseconds: number) =>
  */
 export class Detoxify {
   readonly mode: Mode;
+  /** The model calls are scored with unless they name one; undefined for the API's default. */
+  readonly model: string | undefined;
   readonly baseUrl: string;
   readonly timeoutMs: number;
   readonly maxRetries: number;
@@ -276,6 +291,7 @@ export class Detoxify {
       this.#deviceKey = null;
     }
 
+    this.model = checkedModel(options.model);
     this.baseUrl = (options.baseUrl ?? DEFAULT_BASE_URL).replace(/\/+$/, "");
     this.timeoutMs = options.timeoutMs ?? 30_000;
     this.maxRetries = options.maxRetries ?? 2;
@@ -340,7 +356,12 @@ export class Detoxify {
 
     for (const other of others) {
       for (const field of SCORE_FIELDS) {
-        result.scores[field] = Math.max(result.scores[field], other.scores[field]);
+        const [highest, score] = [result.scores[field], other.scores[field]];
+
+        // Only the scores the model has: one it does not return stays absent.
+        if (highest !== undefined && score !== undefined && score > highest) {
+          result.scores[field] = score;
+        }
       }
     }
 
@@ -357,26 +378,38 @@ export class Detoxify {
     if (typeof text !== "string") {
       throw new TypeError("analyze() takes the text to analyze, as a string.");
     }
+    const model = checkedModel(options.model) ?? this.model;
+    const limit = maxTextLengthOf(model);
     const results: AnalyzeResult[] = [];
 
-    for (const segment of this.splitLongTexts ? segmentsOf(text) : [text]) {
-      results.push(await this.#analyzeOne(segment, options));
+    for (const segment of this.splitLongTexts ? segmentsOf(text, limit) : [text]) {
+      results.push(await this.#analyzeOne(segment, model, options));
     }
 
     return results;
   }
 
   /** One request's worth of text: from the cache, or from the API with retries. */
-  async #analyzeOne(text: string, options: AnalyzeOptions): Promise<AnalyzeResult> {
+  async #analyzeOne(
+    text: string,
+    model: string | undefined,
+    options: AnalyzeOptions,
+  ): Promise<AnalyzeResult> {
     const store = this.#store;
-    const key = store ? await cacheKey(this.baseUrl, text) : "";
+    const key = store ? await cacheKey(this.baseUrl, text, model) : memoryKey(text, model);
     const cached = store
       ? decodeResult(await this.#storeCall("get", () => store.get(key)))
-      : this.#cache?.get(text);
+      : this.#cache?.get(key);
 
     if (cached) return copyOf(cached);
 
-    const result = await this.#call("/v1/analyze", JSON.stringify({ text }), readResult, options);
+    const result = await this.#call(
+      "/v1/analyze",
+      // No model named is no `model` sent: the request it always was.
+      JSON.stringify(model === undefined ? { text } : { text, model }),
+      readResult,
+      options,
+    );
 
     if (store) {
       // Waited for, up to the limit, so the result is kept by the time the caller has it.
@@ -384,7 +417,7 @@ export class Detoxify {
         store.set(key, encodeResult(result), DEFAULT_CACHE_TTL_SECONDS),
       );
     } else {
-      this.#cache?.set(text, copyOf(result));
+      this.#cache?.set(key, copyOf(result));
     }
 
     return result;
@@ -604,6 +637,23 @@ export class Detoxify {
     };
   }
 }
+
+/** A model's name as given, or undefined for none; anything else is a mistake in the setup. */
+function checkedModel(model: unknown): string | undefined {
+  if (model === undefined || model === null) return undefined;
+  if (typeof model !== "string" || model === "") {
+    throw configurationError('model must be the name of a model, such as "textdetox".');
+  }
+
+  return model;
+}
+
+/**
+ * The memory cache's key: one model's result for a text is never another's, nor no model's.
+ * The model's length comes first so that no text can be mistaken for a model and a text.
+ */
+const memoryKey = (text: string, model: string | undefined) =>
+  model === undefined ? `-${text}` : `${model.length}:${model}${text}`;
 
 /** A publishable key as given or fetched, or the reason it cannot be one. */
 function checkedPublishableKey(key: unknown): string {

@@ -9,8 +9,8 @@ defmodule DetoxifySh.SegmentsTest do
   defp utf16_length(text),
     do: div(byte_size(:unicode.characters_to_binary(text, :utf8, :utf16)), 2)
 
-  test "the limit is 20,000" do
-    assert @limit == 20_000
+  test "the limit is 12,000" do
+    assert @limit == 12_000
   end
 
   test "leaves a text that fits alone, whatever is in it" do
@@ -48,7 +48,7 @@ defmodule DetoxifySh.SegmentsTest do
     unit = "e\u0301😀"
     assert segments_of(String.duplicate(unit, 4), 8) == [unit <> unit, unit <> unit]
 
-    # 20,000 code units in 10,000 code points and 40,000 bytes is one request's worth.
+    # 12,000 code units in 6,000 code points and 24,000 bytes is one request's worth.
     emoji = String.duplicate("😀", div(@limit, 2))
     assert segments_of(emoji) == [emoji]
     assert segments_of(emoji <> "a") == [emoji, "a"]

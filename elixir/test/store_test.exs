@@ -109,6 +109,7 @@ defmodule DetoxifySh.StoreTest do
   describe "the shared cache format" do
     test "has this client's constants" do
       assert Store.key_prefix() == @spec_file["keyPrefix"]
+      assert Store.model_key_prefix() == @spec_file["modelKeyPrefix"]
       assert Store.ttl_seconds() == @spec_file["ttlSeconds"]
       assert Store.default_timeout() == @spec_file["timeoutMs"]
       assert DetoxifySh.new().cache_timeout == @spec_file["timeoutMs"]
@@ -120,6 +121,39 @@ defmodule DetoxifySh.StoreTest do
         assert Store.key(base_url, text) == key
         assert Store.key(base_url <> "//", text) == key
       end
+    end
+
+    test "derives every example key of a request that names a model" do
+      for %{"baseUrl" => base_url, "model" => model, "text" => text, "key" => key} <-
+            @spec_file["modelKeys"] do
+        assert Store.key(base_url, text, model) == key
+        assert Store.key(base_url <> "//", text, model) == key
+        refute Store.key(base_url, text) == key
+      end
+    end
+
+    test "writes every example result so that it is read back, with the scores it has in order" do
+      for %{"result" => result} <- @spec_file["values"] do
+        written = Store.encode(result_of(result))
+        assert Jason.decode!(written) == result
+
+        # Compact, and in the API's order: the fields are found one after another.
+        names = Enum.filter(DetoxifySh.Scores.fields(), &Map.has_key?(result["scores"], "#{&1}"))
+        assert written =~ Regex.compile!(Enum.map_join(names, ".*", &"\"#{&1}\":"))
+        refute written =~ " "
+      end
+    end
+
+    test "writes a result with one score as that score alone", %{agent: agent} do
+      value = ~s({"model":"textdetox","scores":{"toxicity":0.9}})
+      answer = {200, Jason.encode!(%{model: "textdetox", scores: %{toxicity: 0.9}})}
+      client = client([answer], cache: {FakeStore, agent: agent})
+
+      assert {:ok, result} = DetoxifySh.analyze(client, "hello", model: "textdetox")
+      assert Store.encode(result) == value
+
+      assert kept(agent) ==
+               %{Store.key(@base, "hello", "textdetox") => {value, @spec_file["ttlSeconds"]}}
     end
 
     test "reads every example value", %{agent: agent} do
@@ -192,6 +226,44 @@ defmodule DetoxifySh.StoreTest do
       DetoxifySh.analyze(other, "hello")
       assert length(requests()) == 2
       assert map_size(kept(agent)) == 2
+    end
+
+    test "keeps a named model's results under keys of their own, and no model's where they were",
+         %{agent: agent} do
+      one = {200, Jason.encode!(%{model: "textdetox", scores: %{toxicity: 0.9}})}
+      store = {FakeStore, agent: agent}
+      base = "https://api.example.test"
+
+      assert {:ok, %{model: "original"}} =
+               DetoxifySh.analyze(client([ok()], cache: store, base_url: base), "hello")
+
+      client = client([one], cache: store, base_url: base)
+
+      assert {:ok, %{model: "textdetox", scores: %DetoxifySh.Scores{toxicity: 0.9} = scores}} =
+               DetoxifySh.analyze(client, "hello", model: "textdetox")
+
+      assert scores.insult == nil
+
+      # Each again: answered by the store, one entry each.
+      assert {:ok, %{model: "original"}} = DetoxifySh.analyze(client, "hello")
+
+      assert {:ok, %{scores: ^scores}} =
+               DetoxifySh.analyze(
+                 client([one], cache: store, base_url: base, model: "textdetox"),
+                 "hello"
+               )
+
+      assert for(request <- requests(), do: Jason.decode!(request.body)) ==
+               [%{"text" => "hello"}, %{"text" => "hello", "model" => "textdetox"}]
+
+      assert kept(agent) == %{
+               Store.key(base, "hello") => {hd(@spec_file["values"])["value"], 21_600},
+               Store.key(base, "hello", "textdetox") =>
+                 {~s({"model":"textdetox","scores":{"toxicity":0.9}}), 21_600}
+             }
+
+      assert kept(agent) |> Map.keys() |> Enum.map(&String.slice(&1, 0, 12)) |> Enum.sort() ==
+               [@spec_file["keyPrefix"], @spec_file["modelKeyPrefix"]]
     end
 
     test "keeps each segment of a long text under its own key", %{agent: agent} do

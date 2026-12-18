@@ -62,6 +62,79 @@ public sealed class CacheTests
         Assert.Equal(new[] { "hi", "hi ", "Hi" }, handler.Texts);
     }
 
+    /// <summary>Answers a request that names textdetox with its one score, and any other with all six; records the bodies.</summary>
+    private sealed class Models : HttpMessageHandler
+    {
+        public List<string> Bodies { get; } = new();
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var body = await request.Content!.ReadAsStringAsync(cancellationToken);
+            lock (Bodies) Bodies.Add(body);
+            var named = JsonDocument.Parse(body).RootElement.TryGetProperty("model", out var model) ? model.GetString() : null;
+            var answer = named == "original" || named is null ? Ok : "{\"model\":\"" + named + "\",\"scores\":{\"toxicity\":0.9}}";
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(answer, Encoding.UTF8, "application/json") };
+        }
+    }
+
+    [Fact]
+    public async Task KeepsEachModelsAnswerForATextApartAndNoModelsApartFromThem()
+    {
+        var handler = new Models();
+        var client = new DetoxifyClient(new HttpClient(handler), new DetoxifyOptions { ApiKey = null });
+
+        for (var round = 0; round < 2; round++)
+        {
+            Assert.Equal("original", (await client.AnalyzeAsync("hi")).Model);
+            var one = await client.AnalyzeAsync("hi", new AnalyzeOptions { Model = "textdetox" });
+            Assert.Equal(new Scores(0.9), one.Scores);
+            Assert.Null(one.Scores.Insult);
+            Assert.NotNull((await client.AnalyzeAsync("hi", new AnalyzeOptions { Model = "original" })).Scores.IdentityAttack);
+        }
+        // A text that looks like a model and a text is still only a text.
+        await client.AnalyzeAsync("9:textdetoxhi");
+
+        Assert.Equal(
+            new[]
+            {
+                "{\"text\":\"hi\"}",
+                "{\"text\":\"hi\",\"model\":\"textdetox\"}",
+                "{\"text\":\"hi\",\"model\":\"original\"}",
+                "{\"text\":\"9:textdetoxhi\"}",
+            },
+            handler.Bodies);
+    }
+
+    [Fact]
+    public async Task TakesAModelForEveryCallWhichACallMayReplaceAndRefusesOneThatIsNotAName()
+    {
+        var handler = new Models();
+        var client = new DetoxifyClient(new HttpClient(handler), new DetoxifyOptions { ApiKey = null, Cache = null, Model = "textdetox" });
+
+        Assert.Equal("textdetox", client.Model);
+        await client.AnalyzeAsync("hi");
+        await client.AnalyzeAsync("hi", new AnalyzeOptions { Model = "another" });
+        // Options that name no model leave the client's in force.
+        await client.AnalyzeSegmentsAsync("hi", new AnalyzeOptions());
+        await client.AnalyzeSegmentsAsync("hi", null);
+        Assert.Equal(
+            new string?[] { "textdetox", "another", "textdetox", "textdetox" },
+            handler.Bodies.Select(body => JsonDocument.Parse(body).RootElement.GetProperty("model").GetString()));
+
+        Assert.Equal("invalid_configuration", Assert.Throws<DetoxifyException>(() => new DetoxifyClient(new DetoxifyOptions { ApiKey = null, Model = "" })).Code);
+        var refused = await Assert.ThrowsAsync<DetoxifyException>(() => client.AnalyzeAsync("hi", new AnalyzeOptions { Model = "" }));
+        Assert.Equal("invalid_configuration", refused.Code);
+        Assert.Equal(4, handler.Bodies.Count);
+    }
+
+    [Fact]
+    public async Task AddDetoxifyBindsTheModelFromConfiguration()
+    {
+        var handler = new Recording();
+        using var provider = Provider(handler, new Dictionary<string, string?> { ["Detoxify:ApiKey"] = "", ["Detoxify:Model"] = "textdetox" });
+        Assert.Equal("textdetox", provider.GetRequiredService<DetoxifyClient>().Model);
+    }
+
     [Fact]
     public async Task DoesNotKeepAnError()
     {

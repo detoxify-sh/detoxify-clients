@@ -29,6 +29,7 @@ defmodule DetoxifySh.ClientTest do
             :timeout,
             :max_retries,
             :split_long_texts,
+            :model,
             :mode,
             :publishable_key
           ],
@@ -53,6 +54,33 @@ defmodule DetoxifySh.ClientTest do
         end)
 
       {request, response}
+    end
+  end
+
+  # Answers as the model the request names would: one score for any but the default.
+  defmodule ModelApi do
+    @six %{
+      toxicity: 0.5,
+      severe_toxicity: 0.1,
+      obscene: 0.2,
+      threat: 0,
+      insult: 0.3,
+      identity_attack: 0.4
+    }
+
+    def run(request) do
+      send(self(), {:request, request})
+
+      body =
+        case Jason.decode!(request.body) do
+          %{"model" => model} when model != "original" ->
+            %{model: model, scores: %{toxicity: 0.9}}
+
+          _ ->
+            %{model: "original", scores: @six}
+        end
+
+      {request, Req.Response.new(status: 200, body: Jason.encode!(body))}
     end
   end
 
@@ -130,6 +158,8 @@ defmodule DetoxifySh.ClientTest do
       assert_raise ArgumentError, fn -> DetoxifySh.new(max_retries: -1) end
       assert_raise ArgumentError, fn -> DetoxifySh.new(cache: [max_size: 10]) end
       assert_raise ArgumentError, fn -> DetoxifySh.new(split_long_texts: nil) end
+      assert_raise ArgumentError, fn -> DetoxifySh.new(model: "") end
+      assert_raise ArgumentError, fn -> DetoxifySh.new(model: :textdetox) end
     end
 
     test "the client's inspected form leaves out the key" do
@@ -201,8 +231,147 @@ defmodule DetoxifySh.ClientTest do
     end
   end
 
+  describe "a model" do
+    defp bodies, do: for(request <- requests(), do: Jason.decode!(request.body))
+
+    test "is none by default, and then none is sent" do
+      client = client([ok()], cache: false)
+      assert client.model == nil
+      DetoxifySh.analyze(client, "hi")
+      assert bodies() == [%{"text" => "hi"}]
+    end
+
+    test "is named for every call, and a call may name another" do
+      client = client([], cache: false, model: "textdetox", req_options: [adapter: ModelApi])
+      assert client.model == "textdetox"
+
+      assert {:ok, %DetoxifySh.Result{model: "textdetox", scores: scores}} =
+               DetoxifySh.analyze(client, "hi")
+
+      # The scores the model does not return are nil.
+      assert scores == %DetoxifySh.Scores{toxicity: 0.9}
+      assert scores.insult == nil
+
+      assert %DetoxifySh.Result{model: "another"} =
+               DetoxifySh.analyze!(client, "hi", model: "another")
+
+      assert [%DetoxifySh.Result{model: "original", scores: %{insult: 0.3}}] =
+               DetoxifySh.analyze_segments!(client, "hi", model: "original")
+
+      # A call that names none, or nil, is the client's.
+      DetoxifySh.analyze(client, "hi", model: nil)
+
+      assert bodies() == [
+               %{"text" => "hi", "model" => "textdetox"},
+               %{"text" => "hi", "model" => "another"},
+               %{"text" => "hi", "model" => "original"},
+               %{"text" => "hi", "model" => "textdetox"}
+             ]
+    end
+
+    test "comes from configuration when not given" do
+      Application.put_env(:detoxify_sh, :model, "textdetox")
+      assert DetoxifySh.new().model == "textdetox"
+      assert DetoxifySh.new(model: "another").model == "another"
+      assert DetoxifySh.new(model: nil).model == nil
+    end
+
+    test "a call refuses a model that is not a name, and an option it does not know" do
+      client = client([ok()])
+      assert_raise ArgumentError, fn -> DetoxifySh.analyze(client, "hi", model: "") end
+      assert_raise ArgumentError, fn -> DetoxifySh.analyze(client, "hi", model: 7) end
+      assert_raise ArgumentError, fn -> DetoxifySh.analyze_segments(client, "hi", modle: "x") end
+      assert requests() == []
+    end
+
+    test "must answer with toxicity, and the default model with all six" do
+      one = fn model, scores -> {200, [], Jason.encode!(%{model: model, scores: scores})} end
+      client = client([one.("textdetox", %{insult: 0.3})], cache: false)
+
+      assert {:error, %DetoxifySh.Error{code: "unexpected_response"}} =
+               DetoxifySh.analyze(client, "hi", model: "textdetox")
+
+      client = client([one.("original", %{toxicity: 0.3})], cache: false)
+
+      assert {:error, %DetoxifySh.Error{code: "unexpected_response"}} =
+               DetoxifySh.analyze(client, "hi")
+
+      # Whichever of the known scores a later model answers with as numbers, and nothing else.
+      answer = one.("later", %{toxicity: 1, insult: 0.3, threat: "high", a_new_score: 0.5})
+
+      assert {:ok, %{scores: scores}} =
+               DetoxifySh.analyze(client([answer], cache: false), "hi", model: "later")
+
+      assert scores == %DetoxifySh.Scores{toxicity: 1.0, insult: 0.3}
+    end
+
+    test "has its own longest text, and one unknown here the default's" do
+      assert DetoxifySh.max_text_lengths() ==
+               %{
+                 "original" => 12_000,
+                 "unbiased" => 2_000,
+                 "multilingual" => 12_000,
+                 "textdetox" => 1_500,
+                 "granite" => 12_000
+               }
+
+      text = String.duplicate("a", 1_500) <> "b"
+      client = client([], cache: false, req_options: [adapter: ModelApi])
+
+      assert {:ok, [_, _]} = DetoxifySh.analyze_segments(client, text, model: "textdetox")
+      assert {:ok, [_]} = DetoxifySh.analyze_segments(client, text, model: "another")
+      assert {:ok, [_]} = DetoxifySh.analyze_segments(client, text)
+    end
+
+    test "over segments has the highest of each score the first segment has" do
+      answer = fn scores -> {200, [], Jason.encode!(%{model: "later", scores: scores})} end
+
+      answers = [
+        answer.(%{toxicity: 0.2, insult: 0.5}),
+        answer.(%{toxicity: 0.9, threat: 0.8}),
+        answer.(%{toxicity: 0.4, insult: 0.1})
+      ]
+
+      text = String.duplicate("a", 2 * DetoxifySh.max_text_length()) <> "b"
+
+      assert {:ok, result} =
+               DetoxifySh.analyze(client(answers, cache: false), text, model: "later")
+
+      assert result.scores == %DetoxifySh.Scores{toxicity: 0.9, insult: 0.5}
+    end
+
+    test "with a seventh score has the highest of it among segments" do
+      answer = fn sexual_explicit ->
+        scores = Map.put(@scores, "sexual_explicit", sexual_explicit)
+        {200, [], Jason.encode!(%{model: "unbiased", scores: scores})}
+      end
+
+      # Longer than the model takes at once, so it is sent as two segments.
+      text = String.duplicate("a", 1_500) <> " " <> String.duplicate("b", 1_500)
+      client = client([answer.(0.2), answer.(0.7)], cache: false, model: "unbiased")
+
+      assert {:ok, %{model: "unbiased", scores: scores}} = DetoxifySh.analyze(client, text)
+      assert scores.sexual_explicit == 0.7
+      assert scores.insult == 0.3
+      assert length(requests()) == 2
+
+      # The default model is never asked for it.
+      assert {:ok, %{scores: %{sexual_explicit: nil}}} = DetoxifySh.analyze(client([ok()]), "hi")
+    end
+
+    test "that the account may not use is a PermissionDeniedError" do
+      refused = error(403, "model_not_allowed", %{help_url: "https://console.example.test/plan/"})
+
+      assert {:error, %DetoxifySh.PermissionDeniedError{code: "model_not_allowed"} = error} =
+               DetoxifySh.analyze(client([refused], model: "textdetox"), "hi")
+
+      assert error.help_url == "https://console.example.test/plan/"
+      assert length(requests()) == 1
+    end
+  end
+
   describe "a long text" do
-    @long String.duplicate("First part. ", 1_500) <> String.duplicate("Second part. ", 1_000)
+    @long String.duplicate("First part. ", 900) <> String.duplicate("Second part. ", 600)
 
     defp scores(toxicity, insult) do
       %DetoxifySh.Scores{
@@ -305,6 +474,35 @@ defmodule DetoxifySh.ClientTest do
       DetoxifySh.analyze(client([ok()]), "hello")
       DetoxifySh.analyze(client([ok()], base_url: "https://api.example.test"), "hello")
       assert length(requests()) == 2
+    end
+
+    test "keeps each model's answer for a text apart, and no model's apart from them" do
+      client = client([], req_options: [adapter: ModelApi])
+
+      for _round <- 1..2 do
+        assert {:ok, %{model: "original"}} = DetoxifySh.analyze(client, "hi")
+
+        assert {:ok, %{scores: %DetoxifySh.Scores{toxicity: 0.9, insult: nil}}} =
+                 DetoxifySh.analyze(client, "hi", model: "textdetox")
+
+        assert {:ok, %{model: "original", scores: %{insult: 0.3}}} =
+                 DetoxifySh.analyze(client, "hi", model: "original")
+      end
+
+      # The client's own model and a call's are one model, and one entry.
+      DetoxifySh.analyze(client([], req_options: [adapter: ModelApi], model: "textdetox"), "hi")
+
+      # A text that looks like a model and a text is still only a text.
+      DetoxifySh.analyze(client, "textdetoxhi")
+
+      assert bodies() == [
+               %{"text" => "hi"},
+               %{"text" => "hi", "model" => "textdetox"},
+               %{"text" => "hi", "model" => "original"},
+               %{"text" => "textdetoxhi"}
+             ]
+
+      assert DetoxifySh.Cache.size(DetoxifySh.Cache) == 4
     end
 
     test "never keeps an error" do

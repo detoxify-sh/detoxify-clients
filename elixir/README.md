@@ -26,6 +26,8 @@ end
 `result.scores` is a `%DetoxifySh.Scores{}` with six probabilities from 0 to 1: `toxicity`,
 `severe_toxicity`, `obscene`, `threat`, `insult` and `identity_attack`. Your application
 chooses the thresholds. `DetoxifySh.analyze!/2` returns the result and raises the error instead.
+With a model other than the default, only `toxicity` is sure to be there: see
+[Choosing a model](#choosing-a-model).
 
 Calls are synchronous. To score text without holding up the caller, run them in a `Task`.
 
@@ -65,6 +67,7 @@ DetoxifySh.new(
   base_url: "https://api.detoxify.sh", # the default
   timeout: 30_000, # milliseconds, per attempt
   max_retries: 2,
+  model: nil, # the default: the API's default model; see Choosing a model
   cache: true, # the default: the application's cache; false turns it off; or a store
   split_long_texts: true # the default; see Long texts
 )
@@ -164,9 +167,58 @@ too; pass `api_key: nil` if the same application really does both.
 This client does not sign requests with a device key, so it cannot use a publishable key locked
 to a device, and refuses the `device_key` option.
 
+## Choosing a model
+
+The API has more than one model. With none named, a text is scored by the default model,
+`original`, which returns all six scores. Name another for every call of a client, or for one
+call, which wins over the client's:
+
+```elixir
+client = DetoxifySh.new(model: "textdetox")
+
+{:ok, result} = DetoxifySh.analyze(client, "Ты замечательный человек")
+
+{:ok, result} = DetoxifySh.analyze(DetoxifySh.new(), comment, model: "textdetox")
+```
+
+`analyze_segments/3` and the `!` functions take the same option, and
+`config :detoxify_sh, model: "textdetox"` sets it for every client.
+
+`textdetox` reads many languages and returns only `toxicity`. A score a model does not return
+is `nil`, so check for it before comparing: in Elixir `nil > 0.8` is true.
+
+```elixir
+if result.scores.toxicity > 0.8 or (result.scores.insult || 0.0) > 0.8 do
+  # hold the comment for review
+end
+```
+
+- It needs a paid plan. Without one the call returns a `DetoxifySh.PermissionDeniedError` with
+  the code `model_not_allowed`, and `help_url` says where to get a plan.
+- It costs more units for each request than the default model.
+- Its longest text is 1,500 characters, and the client splits a longer one (see Long texts).
+  `DetoxifySh.max_text_lengths/0` has each model's limit.
+
+`unbiased` is English, like the default, and fairer to text that names an identity (a
+religion, a race, a sexuality). It returns the six scores and a seventh,
+`result.scores.sexual_explicit`, which no other model has: it is `nil` from any other. It needs
+no paid plan and costs the same units, and takes up to 2,000 characters in one request.
+
+`multilingual` returns the same seven scores for text in English, French, Spanish, Italian,
+Portuguese, Turkish or Russian. It needs no paid plan and costs the same units, and takes up
+to 12,000 characters in one request.
+
+`granite` is English and returns one score, `toxicity`, like `textdetox`. It is a small model
+and the quickest to answer. It needs no paid plan and costs the same units, and takes up to
+12,000 characters in one request.
+
+The client sends a model's name as it is given, so a model newer than this client can be named
+too. Each model's results are cached apart from another's.
+
 ## Long texts
 
-The API takes up to 20,000 characters in one request (`DetoxifySh.max_text_length/0`). They are
+The API takes up to 12,000 characters in one request (`DetoxifySh.max_text_length/0`), or fewer
+for a model that says so (`DetoxifySh.max_text_lengths/0`). They are
 counted as the API counts them, in UTF-16 code units: a code point above U+FFFF, such as most
 emoji, counts 2 and every other one counts 1, which is neither `String.length/1` nor
 `byte_size/1`. A longer text is sent as several requests, one after another, each cut after a
@@ -206,17 +258,17 @@ has:
 
 Match on the exception to handle one kind of problem:
 
-| Exception                            | When                                                                    |
-| ------------------------------------ | ----------------------------------------------------------------------- |
-| `DetoxifySh.InvalidRequestError`     | The text is empty or too long (`invalid_request`, `payload_too_large`). |
-| `DetoxifySh.AuthenticationError`     | The key was not accepted, or a publishable key has expired.             |
-| `DetoxifySh.PermissionDeniedError`   | A publishable key used from an origin or device it is not locked to.    |
-| `DetoxifySh.QuotaExceededError`      | The month, the anonymous day or a publishable key's units are used up.  |
-| `DetoxifySh.AccountSuspendedError`   | Unpaid usage must be paid first. See `help_url`.                        |
-| `DetoxifySh.RateLimitError`          | Too many requests in a short time.                                      |
-| `DetoxifySh.ServiceUnavailableError` | The service could not answer right now.                                 |
-| `DetoxifySh.NetworkError`            | The API could not be reached, or did not answer in time.                |
-| `DetoxifySh.Error`                   | Anything else, including codes newer than this client.                  |
+| Exception                            | When                                                                       |
+| ------------------------------------ | -------------------------------------------------------------------------- |
+| `DetoxifySh.InvalidRequestError`     | The text is empty or too long (`invalid_request`, `payload_too_large`).    |
+| `DetoxifySh.AuthenticationError`     | The key was not accepted, or a publishable key has expired.                |
+| `DetoxifySh.PermissionDeniedError`   | A publishable key used where it is not allowed, or a model the plan lacks. |
+| `DetoxifySh.QuotaExceededError`      | The month, the anonymous day or a publishable key's units are used up.     |
+| `DetoxifySh.AccountSuspendedError`   | Unpaid usage must be paid first. See `help_url`.                           |
+| `DetoxifySh.RateLimitError`          | Too many requests in a short time.                                         |
+| `DetoxifySh.ServiceUnavailableError` | The service could not answer right now.                                    |
+| `DetoxifySh.NetworkError`            | The API could not be reached, or did not answer in time.                   |
+| `DetoxifySh.Error`                   | Anything else, including codes newer than this client.                     |
 
 ```elixir
 case DetoxifySh.analyze(client, text) do
@@ -252,7 +304,7 @@ kept.
 The results live in `DetoxifySh.Cache`, a process that owns an ETS table. The `:detoxify_sh`
 application starts one when your application starts, and every client shares it, so there is
 nothing to set up. Results are kept per API address, so a client of one address never answers
-from another address's results. A request's text can be up to 20,000 characters, so at the default
+from another address's results. A request's text can be up to 12,000 characters, so at the default
 size the cache holds a few tens of megabytes at most.
 
 To size the default cache, or turn it off:
@@ -316,7 +368,8 @@ config :detoxify_sh, cache: {DetoxifySh.Cache.Redis, conn: :redix}
 What a store holds:
 
 - **The key is a hash, never the text**: `detoxify:v1:` and the SHA-256 of the API's address
-  and the text. The value is the scores as JSON.
+  and the text, or `detoxify:v3:` and the SHA-256 of the address, the model and the text for a
+  request that names a model. The value is the scores as JSON.
 - **Every Detoxify client uses the same keys and values**, so services in different languages
   share one store.
 - **A result is kept six hours** from when it was fetched. `ttl_seconds:` on either store

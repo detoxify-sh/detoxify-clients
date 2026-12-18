@@ -8,6 +8,7 @@ import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -96,13 +97,15 @@ final class ConformanceRunner {
 
     return new AnalyzeResult(
         (String) ((Map<?, ?>) expected).get("model"),
-        new Scores(
+        // A score the model does not return is not listed, and is null here as in the client.
+        Scores.of(
             (Double) scores.get("toxicity"),
             (Double) scores.get("severe_toxicity"),
             (Double) scores.get("obscene"),
             (Double) scores.get("threat"),
             (Double) scores.get("insult"),
-            (Double) scores.get("identity_attack")));
+            (Double) scores.get("identity_attack"),
+            (Double) scores.get("sexual_explicit")));
   }
 
   private static PublishableKeyOptions optionsOf(Map<?, ?> params) {
@@ -211,6 +214,16 @@ final class ConformanceRunner {
     if (client.containsKey("splitLongTexts")) {
       builder.splitLongTexts((Boolean) client.get("splitLongTexts"));
     }
+    if (client.containsKey("model")) builder.model((String) client.get("model"));
+    Map<?, ?> call = (Map<?, ?>) entry.get("call");
+    // A case with no call options plays the methods that take none.
+    AnalyzeOptions options =
+        call == null ? null : AnalyzeOptions.model((String) call.get("model"));
+    // The model in force: the call's, else the client's, else none, and then none is sent.
+    String model =
+        call != null && call.get("model") != null
+            ? (String) call.get("model")
+            : (String) client.get("model");
     String text = textOf(entry);
     // What the call returned: a result from analyze, a list of them from analyzeSegments, a
     // key from createPublishableKey.
@@ -222,15 +235,25 @@ final class ConformanceRunner {
       Detoxify detoxify = builder.build();
 
       if ("createPublishableKey".equals(method)) {
-        PublishableKeyOptions options = optionsOf((Map<?, ?>) entry.get("params"));
+        PublishableKeyOptions params = optionsOf((Map<?, ?>) entry.get("params"));
         result =
             async
-                ? detoxify.createPublishableKeyAsync(options).join()
-                : detoxify.createPublishableKey(options);
+                ? detoxify.createPublishableKeyAsync(params).join()
+                : detoxify.createPublishableKey(params);
       } else if ("analyzeSegments".equals(method)) {
-        result = async ? detoxify.analyzeSegmentsAsync(text).join() : detoxify.analyzeSegments(text);
-      } else {
+        if (options == null) {
+          result = async ? detoxify.analyzeSegmentsAsync(text).join() : detoxify.analyzeSegments(text);
+        } else {
+          result =
+              async
+                  ? detoxify.analyzeSegmentsAsync(text, options).join()
+                  : detoxify.analyzeSegments(text, options);
+        }
+      } else if (options == null) {
         result = async ? detoxify.analyzeAsync(text).join() : detoxify.analyze(text);
+      } else {
+        result =
+            async ? detoxify.analyzeAsync(text, options).join() : detoxify.analyze(text, options);
       }
     } catch (CompletionException e) {
       error = (DetoxifyException) e.getCause();
@@ -287,6 +310,7 @@ final class ConformanceRunner {
     }
     Pattern userAgent = Pattern.compile((String) cases.get("userAgent"));
     List<?> segments = (List<?>) expect.get("segments");
+    List<?> models = (List<?>) expect.get("models");
     StringBuilder sent = new StringBuilder();
     for (int index = 0; index < requests.size(); index++) {
       Map<?, ?> request = (Map<?, ?>) requests.get(index);
@@ -304,7 +328,17 @@ final class ConformanceRunner {
         continue;
       }
       assertEquals("/v1/analyze", request.get("path"));
-      assertEquals(Collections.singleton("text"), body.keySet());
+      assertEquals(
+          model == null
+              ? Collections.singleton("text")
+              : new HashSet<>(Arrays.asList("text", "model")),
+          body.keySet());
+      if (models == null) {
+        assertEquals(model, body.get("model"), "model of request " + index);
+      } else {
+        assertTrue(index < models.size(), "more requests than models");
+        assertEquals(models.get(index), body.get("model"), "model of request " + index);
+      }
       if (segments == null) {
         assertEquals(text, body.get("text"));
       } else {
@@ -313,6 +347,9 @@ final class ConformanceRunner {
         assertEquals(((Double) segments.get(index)).intValue(), segment.length(), "segment " + index);
         sent.append(segment);
       }
+    }
+    if (models != null && !"createPublishableKey".equals(method)) {
+      assertEquals(models.size(), requests.size(), "requests for the models listed");
     }
     if (segments != null) {
       assertEquals(segments.size(), requests.size());

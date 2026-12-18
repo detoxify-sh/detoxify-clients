@@ -20,6 +20,15 @@ struct CacheFile: Decodable {
         var testDescription: String { key }
     }
 
+    struct ModelKey: Decodable, Sendable, CustomTestStringConvertible {
+        var baseUrl: String
+        var model: String
+        var text: String
+        var key: String
+
+        var testDescription: String { key }
+    }
+
     struct Value: Decodable, Sendable, CustomTestStringConvertible {
         var value: String
         var result: AnalyzeResult
@@ -28,9 +37,11 @@ struct CacheFile: Decodable {
     }
 
     var keyPrefix: String
+    var modelKeyPrefix: String
     var ttlSeconds: Int
     var timeoutMs: Int
     var keys: [Key]
+    var modelKeys: [ModelKey]
     var values: [Value]
     var invalidValues: [String]
 }
@@ -126,6 +137,7 @@ private func client(
 @Suite struct CacheFormatTests {
     @Test func agreesWithTheSharedNumbers() {
         #expect(DetoxifyClient.cacheKeyPrefix == cacheFile.keyPrefix)
+        #expect(DetoxifyClient.modelCacheKeyPrefix == cacheFile.modelKeyPrefix)
         #expect(DetoxifyClient.cacheTTLSeconds == cacheFile.ttlSeconds)
         #expect(DetoxifyClient.defaultCacheTimeout == .milliseconds(cacheFile.timeoutMs))
     }
@@ -137,6 +149,19 @@ private func client(
         // A slash at the end of the address, or several, changes nothing.
         let slashed = URL(string: example.baseUrl + "//")!
         #expect(DetoxifyClient.cacheKey(baseURL: slashed, text: example.text) == example.key)
+    }
+
+    @Test(arguments: cacheFile.modelKeys)
+    func makesTheSharedKeyOfARequestThatNamesAModel(_ example: CacheFile.ModelKey) {
+        let base = URL(string: example.baseUrl)!
+        let key = DetoxifyClient.cacheKey(baseURL: base, text: example.text, model: example.model)
+        #expect(key == example.key)
+        let slashed = URL(string: example.baseUrl + "//")!
+        #expect(
+            DetoxifyClient.cacheKey(baseURL: slashed, text: example.text, model: example.model)
+                == example.key)
+        // Never the key of the same text with no model.
+        #expect(key != DetoxifyClient.cacheKey(baseURL: base, text: example.text))
     }
 
     @Test(arguments: cacheFile.values)
@@ -161,11 +186,34 @@ private func client(
                 continue
             }
             #expect(Set(fields.keys) == ["model", "scores"])
-            #expect(
-                Set(scores.keys) == [
-                    "toxicity", "severe_toxicity", "obscene", "threat", "insult", "identity_attack",
-                ])
+            // The scores the result has: all six for the default model, fewer for another.
+            guard case .object(let expected) = try JSON.from(example.result.scores) else {
+                Issue.record("the scores are not an object")
+                continue
+            }
+            #expect(scores == expected)
+            #expect(example.result.model != "original" || scores.count == 6)
         }
+    }
+
+    @Test func writesAOneScoreResultWithThatScoreAlone() throws {
+        let result = AnalyzeResult(model: "textdetox", scores: Scores(toxicity: 0.9))
+        #expect(
+            try DetoxifyClient.encodeCached(result)
+                == #"{"model":"textdetox","scores":{"toxicity":0.9}}"#)
+    }
+
+    @Test func writesTheScoresInTheAPIsOrder() throws {
+        let written = try DetoxifyClient.encodeCached(
+            AnalyzeResult(
+                model: "original",
+                scores: Scores(
+                    toxicity: 0.5, severeToxicity: 0.5, obscene: 0.5, threat: 0.5, insult: 0.5,
+                    identityAttack: 0.5)))
+        #expect(
+            written
+                == #"{"model":"original","scores":{"toxicity":0.5,"severe_toxicity":0.5,"#
+                + #""obscene":0.5,"threat":0.5,"insult":0.5,"identity_attack":0.5}}"#)
     }
 }
 
@@ -191,6 +239,27 @@ private func client(
         #expect(calls.current == 2)
     }
 
+    @Test func keepsAModelsResultApartFromAnothersAndFromNoModels() async throws {
+        let store = FakeStore()
+        let calls = Locked(0)
+        let client = client(host: "store-models.test", store: store, calls: calls)
+        _ = try await client.analyze("same")
+        _ = try await client.analyze("same", model: "textdetox")
+        _ = try await client.analyze("same", model: "original")
+        #expect(calls.current == 3)
+        _ = try await client.analyze("same")
+        _ = try await client.analyze("same", model: "textdetox")
+        _ = try await client.analyze("same", model: "original")
+        #expect(calls.current == 3)
+        let base = client.baseURL
+        #expect(
+            Set(store.kept.current.keys) == [
+                DetoxifyClient.cacheKey(baseURL: base, text: "same"),
+                DetoxifyClient.cacheKey(baseURL: base, text: "same", model: "textdetox"),
+                DetoxifyClient.cacheKey(baseURL: base, text: "same", model: "original"),
+            ])
+    }
+
     @Test func neverHoldsTheText() async throws {
         let store = FakeStore()
         let text = "a sentence nobody else should read"
@@ -214,7 +283,7 @@ private func client(
         let store = FakeStore()
         let calls = Locked(0)
         let client = client(host: "store-segments.test", store: store, calls: calls)
-        let text = String(repeating: "A sentence. ", count: 2000)  // 24,000 code units
+        let text = String(repeating: "A sentence. ", count: 1200)  // 14,400 code units
         let segments = try await client.analyzeSegments(text).count
         #expect(segments == 2)
         #expect(Set(store.writes.current.map(\.key)).count == segments)

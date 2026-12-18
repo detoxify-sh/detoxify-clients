@@ -1,5 +1,23 @@
-/** The longest text the API takes in one request, in UTF-16 code units (a string's `length`). */
-export const MAX_TEXT_LENGTH = 20_000;
+/**
+ * The longest text the API takes in one request, in UTF-16 code units (a string's `length`),
+ * when no model is named.
+ */
+export const MAX_TEXT_LENGTH = 12_000;
+
+/** The longest text each model takes. A model that costs more to run takes less at once. */
+export const MAX_TEXT_LENGTHS: Readonly<Record<string, number>> = {
+  original: MAX_TEXT_LENGTH,
+  unbiased: 2_000,
+  multilingual: 12_000,
+  textdetox: 1_500,
+  granite: 12_000,
+};
+
+/** Where a text for this model is split: its own limit, or the default's for one unknown here. */
+export const maxTextLengthOf = (model: string | undefined): number =>
+  model !== undefined && Object.hasOwn(MAX_TEXT_LENGTHS, model)
+    ? MAX_TEXT_LENGTHS[model]!
+    : MAX_TEXT_LENGTH;
 
 const isSpace = (character: string | undefined) =>
   character === " " || character === "\t" || character === "\n" || character === "\r";

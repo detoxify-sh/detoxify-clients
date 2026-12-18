@@ -94,7 +94,7 @@ void main() {
   });
 
   group('a long text', () {
-    final long = '${'First part. ' * 1500}${'Second part. ' * 1000}';
+    final long = '${'First part. ' * 900}${'Second part. ' * 600}';
 
     test("is sent in segments, and analyze returns each score's highest",
         () async {

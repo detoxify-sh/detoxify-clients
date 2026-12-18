@@ -50,6 +50,20 @@ public sealed class CacheStoreTests
         }
     }
 
+    /// <summary>Answers each request's body with what it is told to.</summary>
+    private sealed class Answering : HttpMessageHandler
+    {
+        private readonly Func<string, string> _answer;
+
+        public Answering(Func<string, string> answer) => _answer = answer;
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var body = await request.Content!.ReadAsStringAsync(cancellationToken);
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(_answer(body), Encoding.UTF8, "application/json") };
+        }
+    }
+
     /// <summary>A store in a dictionary, which remembers the lifetimes it was given.</summary>
     private class MemoryStore : IDetoxifyCacheStore
     {
@@ -95,9 +109,10 @@ public sealed class CacheStoreTests
     private static AnalyzeResult ResultOf(JsonElement json)
     {
         var scores = json.GetProperty("scores");
-        double Score(string name) => scores.GetProperty(name).GetDouble();
+        // A score the result does not list is absent: null.
+        double? Score(string name) => scores.TryGetProperty(name, out var score) ? score.GetDouble() : null;
         return new AnalyzeResult(json.GetProperty("model").GetString()!, new Scores(
-            Score("toxicity"), Score("severe_toxicity"), Score("obscene"), Score("threat"), Score("insult"), Score("identity_attack")));
+            scores.GetProperty("toxicity").GetDouble(), Score("severe_toxicity"), Score("obscene"), Score("threat"), Score("insult"), Score("identity_attack"), Score("sexual_explicit")));
     }
 
     private static void AssertSame(AnalyzeResult expected, AnalyzeResult? actual)
@@ -121,6 +136,53 @@ public sealed class CacheStoreTests
             // The address without the slashes at its end.
             Assert.Equal(entry.GetProperty("key").GetString(), CacheCodec.Key(baseUrl + "//", text));
         }
+    }
+
+    [Fact]
+    public void MakesTheKeysOfARequestThatNamesAModel()
+    {
+        Assert.Equal(CacheCodec.KeyPrefix, Spec.GetProperty("keyPrefix").GetString());
+        Assert.Equal(CacheCodec.ModelKeyPrefix, Spec.GetProperty("modelKeyPrefix").GetString());
+        var keys = Spec.GetProperty("modelKeys").EnumerateArray().ToList();
+        Assert.NotEmpty(keys);
+        foreach (var entry in keys)
+        {
+            var baseUrl = entry.GetProperty("baseUrl").GetString()!;
+            var model = entry.GetProperty("model").GetString()!;
+            var text = entry.GetProperty("text").GetString()!;
+            Assert.Equal(entry.GetProperty("key").GetString(), CacheCodec.Key(baseUrl, text, model));
+            Assert.Equal(entry.GetProperty("key").GetString(), CacheCodec.Key(baseUrl + "//", text, model));
+        }
+    }
+
+    [Fact]
+    public async Task KeepsANamedModelsResultsUnderKeysOfTheirOwnAndNoModelsWhereTheyWere()
+    {
+        const string OneScore = "{\"model\":\"textdetox\",\"scores\":{\"toxicity\":0.9}}";
+        var store = new MemoryStore();
+        var bodies = new List<string>();
+        var api = new Answering(body =>
+        {
+            lock (bodies) bodies.Add(body);
+            return body.Contains("\"model\":\"textdetox\"") ? OneScore : Ok;
+        });
+        using var client = new DetoxifyClient(new HttpClient(api), new DetoxifyOptions { ApiKey = null, BaseUrl = BaseUrl, CacheStore = store });
+
+        // Each twice: the second is answered by the store, one entry each.
+        for (var round = 0; round < 2; round++)
+        {
+            Assert.Equal("original", (await client.AnalyzeAsync("hello")).Model);
+            var named = await client.AnalyzeAsync("hello", new AnalyzeOptions { Model = "textdetox" });
+            Assert.Equal("textdetox", named.Model);
+            Assert.Equal(new Scores(0.9), named.Scores);
+        }
+
+        Assert.Equal(new[] { "{\"text\":\"hello\"}", "{\"text\":\"hello\",\"model\":\"textdetox\"}" }, bodies);
+        Assert.Equal(2, store.Values.Count);
+        Assert.Equal(Ok, store.Values[CacheCodec.Key(BaseUrl, "hello")]);
+        Assert.Equal(OneScore, store.Values[CacheCodec.Key(BaseUrl, "hello", "textdetox")]);
+        Assert.StartsWith(Spec.GetProperty("keyPrefix").GetString()!, CacheCodec.Key(BaseUrl, "hello"));
+        Assert.StartsWith(Spec.GetProperty("modelKeyPrefix").GetString()!, CacheCodec.Key(BaseUrl, "hello", "textdetox"));
     }
 
     [Fact]
@@ -159,6 +221,16 @@ public sealed class CacheStoreTests
         // Written compactly, as the first of them is.
         var first = values[0].GetProperty("value").GetString()!;
         Assert.Equal(first, CacheCodec.Encode(CacheCodec.Decode(first)!));
+        // Only the scores a result has are written, in the API's order.
+        Assert.Equal("{\"model\":\"textdetox\",\"scores\":{\"toxicity\":0.9}}", CacheCodec.Encode(new AnalyzeResult("textdetox", new Scores(0.9))));
+        Assert.Equal(
+            "{\"model\":\"a-later-model\",\"scores\":{\"toxicity\":0.9,\"insult\":0.7}}",
+            CacheCodec.Encode(new AnalyzeResult("a-later-model", new Scores(0.9, insult: 0.7))));
+        foreach (var entry in values)
+        {
+            var written = CacheCodec.Encode(ResultOf(entry.GetProperty("result")));
+            AssertSame(ResultOf(entry.GetProperty("result")), CacheCodec.Decode(written));
+        }
     }
 
     [Fact]
@@ -234,7 +306,7 @@ public sealed class CacheStoreTests
     {
         var store = new MemoryStore();
         var api = new Api();
-        var text = string.Join(" ", Enumerable.Repeat("A sentence of some words.", 1500));
+        var text = string.Join(" ", Enumerable.Repeat("A sentence of some words.", 900));
         var segments = Segments.Of(text);
         Assert.True(segments.Count > 1);
         await Client(api, store).AnalyzeAsync(text);

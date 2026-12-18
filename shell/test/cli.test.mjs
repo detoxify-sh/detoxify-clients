@@ -7,6 +7,8 @@
  * machine's `sh`.
  */
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { after, beforeEach, describe, test } from "node:test";
 
@@ -21,6 +23,21 @@ const SCORES = {
   identity_attack: 0.00014,
 };
 const RESULT = { model: "original", scores: SCORES };
+/** What a model with one score answers. */
+const ONE = { model: "textdetox", scores: { toxicity: 0.9 } };
+/** What a model with a seventh score answers. */
+const SEVEN = { model: "unbiased", scores: { ...SCORES, sexual_explicit: 0.3 } };
+const SCORE_NAMES = Object.keys(SEVEN.scores);
+/** The cache format every client shares; the script's files follow its keys and values. */
+const CACHE = JSON.parse(
+  readFileSync(new URL("../../conformance/cache.json", import.meta.url), "utf8"),
+);
+/** The name of the file a result is kept in. */
+const entryName = (baseUrl, text, model) =>
+  (model === undefined ? "" : "v3-") +
+  createHash("sha256")
+    .update(model === undefined ? `${baseUrl}\n${text}` : `${baseUrl}\n${model}\n${text}`)
+    .digest("hex");
 const KEY = "dtx_cli_test_0123456789abcdef";
 const PUBLISHABLE = "dtxp_cli_test_0123456789abcdef";
 const MINTED = {
@@ -72,6 +89,8 @@ const overloaded = () => ({
   body: { error: { code: "overloaded", message: "Busy." } },
 });
 const DEAD = "http://127.0.0.1:1";
+/** Answers a request that names the one-score model as that model does. */
+const byModel = (seen) => (seen.body.model === "textdetox" ? { body: ONE } : {});
 const expired = () => ({
   status: 401,
   body: { error: { code: "publishable_key_expired", message: "Expired." } },
@@ -119,6 +138,28 @@ for (const machine of machines) {
         assert.deepEqual(
           requests.map((request) => request.headers.authorization),
           [undefined, `Bearer ${KEY}`, "Bearer dtx_other", undefined],
+        );
+      });
+
+      test("the model", async () => {
+        const env = { DETOXIFY_MODEL: "textdetox" };
+
+        await run(["--no-cache", "one"]);
+        await run(["--no-cache", "two"], { env });
+        await run(["--no-cache", "--model", "another", "three"], { env });
+        await run(["--no-cache", "-m", 'odd "name" \\', "four"]);
+        // An empty option names none, whatever the variable says.
+        await run(["--no-cache", "--model=", "five"], { env });
+
+        assert.deepEqual(
+          requests.map((request) => request.body),
+          [
+            { text: "one" },
+            { text: "two", model: "textdetox" },
+            { text: "three", model: "another" },
+            { text: "four", model: 'odd "name" \\' },
+            { text: "five" },
+          ],
         );
       });
 
@@ -257,7 +298,7 @@ for (const machine of machines) {
       });
 
       test("splitting", async () => {
-        const long = "word ".repeat(5000);
+        const long = "word ".repeat(3000);
 
         await run([], { stdin: long });
         assert.equal(requests.length, 2);
@@ -332,6 +373,9 @@ for (const machine of machines) {
         [["--create-publishable-key", "--max-units", "010"], {}, "--max-units"],
         [["--create-publishable-key=now"], {}, "--create-publishable-key"],
         [["--publishable-key", "dtxp_a\nb", "x"], { DETOXIFY_MODE: "client" }, "line break"],
+        [["--model", "text\ndetox", "x"], {}, "--model"],
+        [["x"], { DETOXIFY_MODEL: "text\ndetox" }, "DETOXIFY_MODEL"],
+        [["x", "--model"], {}, "--model"],
       ]) {
         const ran = await run(args, { env });
 
@@ -384,7 +428,7 @@ for (const machine of machines) {
 
     test("a long text: the highest of each score, or every segment's", async () => {
       const second = { ...SCORES, toxicity: 0.05, threat: 0.4 };
-      const long = "word ".repeat(5000);
+      const long = "word ".repeat(3000);
 
       answer = (_, index) => ({ body: { model: "original", scores: index ? second : SCORES } });
       const highest = await run(["--no-cache"], { stdin: long });
@@ -404,6 +448,165 @@ for (const machine of machines) {
 
       assert.match(table.stdout, /^segment 1 of 2\ntoxicity +0\.91\n/);
       assert.match(table.stdout, /\n\nsegment 2 of 2\ntoxicity +0\.05\n/);
+    });
+
+    test("a model with a seventh score has it in the JSON, the table, a threshold and the highest", async () => {
+      answer = () => ({ body: SEVEN });
+      const args = ["--no-cache", "--model", "unbiased"];
+      const json = await run([...args, "hello"]);
+
+      assert.equal(json.stdout, `${JSON.stringify(SEVEN)}\n`);
+      const table = await run([...args, "--table", "hello"]);
+
+      assert.match(table.stdout, /\nidentity_attack +0\.00014\nsexual_explicit  0\.3\n$/);
+      // The default model may have it too, and is not asked for it.
+      answer = () => ({ body: { model: "original", scores: SEVEN.scores } });
+      assert.deepEqual(
+        JSON.parse((await run(["--no-cache", "hello"])).stdout).scores,
+        SEVEN.scores,
+      );
+
+      const calm = { ...SCORES, toxicity: 0.1, insult: 0.1 };
+      const parts = [
+        { ...calm, sexual_explicit: 0.2 },
+        { ...calm, sexual_explicit: 0.7 },
+      ];
+
+      requests.length = 0;
+      answer = (_, index) => ({ body: { model: "unbiased", scores: parts[index] } });
+      const long = await run(args, { stdin: "word ".repeat(500) });
+
+      assert.deepEqual(
+        requests.map((request) => request.text.length),
+        [2000, 500],
+      );
+      assert.deepEqual(JSON.parse(long.stdout).scores, parts[1]);
+      // Only the seventh score reaches this threshold.
+      for (const [threshold, status] of [
+        ["0.7", 1],
+        ["0.71", 0],
+      ]) {
+        requests.length = 0;
+        const ran = await run([...args, "-q", "-t", threshold], { stdin: "word ".repeat(500) });
+
+        assert.equal(ran.status, status);
+      }
+    });
+
+    describe("a model with one score", () => {
+      test("prints the scores it has, as JSON and for reading", async () => {
+        answer = byModel;
+        const json = await run(["--no-cache", "--model", "textdetox", "hello"]);
+
+        assert.equal(json.stdout, '{"model":"textdetox","scores":{"toxicity":0.9}}\n');
+        const table = await run(["--no-cache", "--model", "textdetox", "--table", "hello"]);
+
+        assert.equal(table.stdout, "toxicity         0.9\n");
+        const each = await run(["--no-cache", "--model", "textdetox", "--segments", "hello"]);
+
+        assert.deepEqual(JSON.parse(each.stdout), [ONE]);
+      });
+
+      test("reaches a threshold by the scores it has", async () => {
+        answer = byModel;
+        const args = ["--no-cache", "--quiet", "--model", "textdetox"];
+
+        assert.equal((await run([...args, "-t", "0.9", "hello"])).status, 1);
+        assert.equal((await run([...args, "-t", "0.95", "hello"])).status, 0);
+        // A score that is not there reaches nothing, even a threshold of 0.
+        answer = () => ({ body: { model: "textdetox", scores: { toxicity: 0 } } });
+        assert.equal((await run([...args, "-t", "0", "hello"])).status, 1);
+        answer = () => ({ body: { model: "textdetox", scores: { toxicity: 0, insult: null } } });
+        assert.equal((await run([...args, "-t", "0.01", "hello"])).status, 0);
+      });
+
+      test("is split at its own limit, and a long text has the highest of the scores the first part has", async () => {
+        const long = "word ".repeat(500);
+        const parts = [
+          { toxicity: 0.2, insult: 0.1 },
+          { toxicity: 0.7, threat: 0.99 },
+        ];
+
+        answer = (_, index) => ({ body: { model: "a-later-model", scores: parts[index] } });
+        const highest = await run(["--no-cache", "--model", "a-later-model"], {
+          stdin: long,
+          env: { DETOXIFY_MODEL: "textdetox" },
+        });
+
+        // A model unknown here takes what the default takes: one request.
+        assert.equal(requests.length, 1);
+        assert.deepEqual(JSON.parse(highest.stdout).scores, parts[0]);
+
+        requests.length = 0;
+        const split = await run(["--no-cache", "--table"], {
+          stdin: long,
+          env: { DETOXIFY_MODEL: "textdetox" },
+        });
+
+        assert.deepEqual(
+          requests.map((request) => [request.body.model, request.text.length]),
+          [
+            ["textdetox", 1500],
+            ["textdetox", 1000],
+          ],
+        );
+        assert.equal(split.stdout, "toxicity         0.7\ninsult           0.1\n");
+
+        requests.length = 0;
+        const each = await run(["--no-cache", "--segments", "--table", "-m", "textdetox"], {
+          stdin: long,
+        });
+
+        assert.equal(
+          each.stdout,
+          [
+            "segment 1 of 2",
+            "toxicity         0.2",
+            "insult           0.1",
+            "",
+            "segment 2 of 2",
+            "toxicity         0.7",
+            "threat           0.99",
+            "",
+          ].join("\n"),
+        );
+      });
+
+      test("without toxicity, or the default model without all six, is not a result", async () => {
+        for (const body of [
+          { model: "textdetox", scores: { insult: 0.3 } },
+          { model: "original", scores: { toxicity: 0.4 } },
+        ]) {
+          answer = () => ({ body });
+          const ran = await run(["--no-cache", "--model", "textdetox", "hello"]);
+
+          assert.equal(ran.status, 10);
+          assert.equal(JSON.parse(ran.stderr).error.code, "unexpected_response");
+        }
+      });
+
+      test("refused for the plan is a permission error", async () => {
+        answer = () => ({
+          status: 403,
+          body: {
+            error: {
+              code: "model_not_allowed",
+              message: "Not on this plan.",
+              help_url: "https://console.example.test/plan/",
+            },
+          },
+        });
+        const ran = await run(["--model", "textdetox", "hello"]);
+
+        assert.equal(ran.status, 18);
+        assert.equal(requests.length, 1);
+        const { error } = JSON.parse(ran.stderr);
+
+        assert.deepEqual(
+          [error.kind, error.code, error.help_url],
+          ["PermissionDenied", "model_not_allowed", "https://console.example.test/plan/"],
+        );
+      });
     });
 
     test("an error for reading: the message, its details, where to go and when to retry", async () => {
@@ -557,11 +760,11 @@ for (const machine of machines) {
         const env = { ...client, DETOXIFY_CACHE_DIR: "fetched" };
         const args = ["--publishable-key-command", printing(PUBLISHABLE)];
 
-        await run(args, { env, stdin: "word ".repeat(5000), before: fresh });
+        await run(args, { env, stdin: "word ".repeat(3000), before: fresh });
         assert.equal(requests.length, 2);
         assert.equal(await runs(), 1);
 
-        await run(args, { env, stdin: "word ".repeat(5000), before: fresh });
+        await run(args, { env, stdin: "word ".repeat(3000), before: fresh });
         assert.equal(requests.length, 2);
         assert.equal(await runs(), 0);
       });
@@ -575,7 +778,7 @@ for (const machine of machines) {
             "--publishable-key-command",
             'echo run >> key-runs; echo "dtxp_$(grep -c run key-runs)"',
           ],
-          { env: client, stdin: "word ".repeat(5000), before: fresh },
+          { env: client, stdin: "word ".repeat(3000), before: fresh },
         );
 
         assert.equal(ran.status, 0, ran.stderr);
@@ -780,6 +983,179 @@ for (const machine of machines) {
         await run(["another remark"], { env });
         await run(["--base-url", `${machine.url}/elsewhere`, "a secret remark"], { env });
         assert.equal(requests.length, 3);
+      });
+
+      test("keeps each model's result for a text apart, and no model's apart from them", async () => {
+        const env = { DETOXIFY_CACHE_DIR: "models" };
+
+        answer = byModel;
+        for (let round = 0; round < 2; round += 1) {
+          const none = await run(["hi"], { env });
+          const one = await run(["--model", "textdetox", "hi"], { env });
+          const named = await run(["hi"], { env: { ...env, DETOXIFY_MODEL: "original" } });
+
+          assert.deepEqual(JSON.parse(none.stdout), RESULT);
+          assert.deepEqual(JSON.parse(one.stdout), ONE);
+          assert.deepEqual(JSON.parse(named.stdout), RESULT);
+        }
+        // A text that looks like a model and a text is still only a text.
+        await run(["textdetox\nhi"], { env });
+
+        assert.deepEqual(
+          requests.map((request) => request.body),
+          [
+            { text: "hi" },
+            { text: "hi", model: "textdetox" },
+            { text: "hi", model: "original" },
+            { text: "textdetox\nhi" },
+          ],
+        );
+        assert.deepEqual(
+          (await inDir("models", "ls")).stdout.trim().split(/\r?\n/).sort(),
+          [
+            entryName(machine.url, "hi"),
+            entryName(machine.url, "hi", "textdetox"),
+            entryName(machine.url, "hi", "original"),
+            entryName(machine.url, "textdetox\nhi"),
+          ].sort(),
+        );
+
+        // A named model's results count toward the size, and are cleared with the rest.
+        await run(["--cache-size", "2", "--model", "textdetox", "more"], { env });
+        assert.equal(Number((await inDir("models", "ls | wc -l")).stdout), 2);
+        await run(["--clear-cache"], { env });
+        assert.equal((await inDir("models", "ls")).stdout.trim(), "");
+      });
+
+      test("keeps a one-score result as the API's own JSON, under the model's name of file", async () => {
+        const env = { DETOXIFY_CACHE_DIR: "one-score" };
+
+        answer = () => ({ body: { model: "textdetox", scores: { more: 1, toxicity: 0.9 } } });
+        await run(["--model", "textdetox", "hello"], { env });
+        const again = await run(["--model", "textdetox", "hello"], { env });
+
+        assert.equal(requests.length, 1);
+        assert.deepEqual(JSON.parse(again.stdout), ONE);
+        const files = (await inDir("one-score", "ls -A && sed 1d ./*")).stdout;
+
+        assert.equal(
+          files.replaceAll("\r", ""),
+          `${entryName(machine.url, "hello", "textdetox")}\n${JSON.stringify(ONE)}\n`,
+        );
+      });
+
+      test("does not read a named model's result kept when there were six scores, and clears it", async () => {
+        const env = { DETOXIFY_CACHE_DIR: "six-scores" };
+        const old = entryName(machine.url, "hello", "unbiased").replace(/^v3-/, "v2-");
+        const six = JSON.stringify({ model: "unbiased", scores: SCORES });
+
+        answer = () => ({ body: SEVEN });
+        await machine.shell(
+          [
+            `mkdir -p ${quote(`${machine.dir}/six-scores`)} && cd ${quote(`${machine.dir}/six-scores`)} || exit 1`,
+            `{ date +%s; printf '%s\\n' ${quote(six)}; } > ${quote(old)}`,
+          ].join("\n"),
+        );
+        const ran = await run(["--model", "unbiased", "hello"], { env });
+
+        assert.equal(requests.length, 1);
+        assert.deepEqual(JSON.parse(ran.stdout), SEVEN);
+        assert.equal(Number((await inDir("six-scores", "ls | wc -l")).stdout), 2);
+        await run(["--clear-cache"], { env });
+        assert.equal((await inDir("six-scores", "ls")).stdout.trim(), "");
+      });
+
+      describe("the shared cache format", () => {
+        // No request may leave for the addresses in the examples: a curl of our own stands
+        // in front of the real one, and fails. A result then printed came from the file.
+        const noCurl = [
+          "mkdir -p no-curl",
+          "printf '#!/bin/sh\\nexit 7\\n' > no-curl/curl",
+          "chmod +x no-curl/curl",
+          'PATH="$PWD/no-curl:$PATH"; export PATH',
+        ].join("\n");
+        /** Puts `value` in the cache as the result fetched just now for the entry `name`. */
+        const keep = (dir, name, value) =>
+          machine.shell(
+            [
+              `mkdir -p ${quote(`${machine.dir}/${dir}`)} && cd ${quote(`${machine.dir}/${dir}`)} || exit 1`,
+              `{ date +%s; printf '%s\\n' ${quote(value)}; } > ${quote(name)}`,
+            ].join("\n"),
+          );
+        const stored = JSON.stringify(RESULT);
+
+        test("a file's name is the example key of its address, model and text", async () => {
+          assert.equal(CACHE.keyPrefix, "detoxify:v1:");
+          assert.equal(CACHE.modelKeyPrefix, "detoxify:v3:");
+
+          for (const [index, example] of [...CACHE.keys, ...CACHE.modelKeys].entries()) {
+            const { baseUrl, text, model, key } = example;
+            // Without a model the name is the key's hash, as it always was; with one,
+            // "v3-" in place of the prefix, which no file's name could hold on Windows.
+            const name =
+              model === undefined
+                ? key.slice(CACHE.keyPrefix.length)
+                : `v3-${key.slice(CACHE.modelKeyPrefix.length)}`;
+
+            assert.equal(name, entryName(baseUrl, text, model));
+            const dir = `example-${index}`;
+            const args = ["--base-url", baseUrl, "--retries", "0"];
+
+            if (model !== undefined) args.push("--model", model);
+            const missed = await run([...args, "--", text], {
+              env: { DETOXIFY_CACHE_DIR: dir },
+              before: noCurl,
+            });
+
+            assert.equal(missed.status, 17, key);
+            await keep(dir, name, stored);
+            const found = await run([...args, "--", text], {
+              env: { DETOXIFY_CACHE_DIR: dir },
+              before: noCurl,
+            });
+
+            assert.equal(found.status, 0, `${key}: ${found.stderr}`);
+            assert.deepEqual(JSON.parse(found.stdout), RESULT);
+          }
+          assert.equal(requests.length, 0);
+        });
+
+        test("reads every example value, with only the scores it has, in the API's order", async () => {
+          for (const [index, { value, result }] of CACHE.values.entries()) {
+            const dir = `value-${index}`;
+            const model = result.model === "original" ? undefined : result.model;
+            const args = model === undefined ? ["hello"] : ["--model", model, "hello"];
+
+            await keep(dir, entryName(machine.url, "hello", model), value);
+            const ran = await run(args, { env: { DETOXIFY_CACHE_DIR: dir } });
+
+            assert.equal(ran.status, 0, `${value}: ${ran.stderr}`);
+            assert.deepEqual(JSON.parse(ran.stdout), result);
+            assert.deepEqual(
+              Object.keys(JSON.parse(ran.stdout).scores),
+              SCORE_NAMES.filter((name) => name in result.scores),
+            );
+          }
+          assert.equal(requests.length, 0);
+        });
+
+        test("an example that is not a value is a miss, and is replaced", async () => {
+          for (const [index, value] of CACHE.invalidValues.entries()) {
+            const dir = `invalid-${index}`;
+            const name = entryName(machine.url, "hello");
+
+            requests.length = 0;
+            await keep(dir, name, value);
+            const ran = await run(["hello"], { env: { DETOXIFY_CACHE_DIR: dir } });
+
+            assert.equal(requests.length, 1, value);
+            assert.deepEqual(JSON.parse(ran.stdout), RESULT);
+            assert.equal(
+              (await inDir(dir, `sed 1d ${name}`)).stdout.replaceAll("\r", ""),
+              `${stored}\n`,
+            );
+          }
+        });
       });
 
       test("an error is not kept", async () => {

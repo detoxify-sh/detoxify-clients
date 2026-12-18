@@ -37,15 +37,25 @@ use DetoxifySh\Exception\ServiceUnavailableException;
 final class Client
 {
     /** This library's version, sent in its User-Agent: the one in the repository's VERSION. */
-    public const VERSION = '1.2.0';
+    public const VERSION = '2.0.0';
 
     public const DEFAULT_BASE_URL = 'https://api.detoxify.sh';
 
     /**
-     * The longest text the API takes in one request, in UTF-16 code units: a character beyond
-     * U+FFFF (most emoji) counts 2. `Segments::length()` counts a string this way.
+     * The longest text the API takes in one request when no model is named, in UTF-16 code
+     * units: a character beyond U+FFFF (most emoji) counts 2. `Segments::length()` counts a
+     * string this way.
      */
-    public const MAX_TEXT_LENGTH = 20_000;
+    public const MAX_TEXT_LENGTH = 12_000;
+
+    /** The longest text each model takes. A model that costs more to run takes less at once. */
+    public const MAX_TEXT_LENGTHS = [
+        'original' => self::MAX_TEXT_LENGTH,
+        'unbiased' => 2_000,
+        'multilingual' => 12_000,
+        'textdetox' => 1_500,
+        'granite' => 12_000,
+    ];
 
     /** The default for `$apiKey`: read DETOXIFY_API_KEY. */
     public const FROM_ENVIRONMENT = "\0detoxify:from-environment";
@@ -70,6 +80,15 @@ final class Client
 
     private const SCORE_FIELDS = [
         'toxicity', 'severe_toxicity', 'obscene', 'threat', 'insult', 'identity_attack',
+        'sexual_explicit',
+    ];
+
+    /** The model whose answer always has its six scores. */
+    private const ORIGINAL_MODEL = 'original';
+
+    /** The six `original` always answers with; `sexual_explicit` is another model's. */
+    private const ORIGINAL_FIELDS = [
+        'toxicity', 'severe_toxicity', 'obscene', 'threat', 'insult', 'identity_attack',
     ];
 
     private const ERROR_CLASSES = [
@@ -78,6 +97,7 @@ final class Client
         'unauthorized' => AuthenticationException::class,
         'publishable_key_expired' => AuthenticationException::class,
         'key_not_allowed' => PermissionDeniedException::class,
+        'model_not_allowed' => PermissionDeniedException::class,
         'publishable_key_exhausted' => QuotaExceededException::class,
         'quota_exceeded' => QuotaExceededException::class,
         'anonymous_quota_exceeded' => QuotaExceededException::class,
@@ -94,6 +114,9 @@ final class Client
     /** What every key in a store starts with. The version is here, so a later format is never read as this one. */
     public const CACHE_KEY_PREFIX = 'detoxify:v1:';
 
+    /** What a store's key starts with for a request that names a model. */
+    public const MODEL_CACHE_KEY_PREFIX = 'detoxify:v3:';
+
     /** How long a store is asked to keep a result: six hours, in seconds. */
     public const CACHE_TTL_SECONDS = 21600;
 
@@ -106,6 +129,8 @@ final class Client
     public readonly string $baseUrl;
     /** `'server'` or `'client'`: as given, else worked out from the keys given. */
     public readonly string $mode;
+    /** The model calls are scored with unless they name one; null for the API's default. */
+    public readonly ?string $model;
     private readonly ?string $apiKey;
     /** Client mode: the key in use. Replaced when it expires, if there is a way to fetch another. */
     private ?string $publishableKey = null;
@@ -125,8 +150,8 @@ final class Client
      * @param CacheOptions|CacheStore|false|null $cache How many results to keep in memory, and
      *     for how long; or a store to keep them in instead (`Cache\RedisStore`,
      *     `Cache\SqlStore`, `Cache\Psr16Store`, or your own); false or null keeps none.
-     * @param bool $splitLongTexts Sends a text longer than the API takes in one request
-     *     (`MAX_TEXT_LENGTH`) as several, cut between sentences where it can be. Each segment
+     * @param bool $splitLongTexts Sends a text longer than the model takes in one request
+     *     (`MAX_TEXT_LENGTHS`) as several, cut between sentences where it can be. Each segment
      *     is a request of its own, and is charged as one. With false a long text is sent whole
      *     and the API refuses it (`InvalidRequestException`).
      * @param (callable(float): void)|null $sleep How to wait before a retry, given seconds.
@@ -146,6 +171,10 @@ final class Client
      * @param (callable(\Throwable, string): mixed)|null $onCacheError Hears of each failure of
      *     a store, with `'get'` or `'set'`. A store never fails a call: a failed read is a
      *     miss, and a failed write is dropped.
+     * @param string|null $model The model to score with, for every call that does not name one
+     *     itself: `textdetox`, say, which reads many languages, returns only `toxicity`, needs a
+     *     paid plan and costs more units. Default: none, which is the API's default model
+     *     (`original`).
      * @throws DetoxifyException with `invalid_configuration` for a key where it must not be
      */
     public function __construct(
@@ -162,6 +191,7 @@ final class Client
         string|\Closure|null $publishableKey = null,
         public readonly float $cacheTimeout = self::DEFAULT_CACHE_TIMEOUT,
         ?callable $onCacheError = null,
+        ?string $model = null,
     ) {
         // A publishable key says where the client is: nobody need say it twice.
         $mode ??= $publishableKey !== null && $publishableKey !== '' ? self::MODE_CLIENT : self::MODE_SERVER;
@@ -198,6 +228,7 @@ final class Client
         } else {
             throw self::configuration("mode must be 'server' or 'client'.");
         }
+        $this->model = self::checkedModel($model);
         $this->baseUrl = rtrim($baseUrl, '/');
         $this->sleep = $sleep !== null
             ? \Closure::fromCallable($sleep)
@@ -277,27 +308,30 @@ final class Client
      * score is the highest among them: a text is as toxic as its worst part. Use
      * `analyzeSegments()` for each segment's own scores.
      *
+     * @param string|null $model The model to score this text with, in place of the client's.
      * @throws DetoxifyException or one of its subclasses
      * @throws \InvalidArgumentException if the text is not valid UTF-8
      */
-    public function analyze(string $text): AnalyzeResult
+    public function analyze(string $text, ?string $model = null): AnalyzeResult
     {
-        $results = $this->analyzeSegments($text);
+        $results = $this->analyzeSegments($text, $model);
         $first = $results[0];
         if (count($results) === 1) {
             return $first;
         }
 
-        // Results cannot be changed, so the highest scores go into a new one.
-        $highest = [];
-        foreach (self::SCORE_FIELDS as $field) {
-            $highest[] = max(array_map(
-                static fn (AnalyzeResult $result): float => $result->scores->toArray()[$field],
-                $results,
-            ));
+        // Results cannot be changed, so the highest scores go into a new one. Only the scores
+        // the model has: one the first segment does not have stays absent.
+        $highest = $first->scores->toArray();
+        foreach (array_slice($results, 1) as $other) {
+            foreach ($other->scores->toArray() as $field => $score) {
+                if (isset($highest[$field]) && $score > $highest[$field]) {
+                    $highest[$field] = $score;
+                }
+            }
         }
 
-        return new AnalyzeResult($first->model, new Scores(...$highest));
+        return new AnalyzeResult($first->model, self::scoresOf($highest));
     }
 
     /**
@@ -306,20 +340,23 @@ final class Client
      * off). Segments are sent one after another; the first error is thrown and nothing more
      * is sent.
      *
+     * @param string|null $model The model to score this text with, in place of the client's.
      * @return non-empty-list<AnalyzeResult>
      * @throws DetoxifyException or one of its subclasses
      * @throws \InvalidArgumentException if the text is not valid UTF-8
      */
-    public function analyzeSegments(string $text): array
+    public function analyzeSegments(string $text, ?string $model = null): array
     {
+        $model = self::checkedModel($model) ?? $this->model;
         // Checked for the whole text first: cutting assumes UTF-8, and no segment should be
         // sent, and charged, for a text that is then refused.
         if (preg_match('//u', $text) !== 1) {
             throw new \InvalidArgumentException('analyze() takes text encoded as UTF-8.');
         }
         $results = [];
-        foreach ($this->splitLongTexts ? Segments::of($text) : [$text] as $segment) {
-            $results[] = $this->analyzeOne($segment);
+        $segments = $this->splitLongTexts ? Segments::of($text, self::maxTextLengthOf($model)) : [$text];
+        foreach ($segments as $segment) {
+            $results[] = $this->analyzeOne($segment, $model);
         }
         // Segments::of() never returns an empty list; this says so to static analysis.
         assert($results !== []);
@@ -328,21 +365,23 @@ final class Client
     }
 
     /** One request's worth of text: from the cache, or from the API with retries. */
-    private function analyzeOne(string $text): AnalyzeResult
+    private function analyzeOne(string $text, ?string $model): AnalyzeResult
     {
+        // No model named is no `model` sent: the request it always was.
+        $fields = $model === null ? ['text' => $text] : ['text' => $text, 'model' => $model];
         try {
-            $body = json_encode(['text' => $text], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
+            $body = json_encode($fields, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
         } catch (\JsonException $e) {
-            throw new \InvalidArgumentException('analyze() takes text encoded as UTF-8.', 0, $e);
+            throw new \InvalidArgumentException('analyze() takes text, and a model, encoded as UTF-8.', 0, $e);
         }
         $store = $this->store;
-        $key = $store !== null ? self::cacheKey($this->baseUrl, $text) : '';
+        $key = $store !== null ? self::cacheKey($this->baseUrl, $text, $model) : self::memoryKey($text, $model);
         if ($store !== null) {
             $kept = $this->storeCall('get', static fn (): ?string => $store->get($key));
             // Read with the checks made on a response; anything else in the store is a miss.
             $cached = $kept !== null ? self::readResult(json_decode($kept, true)) : null;
         } else {
-            $cached = $this->cache?->get($text);
+            $cached = $this->cache?->get($key);
         }
         if ($cached !== null) {
             return $cached;
@@ -356,7 +395,7 @@ final class Client
                 return null;
             });
         } else {
-            $this->cache?->set($text, $result);
+            $this->cache?->set($key, $result);
         }
 
         return $result;
@@ -366,13 +405,35 @@ final class Client
      * The key a result is kept under in a store: a hash of the API's address and the text, never
      * the text itself, so a store holds nothing a person wrote. The same in every Detoxify
      * client, so clients in different languages share one store.
+     *
+     * With no model named the key is what it was before there were models to name, so results
+     * kept then are still found. A named model has a prefix and a hash of its own.
      */
-    public static function cacheKey(string $baseUrl, string $text): string
+    public static function cacheKey(string $baseUrl, string $text, ?string $model = null): string
     {
-        return self::CACHE_KEY_PREFIX . hash('sha256', rtrim($baseUrl, '/') . "\n" . $text);
+        $base = rtrim($baseUrl, '/');
+
+        return $model === null
+            ? self::CACHE_KEY_PREFIX . hash('sha256', $base . "\n" . $text)
+            : self::MODEL_CACHE_KEY_PREFIX . hash('sha256', $base . "\n" . $model . "\n" . $text);
     }
 
-    /** A result as a store keeps it: the API's own JSON, and nothing else. */
+    /**
+     * The memory cache's key: one model's result for a text is never another's, nor no model's.
+     * The model's length comes first so that no text can be mistaken for a model and a text.
+     */
+    private static function memoryKey(string $text, ?string $model): string
+    {
+        return $model === null ? '-' . $text : strlen($model) . ':' . $model . $text;
+    }
+
+    /** Where a text for this model is split: its own limit, or the default's for one unknown here. */
+    public static function maxTextLengthOf(?string $model): int
+    {
+        return $model !== null ? self::MAX_TEXT_LENGTHS[$model] ?? self::MAX_TEXT_LENGTH : self::MAX_TEXT_LENGTH;
+    }
+
+    /** A result as a store keeps it: the API's own JSON, with the scores it has, and nothing else. */
     private static function encodeResult(AnalyzeResult $result): string
     {
         return json_encode(
@@ -587,21 +648,42 @@ final class Client
         return is_scalar($value) ? (string) $value : '';
     }
 
+    /**
+     * The API's answer to analyze, checked; null when it is not one. The default model must
+     * have its six scores. Any other must have `toxicity`. Either has whichever of the rest
+     * it sent as numbers.
+     */
     private static function readResult(mixed $data): ?AnalyzeResult
     {
         if (!is_array($data) || !is_string($data['model'] ?? null) || !is_array($data['scores'] ?? null)) {
             return null;
         }
-        $values = [];
+        $original = $data['model'] === self::ORIGINAL_MODEL;
+        $scores = [];
         foreach (self::SCORE_FIELDS as $field) {
             $value = $data['scores'][$field] ?? null;
-            if (!is_int($value) && !is_float($value)) {
+            if (is_int($value) || is_float($value)) {
+                $scores[$field] = (float) $value;
+            } elseif ($field === 'toxicity' || ($original && in_array($field, self::ORIGINAL_FIELDS, true))) {
                 return null;
             }
-            $values[] = (float) $value;
         }
 
-        return new AnalyzeResult($data['model'], new Scores(...$values));
+        return new AnalyzeResult($data['model'], self::scoresOf($scores));
+    }
+
+    /** @param array<string, float> $scores Under the API's names; `toxicity` is among them. */
+    private static function scoresOf(array $scores): Scores
+    {
+        return new Scores(
+            $scores['toxicity'],
+            $scores['severe_toxicity'] ?? null,
+            $scores['obscene'] ?? null,
+            $scores['threat'] ?? null,
+            $scores['insult'] ?? null,
+            $scores['identity_attack'] ?? null,
+            $scores['sexual_explicit'] ?? null,
+        );
     }
 
     private static function readPublishableKey(mixed $data): ?PublishableKey
@@ -628,6 +710,16 @@ final class Client
             is_int($maxUnits) ? $maxUnits : null,
             is_string($label) ? $label : null,
         );
+    }
+
+    /** A model's name as given, or null for none; an empty one is a mistake in the setup. */
+    private static function checkedModel(?string $model): ?string
+    {
+        if ($model === '') {
+            throw self::configuration("model must be the name of a model, such as 'textdetox'.");
+        }
+
+        return $model;
     }
 
     /**

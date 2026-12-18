@@ -48,12 +48,19 @@ namespace DetoxifySh
     {
         public const string KeyPrefix = "detoxify:v1:";
 
+        /// <summary>The prefix of a key for a request that names a model.</summary>
+        public const string ModelKeyPrefix = "detoxify:v3:";
+
         /// <summary>A hash of the address and the text, so a store holds nothing a person wrote.</summary>
-        public static string Key(string baseUrl, string text)
+        public static string Key(string baseUrl, string text, string? model = null)
         {
+            // With no model named the key is what it was before there were models to name, so
+            // results kept then are still found. A named model has a prefix and a hash of its own.
+            var prefix = model is null ? KeyPrefix : ModelKeyPrefix;
+            var hashed = baseUrl.TrimEnd('/') + "\n" + (model is null ? text : model + "\n" + text);
             using var sha = SHA256.Create();
-            var digest = sha.ComputeHash(Encoding.UTF8.GetBytes(baseUrl.TrimEnd('/') + "\n" + text));
-            var key = new StringBuilder(KeyPrefix, KeyPrefix.Length + digest.Length * 2);
+            var digest = sha.ComputeHash(Encoding.UTF8.GetBytes(hashed));
+            var key = new StringBuilder(prefix, prefix.Length + digest.Length * 2);
             foreach (var value in digest) key.Append(value.ToString("x2"));
             return key.ToString();
         }
@@ -68,12 +75,18 @@ namespace DetoxifySh
                 writer.WriteStartObject();
                 writer.WriteString("model", result.Model);
                 writer.WriteStartObject("scores");
-                writer.WriteNumber("toxicity", scores.Toxicity);
-                writer.WriteNumber("severe_toxicity", scores.SevereToxicity);
-                writer.WriteNumber("obscene", scores.Obscene);
-                writer.WriteNumber("threat", scores.Threat);
-                writer.WriteNumber("insult", scores.Insult);
-                writer.WriteNumber("identity_attack", scores.IdentityAttack);
+                // The scores the result has, in the API's order.
+                void Write(string name, double? score)
+                {
+                    if (score is double value) writer.WriteNumber(name, value);
+                }
+                Write("toxicity", scores.Toxicity);
+                Write("severe_toxicity", scores.SevereToxicity);
+                Write("obscene", scores.Obscene);
+                Write("threat", scores.Threat);
+                Write("insult", scores.Insult);
+                Write("identity_attack", scores.IdentityAttack);
+                Write("sexual_explicit", scores.SexualExplicit);
                 writer.WriteEndObject();
                 writer.WriteEndObject();
             }

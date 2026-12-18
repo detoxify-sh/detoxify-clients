@@ -21,6 +21,8 @@ pub const DEFAULT_CACHE_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// What every key starts with. The version is here, so a later format never reads as this one.
 const KEY_PREFIX: &str = "detoxify:v1:";
+/// What the key of a request that names a model starts with.
+const MODEL_KEY_PREFIX: &str = "detoxify:v3:";
 /// How long a result is kept: the memory cache's six hours.
 const TTL_SECONDS: u64 = 6 * 60 * 60;
 
@@ -137,12 +139,30 @@ impl fmt::Debug for Cache {
 /// The key a result is kept under: a hash of the address and the text, never the text itself,
 /// so a store holds nothing a person wrote. The same in every Detoxify client, so clients in
 /// different languages share one store.
+///
+/// This is the key of a request that names no model, and is what it was before there were
+/// models to name, so results kept then are still found. [`model_cache_key`] is the key of
+/// one that names a model.
 pub fn cache_key(base_url: &str, text: &str) -> String {
     let base = base_url.trim_end_matches('/');
-    let digest = sha256(format!("{base}\n{text}").as_bytes());
-    let mut key = String::with_capacity(KEY_PREFIX.len() + 64);
 
-    key.push_str(KEY_PREFIX);
+    hashed(KEY_PREFIX, &format!("{base}\n{text}"))
+}
+
+/// The key a result is kept under when the request names a model: a prefix and a hash of its
+/// own, so a model's result is never read as another's or as no model's.
+pub fn model_cache_key(base_url: &str, model: &str, text: &str) -> String {
+    let base = base_url.trim_end_matches('/');
+
+    hashed(MODEL_KEY_PREFIX, &format!("{base}\n{model}\n{text}"))
+}
+
+/// A prefix, then the SHA-256 of what is kept, in lower-case hex.
+fn hashed(prefix: &str, kept: &str) -> String {
+    let digest = sha256(kept.as_bytes());
+    let mut key = String::with_capacity(prefix.len() + 64);
+
+    key.push_str(prefix);
     for byte in digest {
         key.push(char::from_digit(u32::from(byte >> 4), 16).expect("a hex digit"));
         key.push(char::from_digit(u32::from(byte & 15), 16).expect("a hex digit"));
@@ -194,8 +214,8 @@ impl StoreCache {
     /// Keeps a result, waiting for the store up to the limit, so that the result is there
     /// before the call returns.
     pub(crate) async fn set(&self, key: &str, result: &AnalyzeResult) {
-        // The model and the six scores under the API's names, compactly: the struct's own
-        // fields, in its order.
+        // The model and the scores the result has under the API's names, compactly: the
+        // struct's own fields, in its order.
         let value = serde_json::to_string(result).expect("a result always serializes");
 
         self.limited(

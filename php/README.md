@@ -20,7 +20,8 @@ if ($result->scores->toxicity > 0.8) {
 
 `$result->scores` has six probabilities from 0 to 1: `toxicity`, `severeToxicity`, `obscene`,
 `threat`, `insult` and `identityAttack` (`toArray()` gives them under the API's own names). Your
-application chooses the thresholds.
+application chooses the thresholds. Another [model](#models) may give only `toxicity`; the
+others are then null.
 
 ## Configuration
 
@@ -32,6 +33,7 @@ new Client(
     maxRetries: 2,
     cache: new CacheOptions(maxSize: 1000, maxAge: 6 * 60 * 60), // the default; false turns it off; or a store
     splitLongTexts: true, // the default; see Long texts
+    model: null, // the default: the API's default model; see Models
     publishableKey: null, // client mode: a publishable key, or a Closure that fetches one
     mode: null, // 'server' or 'client'; default: 'client' with a publishableKey, else 'server'
 );
@@ -108,16 +110,59 @@ with `$errorCode` `invalid_configuration`, before anything is sent), and it cann
 server mode it refuses a publishable key the same way. This client does not sign requests for a
 device-locked key.
 
+## Models
+
+The API scores with its default model, `original`, unless you name another: for every call of a
+client, or for one call, which wins over the client's.
+
+```php
+$detoxify = new Client(model: 'textdetox');
+
+$result = $detoxify->analyze('Ты замечательный человек');
+$result->scores->toxicity; // 0.0012
+$result->scores->insult; // null: this model does not give it
+
+$detoxify->analyze($comment, model: 'original'); // this call only
+```
+
+`textdetox` reads many languages and returns only `toxicity`. The other five scores are null,
+and `toArray()` leaves them out, so check for null before comparing one with a threshold.
+`$result->model` says which model scored the text.
+
+- It needs a paid plan. Without one the call throws a `PermissionDeniedException` with
+  `$errorCode` `model_not_allowed`, and `$helpUrl` says where to subscribe.
+- A request to it costs more units than one to the default model.
+- Its longest text is 1,500 characters (`Client::MAX_TEXT_LENGTHS`); the client splits a longer
+  one, as described next.
+
+`unbiased` is English, like the default, and fairer to text that names an identity (a
+religion, a race, a sexuality). It returns the six scores and a seventh,
+`$result->scores->sexualExplicit` (`sexual_explicit` in `toArray()`), which no other model has,
+so it is null from them. It needs no paid plan and costs the same units, and takes up to 2,000
+characters in one request.
+
+`multilingual` returns the same seven scores for text in English, French, Spanish, Italian,
+Portuguese, Turkish or Russian. It needs no paid plan and costs the same units, and takes up
+to 12,000 characters in one request.
+
+`granite` is English and returns one score, `toxicity`, like `textdetox`. It is a small model
+and the quickest to answer. It needs no paid plan and costs the same units, and takes up to
+12,000 characters in one request.
+
+A name the client does not know is sent as it is, so a model added to the API later needs no
+new version of this package. Results are cached per model.
+
 ## Long texts
 
-The API takes up to 20,000 characters in one request (`Client::MAX_TEXT_LENGTH`). It counts them
+The API takes up to 12,000 characters in one request (`Client::MAX_TEXT_LENGTH`), or the named
+model's own limit where that is lower. It counts them
 in UTF-16 code units, so a character beyond U+FFFF, such as most emoji, counts as 2. That is
 neither `strlen()` nor `mb_strlen()`; `DetoxifySh\Segments::length($text)` gives the count. A
 longer text is sent as several requests, one after another, each cut after a sentence where one
 ends in reach, otherwise after a word, and never inside a character.
 
-- `analyze($text)` returns one result: for each score, the highest among the segments. A text is
-  as toxic as its worst part.
+- `analyze($text)` returns one result: for each score the model gives, the highest among the
+  segments. A text is as toxic as its worst part.
 - `analyzeSegments($text)` returns a list with one result for each segment, in order. It is always
   a list, of one result for a text that fits in one request.
 
@@ -147,16 +192,16 @@ Text that is not valid UTF-8 throws `InvalidArgumentException` before any call.
 
 Catch a subclass, in `DetoxifySh\Exception`, to handle one kind of problem:
 
-| Class                         | When                                                                    |
-| ----------------------------- | ----------------------------------------------------------------------- |
-| `InvalidRequestException`     | The text is empty or too long (`invalid_request`, `payload_too_large`). |
-| `AuthenticationException`     | The key was not accepted, or a publishable key has expired.             |
-| `PermissionDeniedException`   | A publishable key used from an origin or device it is not locked to.    |
-| `QuotaExceededException`      | The month, the anonymous day or a publishable key's units are used up.  |
-| `AccountSuspendedException`   | Unpaid usage must be paid first. See `$helpUrl`.                        |
-| `RateLimitException`          | Too many requests in a short time.                                      |
-| `ServiceUnavailableException` | The service could not answer right now.                                 |
-| `NetworkException`            | The API could not be reached, or did not answer in time.                |
+| Class                         | When                                                                         |
+| ----------------------------- | ---------------------------------------------------------------------------- |
+| `InvalidRequestException`     | The text is empty or too long (`invalid_request`, `payload_too_large`).      |
+| `AuthenticationException`     | The key was not accepted, or a publishable key has expired.                  |
+| `PermissionDeniedException`   | A publishable key from the wrong origin or device, or a model off your plan. |
+| `QuotaExceededException`      | The month, the anonymous day or a publishable key's units are used up.       |
+| `AccountSuspendedException`   | Unpaid usage must be paid first. See `$helpUrl`.                             |
+| `RateLimitException`          | Too many requests in a short time.                                           |
+| `ServiceUnavailableException` | The service could not answer right now.                                      |
+| `NetworkException`            | The API could not be reached, or did not answer in time.                     |
 
 ```php
 use DetoxifySh\Exception\QuotaExceededException;
@@ -192,7 +237,7 @@ used go first), each for `maxAge` seconds after it was fetched, however often it
 
 The cache belongs to the client and lives in its process's memory: for one request under
 PHP-FPM, or for a worker's life under a long-running server such as RoadRunner, FrankenPHP or
-Swoole. Keep one client and reuse it. A request's text can be up to 20,000 characters, so at the
+Swoole. Keep one client and reuse it. A request's text can be up to 12,000 characters, so at the
 default size the cache holds a few tens of megabytes at most. Turn it off with `cache: false` (or
 `null`, or `maxSize: 0`).
 
@@ -243,11 +288,12 @@ $detoxify = new Client(cache: new Psr16Store($cache));
 What a store holds:
 
 - **The key is a hash, never the text**: `detoxify:v1:` and the SHA-256 of the API's address
-  and the text. The value is the scores as JSON.
+  and the text; for a call that names a model, `detoxify:v3:` and the SHA-256 of the address,
+  the model and the text. The value is the scores as JSON.
 - **Every Detoxify client uses the same keys and values**, so services in different languages
   share one store. `Psr16Store` is the exception: PSR-16 does not allow `:` in a key, so its
-  keys are `detoxify.v1.` and the hash (76 characters), and your cache may add a prefix of its
-  own.
+  keys are `detoxify.v1.` (or `detoxify.v3.`) and the hash (76 characters), and your cache may
+  add a prefix of its own.
 - **A result is kept six hours** from when it was fetched. `ttlSeconds:` on any store changes
   that.
 

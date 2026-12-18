@@ -319,7 +319,7 @@ dependencies = [
 
 [[package]]
 name = "detoxify-sh"
-version = "1.2.0"
+version = "2.0.0"
 dependencies = [
  "p256",
  "redis",

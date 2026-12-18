@@ -14,7 +14,11 @@ defmodule DetoxifySh do
   them in Redis or a database instead: see `DetoxifySh.Cache.Store`.
 
   A text longer than one request takes (`max_text_length/0`) is sent as several: see
-  `analyze_segments/2`.
+  `analyze_segments/3`.
+
+  The API has more than one model. Name one for every call with `new(model: "textdetox")`, or
+  for one call with `analyze(client, text, model: "textdetox")`; a model other than the
+  default may return only `toxicity`, and then the other scores are `nil`.
 
   Calls are synchronous: run them in a `Task` to do other work meanwhile.
 
@@ -65,10 +69,14 @@ defmodule DetoxifySh do
       first. The error is what the store returned in `{:error, _}`, the exception it
       raised, `{:exit | :throw, reason}`, or `:timeout`. Nothing is logged otherwise, and a
       store never fails a call.
-    * `:split_long_texts` - `true` (the default) sends a text longer than the API takes in
-      one request (`max_text_length/0`) as several, cut between sentences where it can be.
+    * `:split_long_texts` - `true` (the default) sends a text longer than the model takes in
+      one request (`max_text_lengths/0`) as several, cut between sentences where it can be.
       Each segment is a request of its own, and is charged as one. With `false` a long text
       is sent whole and the API refuses it (`DetoxifySh.InvalidRequestError`).
+    * `:model` - the model to score with, for every call that does not name one itself:
+      `"textdetox"`, say, which reads many languages, returns only `toxicity`, needs a paid
+      plan and costs more units. Default: none, which is the API's default model
+      (`"original"`).
     * `:req_options` - options passed to `Req.request/1` on every attempt, such as
       `finch: MyApp.Finch` to use your own connection pool.
 
@@ -87,14 +95,18 @@ defmodule DetoxifySh do
 
   A text too long for one request is sent in segments (see `:split_long_texts` in `new/1`),
   and each score is the highest among them: a text is as toxic as its worst part. Use
-  `analyze_segments/2` for each segment's own scores.
-  """
-  @spec analyze(Client.t(), String.t()) :: {:ok, Result.t()} | {:error, Error.t() | term()}
-  defdelegate analyze(client, text), to: Client
+  `analyze_segments/3` for each segment's own scores.
 
-  @doc "Like `analyze/2`, but returns the result and raises the error."
-  @spec analyze!(Client.t(), String.t()) :: Result.t()
-  def analyze!(client, text), do: unwrap!(analyze(client, text))
+  One option: `:model`, the model to score this text with, in place of the client's (see
+  `:model` in `new/1`). A score the model does not return is `nil` in the result.
+  """
+  @spec analyze(Client.t(), String.t(), keyword()) ::
+          {:ok, Result.t()} | {:error, Error.t() | term()}
+  defdelegate analyze(client, text, options \\ []), to: Client
+
+  @doc "Like `analyze/3`, but returns the result and raises the error."
+  @spec analyze!(Client.t(), String.t(), keyword()) :: Result.t()
+  def analyze!(client, text, options \\ []), do: unwrap!(analyze(client, text, options))
 
   @doc """
   Server mode. Mints a publishable key for a browser or device to call the API with, so your
@@ -131,15 +143,17 @@ defmodule DetoxifySh do
   `%DetoxifySh.Result{}` for each segment the text was sent in, in order: always a list, of
   one result when the text fits in one request (or `:split_long_texts` is off). Segments are
   sent one after another; the first error is returned as `{:error, exception}` and nothing
-  more is sent.
+  more is sent. It takes the same option as `analyze/3`, `:model`, and the text is cut at
+  that model's own limit (`max_text_lengths/0`).
   """
-  @spec analyze_segments(Client.t(), String.t()) ::
+  @spec analyze_segments(Client.t(), String.t(), keyword()) ::
           {:ok, [Result.t()]} | {:error, Error.t() | term()}
-  defdelegate analyze_segments(client, text), to: Client
+  defdelegate analyze_segments(client, text, options \\ []), to: Client
 
-  @doc "Like `analyze_segments/2`, but returns the results and raises the error."
-  @spec analyze_segments!(Client.t(), String.t()) :: [Result.t()]
-  def analyze_segments!(client, text), do: unwrap!(analyze_segments(client, text))
+  @doc "Like `analyze_segments/3`, but returns the results and raises the error."
+  @spec analyze_segments!(Client.t(), String.t(), keyword()) :: [Result.t()]
+  def analyze_segments!(client, text, options \\ []),
+    do: unwrap!(analyze_segments(client, text, options))
 
   defp unwrap!({:ok, value}), do: value
   defp unwrap!({:error, exception}) when is_exception(exception), do: raise(exception)
@@ -150,12 +164,20 @@ defmodule DetoxifySh do
   end
 
   @doc """
-  The longest text the API takes in one request: 20,000, counted in UTF-16 code units, as
-  the API counts. That is not `String.length/1` (graphemes) nor `byte_size/1`: a code point
+  The longest text the API takes in one request when no model is named: 12,000, counted in
+  UTF-16 code units, as the API counts. That is not `String.length/1` (graphemes) nor `byte_size/1`: a code point
   above U+FFFF, such as most emoji, counts 2, and every other one counts 1.
   """
   @spec max_text_length() :: pos_integer()
   defdelegate max_text_length(), to: DetoxifySh.Segments
+
+  @doc """
+  The longest text each model takes in one request, by the model's name, counted as
+  `max_text_length/0` counts. A text for a model that is not listed is cut at
+  `max_text_length/0`.
+  """
+  @spec max_text_lengths() :: %{String.t() => pos_integer()}
+  defdelegate max_text_lengths(), to: DetoxifySh.Segments
 
   @doc "This client's version."
   @spec version() :: String.t()

@@ -85,6 +85,13 @@ namespace DetoxifySh
         /// </summary>
         public DeviceKey? DeviceKey { get; set; }
 
+        /// <summary>
+        /// The model to score with, for every call that does not name one itself: <c>textdetox</c>,
+        /// say, which reads many languages, returns only <see cref="Scores.Toxicity"/>, needs a paid
+        /// plan and costs more units. Default null: none, which is the API's default model (<c>original</c>).
+        /// </summary>
+        public string? Model { get; set; }
+
         /// <summary>Defaults to <see cref="DefaultBaseUrl"/>.</summary>
         public string BaseUrl { get; set; } = DefaultBaseUrl;
 
@@ -119,7 +126,7 @@ namespace DetoxifySh
         public Action<Exception, DetoxifyCacheOperation>? OnCacheError { get; set; }
 
         /// <summary>
-        /// Sends a text longer than the API takes in one request (<see cref="DetoxifyClient.MaxTextLength"/>)
+        /// Sends a text longer than the model takes in one request (<see cref="DetoxifyClient.MaxTextLengths"/>)
         /// as several, cut between sentences where it can be. Default true. Each segment is a request of
         /// its own, and is charged as one. With false a long text is sent whole and the API refuses it
         /// (<see cref="InvalidRequestException"/>).

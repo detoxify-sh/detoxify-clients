@@ -20,6 +20,10 @@ export interface CacheStore {
 export type CacheOperation = "get" | "set";
 
 export const CACHE_KEY_PREFIX = "detoxify:v1:";
+/** The prefix of a key for a request that names a model. */
+export const MODEL_CACHE_KEY_PREFIX = "detoxify:v3:";
+/** The model whose answer always has every score. */
+const ORIGINAL_MODEL = "original";
 export const DEFAULT_CACHE_TTL_SECONDS = 6 * 60 * 60;
 export const DEFAULT_CACHE_TIMEOUT_MS = 250;
 
@@ -30,7 +34,11 @@ export const SCORE_FIELDS: readonly (keyof Scores)[] = [
   "threat",
   "insult",
   "identity_attack",
+  "sexual_explicit",
 ];
+
+/** The six `original` always answers with; `sexual_explicit` is another model's. */
+const ORIGINAL_FIELDS: ReadonlySet<keyof Scores> = new Set(SCORE_FIELDS.slice(0, 6));
 
 export function isCacheStore(value: unknown): value is CacheStore {
   const store = value as Partial<CacheStore> | null;
@@ -48,21 +56,29 @@ export function isCacheStore(value: unknown): value is CacheStore {
  * so a store holds nothing a person wrote. The same in every Detoxify client, so clients in
  * different languages share one store.
  */
-export async function cacheKey(baseUrl: string, text: string): Promise<string> {
-  const bytes = new TextEncoder().encode(`${baseUrl.replace(/\/+$/, "")}\n${text}`);
+export async function cacheKey(baseUrl: string, text: string, model?: string): Promise<string> {
+  const base = baseUrl.replace(/\/+$/, "");
+  // With no model named the key is what it was before there were models to name, so
+  // results kept then are still found. A named model has a prefix and a hash of its own.
+  const bytes = new TextEncoder().encode(
+    model === undefined ? `${base}\n${text}` : `${base}\n${model}\n${text}`,
+  );
   const digest = new Uint8Array(await globalThis.crypto.subtle.digest("SHA-256", bytes));
   let hex = "";
 
   for (const byte of digest) hex += byte.toString(16).padStart(2, "0");
 
-  return CACHE_KEY_PREFIX + hex;
+  return (model === undefined ? CACHE_KEY_PREFIX : MODEL_CACHE_KEY_PREFIX) + hex;
 }
 
 /** A result as a store keeps it: the API's own JSON, and nothing else. */
 export function encodeResult(result: AnalyzeResult): string {
-  const scores = {} as Scores;
+  const scores: Partial<Scores> = {};
 
-  for (const field of SCORE_FIELDS) scores[field] = result.scores[field];
+  // The scores the result has, in the API's order.
+  for (const field of SCORE_FIELDS) {
+    if (result.scores[field] !== undefined) scores[field] = result.scores[field];
+  }
 
   return JSON.stringify({ model: result.model, scores });
 }
@@ -81,19 +97,24 @@ export function decodeResult(value: unknown): AnalyzeResult | null {
   return readResult(json);
 }
 
-/** The API's answer to analyze, checked; `null` when it is not one. */
+/**
+ * The API's answer to analyze, checked; `null` when it is not one. The default model must
+ * have its six scores. Any other must have `toxicity`. Either has whichever of the rest
+ * it sent as numbers.
+ */
 export function readResult(json: unknown): AnalyzeResult | null {
   if (!isObject(json) || typeof json.model !== "string" || !isObject(json.scores)) return null;
-  const scores = {} as Scores;
+  const original = json.model === ORIGINAL_MODEL;
+  const scores: Partial<Scores> = {};
 
   for (const field of SCORE_FIELDS) {
     const value = json.scores[field];
 
-    if (typeof value !== "number") return null;
-    scores[field] = value;
+    if (typeof value === "number") scores[field] = value;
+    else if (field === "toxicity" || (original && ORIGINAL_FIELDS.has(field))) return null;
   }
 
-  return { model: json.model, scores };
+  return { model: json.model, scores: scores as Scores };
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {

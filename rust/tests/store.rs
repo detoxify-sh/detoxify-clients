@@ -15,7 +15,7 @@ use detoxify_sh::cache::{
 };
 use detoxify_sh::{
     AnalyzeResult, CacheFuture, CacheOperation, CacheStore, DEFAULT_CACHE_TIMEOUT, Detoxify,
-    MAX_TEXT_LENGTH, PublishableKeyParams, cache_key,
+    MAX_TEXT_LENGTH, PublishableKeyParams, cache_key, model_cache_key,
 };
 use serde_json::Value;
 
@@ -226,6 +226,101 @@ fn keys_are_the_shared_ones() {
 }
 
 #[test]
+fn keys_of_requests_that_name_a_model_are_the_shared_ones() {
+    let spec = spec();
+    let examples = spec["modelKeys"].as_array().unwrap();
+
+    assert!(!examples.is_empty());
+    for example in examples {
+        let (base_url, model, text) = (
+            example["baseUrl"].as_str().unwrap(),
+            example["model"].as_str().unwrap(),
+            example["text"].as_str().unwrap(),
+        );
+
+        assert_eq!(
+            model_cache_key(base_url, model, text),
+            example["key"],
+            "{text}"
+        );
+        assert_eq!(
+            model_cache_key(&format!("{base_url}//"), model, text),
+            example["key"]
+        );
+        assert!(
+            example["key"]
+                .as_str()
+                .unwrap()
+                .starts_with(spec["modelKeyPrefix"].as_str().unwrap())
+        );
+    }
+}
+
+const ONE_SCORE: &str = r#"{"model":"textdetox","scores":{"toxicity":0.9}}"#;
+
+#[tokio::test]
+async fn a_named_models_results_have_keys_of_their_own_and_no_models_are_where_they_were() {
+    let server = Server::start(&[(200, SCORES), (200, ONE_SCORE)]);
+    let store = FakeStore::working();
+    let detoxify = client(&server).cache(store.clone()).build().unwrap();
+    let textdetox = || detoxify_sh::AnalyzeOptions::new().model("textdetox");
+
+    // Each twice: the second is answered by the store.
+    for _ in 0..2 {
+        assert_eq!(detoxify.analyze("hello").await.unwrap().model, "original");
+        let one = detoxify.analyze_with("hello", textdetox()).await.unwrap();
+
+        assert_eq!((one.scores.toxicity, one.scores.insult), (0.9, None));
+    }
+    assert_eq!(server.count(), 2);
+    let mut entries = store.entries();
+
+    entries.sort();
+    // A one-score result is written with the one score, and nothing for the rest.
+    assert_eq!(
+        entries,
+        [
+            (cache_key(&server.url, "hello"), SCORES.to_string(), 21_600),
+            (
+                model_cache_key(&server.url, "textdetox", "hello"),
+                ONE_SCORE.to_string(),
+                21_600
+            ),
+        ]
+    );
+    // A client whose own model it is finds the same entry.
+    let other = client(&server)
+        .model("textdetox")
+        .cache(store.clone())
+        .build()
+        .unwrap();
+
+    assert_eq!(other.analyze("hello").await.unwrap().model, "textdetox");
+    assert_eq!(server.count(), 2);
+}
+
+#[tokio::test]
+async fn a_result_is_written_with_the_scores_it_has_in_the_apis_order() {
+    // Out of order, with a field no client knows and a score that is not a number.
+    let answer = r#"{"scores":{"insult":0.7,"threat":"high","something_new":1,"toxicity":0.9},"model":"a-later-model"}"#;
+    let server = Server::start(&[(200, answer)]);
+    let store = FakeStore::working();
+    let detoxify = client(&server)
+        .model("a-later-model")
+        .cache(store.clone())
+        .build()
+        .unwrap();
+
+    detoxify.analyze("hello").await.unwrap();
+    assert_eq!(
+        store
+            .value(&model_cache_key(&server.url, "a-later-model", "hello"))
+            .as_deref(),
+        Some(r#"{"model":"a-later-model","scores":{"toxicity":0.9,"insult":0.7}}"#)
+    );
+}
+
+#[test]
 fn the_default_time_limit_is_the_shared_one() {
     assert_eq!(
         DEFAULT_CACHE_TIMEOUT,
@@ -242,8 +337,23 @@ async fn values_any_client_wrote_are_read() {
         let store = FakeStore::holding(&key, example["value"].as_str().unwrap());
         let detoxify = client(&server).cache(store).build().unwrap();
         let expected: AnalyzeResult = serde_json::from_value(example["result"].clone()).unwrap();
+        let read = detoxify.analyze("hello").await.unwrap();
 
-        assert_eq!(detoxify.analyze("hello").await.unwrap(), expected);
+        assert_eq!(read, expected);
+        // Exactly the scores beside it: one the example lacks is absent, not null or zero.
+        let scores = |result: &Value| -> Vec<String> {
+            result["scores"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect()
+        };
+
+        assert_eq!(
+            scores(&serde_json::to_value(&read).unwrap()),
+            scores(&example["result"])
+        );
     }
     assert_eq!(server.count(), 0);
 }

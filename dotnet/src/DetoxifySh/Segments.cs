@@ -5,6 +5,10 @@ namespace DetoxifySh
     /// <summary>How a text too long for one request is cut into the segments it is sent in.</summary>
     internal static class Segments
     {
+        /// <summary>Where a text for this model is split: its own limit, or the default's for one unknown here.</summary>
+        public static int LimitOf(string? model) =>
+            model is not null && DetoxifyClient.MaxTextLengths.TryGetValue(model, out var limit) ? limit : DetoxifyClient.MaxTextLength;
+
         /// <summary>
         /// A text as the segments it is sent in: itself when it is no longer than <paramref name="limit"/>,
         /// otherwise pieces of at most <paramref name="limit"/>, each cut after a sentence where one ends

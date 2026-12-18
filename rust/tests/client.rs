@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use detoxify_sh::{
-    AnalyzeResult, BuildError, CacheOptions, Detoxify, DeviceKey, Error, MAX_TEXT_LENGTH, Mode,
-    PublishableKeyParams, Scores,
+    AnalyzeOptions, AnalyzeResult, BuildError, CacheOptions, Detoxify, DeviceKey, Error,
+    MAX_TEXT_LENGTH, Mode, PublishableKeyParams, Scores,
 };
 
 const SCORES: &str = r#"{"model":"original","scores":{"toxicity":0.5,"severe_toxicity":0.1,"obscene":0.1,"threat":0.1,"insult":0.1,"identity_attack":0.1}}"#;
@@ -93,6 +93,16 @@ impl Server {
 
     fn count(&self) -> usize {
         self.requests.lock().unwrap().len()
+    }
+
+    /// Each request's body, in the order they arrived.
+    fn bodies(&self) -> Vec<serde_json::Value> {
+        self.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, body)| serde_json::from_str(body).unwrap())
+            .collect()
     }
 
     /// The text of each request, in the order they arrived.
@@ -248,14 +258,188 @@ async fn no_api_key_overrides_the_environment() {
     assert_eq!(server.authorization(1), None);
 }
 
+const ONE_SCORE: &str = r#"{"model":"textdetox","scores":{"toxicity":0.9}}"#;
+
+fn with_model(model: &str) -> AnalyzeOptions {
+    AnalyzeOptions::new().model(model)
+}
+
+#[tokio::test]
+async fn each_models_answer_for_a_text_is_kept_apart_and_no_models_apart_from_them() {
+    let server = Server::start(&[(200, SCORES), (200, ONE_SCORE), (200, SCORES)]);
+    let detoxify = client(&server).build().unwrap();
+
+    for _ in 0..2 {
+        let plain = detoxify.analyze("hi").await.unwrap();
+        let one = detoxify
+            .analyze_with("hi", with_model("textdetox"))
+            .await
+            .unwrap();
+        let named = detoxify
+            .analyze_with("hi", with_model("original"))
+            .await
+            .unwrap();
+
+        assert_eq!(plain.model, "original");
+        assert_eq!(one.model, "textdetox");
+        assert_eq!(one.scores.toxicity, 0.9);
+        // A score the model does not return is absent, not zero.
+        assert_eq!(one.scores.insult, None);
+        assert_eq!(one.scores.identity_attack, None);
+        assert_eq!(named.scores.insult, Some(0.1));
+    }
+    // A text that looks like a model and a text is still only a text.
+    detoxify.analyze("9:textdetoxhi").await.unwrap();
+
+    assert_eq!(
+        server.bodies(),
+        [
+            serde_json::json!({ "text": "hi" }),
+            serde_json::json!({ "text": "hi", "model": "textdetox" }),
+            serde_json::json!({ "text": "hi", "model": "original" }),
+            serde_json::json!({ "text": "9:textdetoxhi" }),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_client_takes_a_model_for_every_call_which_a_call_may_replace() {
+    let server = Server::start(&[(200, ONE_SCORE)]);
+    let detoxify = client(&server)
+        .model("textdetox")
+        .cache(CacheOptions::disabled())
+        .build()
+        .unwrap();
+
+    detoxify.analyze("hi").await.unwrap();
+    detoxify
+        .analyze_with("hi", with_model("another"))
+        .await
+        .unwrap();
+    detoxify
+        .analyze_segments_with("hi", with_model("a-third"))
+        .await
+        .unwrap();
+    // Options that name none leave it to the client.
+    detoxify
+        .analyze_with("hi", AnalyzeOptions::new())
+        .await
+        .unwrap();
+
+    let models: Vec<_> = server
+        .bodies()
+        .iter()
+        .map(|body| body["model"].clone())
+        .collect();
+
+    assert_eq!(models, ["textdetox", "another", "a-third", "textdetox"]);
+    assert!(format!("{detoxify:?}").contains(r#"model: Some("textdetox")"#));
+}
+
+#[tokio::test]
+async fn a_model_that_is_not_a_name_is_refused_and_nothing_is_sent() {
+    let server = Server::start(&[(200, SCORES)]);
+    let built = refusal(client(&server).model("").build());
+    let called = client(&server)
+        .build()
+        .unwrap()
+        .analyze_with("hi", with_model(""))
+        .await
+        .unwrap_err();
+
+    for error in [built, called] {
+        assert_eq!(error.code(), Some("invalid_configuration"));
+    }
+    assert_eq!(server.count(), 0);
+}
+
+#[tokio::test]
+async fn a_text_is_split_at_its_models_limit_and_analyze_returns_the_highest_toxicity() {
+    let server = Server::start(&[
+        (200, r#"{"model":"textdetox","scores":{"toxicity":0.2}}"#),
+        (200, ONE_SCORE),
+    ]);
+    let detoxify = client(&server).model("textdetox").build().unwrap();
+    // 2,000 characters: more than this model takes, far fewer than the default one does.
+    let text = "Aaaa bbbb cccc. ".repeat(125);
+    let worst = detoxify.analyze(&text).await.unwrap();
+    let sent = server.texts();
+
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent.concat(), text);
+    assert!(sent.iter().all(|segment| segment.len() <= 1_500));
+    assert_eq!(
+        serde_json::to_value(&worst).unwrap(),
+        serde_json::json!({ "model": "textdetox", "scores": { "toxicity": 0.9 } })
+    );
+    // A model this client has never heard of is sent the text whole.
+    detoxify
+        .analyze_with(&text, with_model("a-later-model"))
+        .await
+        .unwrap();
+    assert_eq!(server.count(), 3);
+}
+
+#[cfg(feature = "blocking")]
+#[test]
+fn the_blocking_client_names_models_and_keeps_them_apart_too() {
+    let server = Server::start(&[(200, ONE_SCORE), (200, SCORES)]);
+    let detoxify = detoxify_sh::blocking::Detoxify::builder()
+        .api_key("dtx_test")
+        .base_url(&server.url)
+        .model("textdetox")
+        .build()
+        .unwrap();
+
+    for _ in 0..2 {
+        assert_eq!(detoxify.analyze("hi").unwrap().scores.insult, None);
+        assert_eq!(
+            detoxify
+                .analyze_segments_with("hi", with_model("original"))
+                .unwrap()[0]
+                .scores
+                .insult,
+            Some(0.1)
+        );
+    }
+    assert_eq!(
+        server.bodies(),
+        [
+            serde_json::json!({ "text": "hi", "model": "textdetox" }),
+            serde_json::json!({ "text": "hi", "model": "original" }),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_seventh_score_from_a_model_that_has_one_is_the_highest_among_segments() {
+    let seven = |sexual_explicit: f64| {
+        format!(
+            r#"{{"model":"unbiased","scores":{{"toxicity":0.1,"severe_toxicity":0.1,"obscene":0.1,"threat":0.1,"insult":0.1,"identity_attack":0.1,"sexual_explicit":{sexual_explicit}}}}}"#
+        )
+    };
+    let (first, second) = (seven(0.2), seven(0.7));
+    let server = Server::start(&[(200, &first), (200, &second)]);
+    let detoxify = client(&server).model("unbiased").build().unwrap();
+    // 3,000 characters: more than this model takes at once, so it is sent as two segments.
+    let text = "Aaaa bbbb cccc. ".repeat(125) + &"Dddd eeee ffff. ".repeat(63);
+    let worst = detoxify.analyze(&text).await.unwrap();
+
+    assert_eq!(server.count(), 2);
+    assert_eq!(worst.scores.sexual_explicit, Some(0.7));
+    // The seventh is written last, where every client writes it.
+    assert_eq!(serde_json::to_string(&worst).unwrap(), second);
+}
+
 fn scores(toxicity: f64, insult: f64) -> Scores {
     Scores {
         toxicity,
-        severe_toxicity: 0.1,
-        obscene: 0.1,
-        threat: 0.1,
-        insult,
-        identity_attack: 0.1,
+        severe_toxicity: Some(0.1),
+        obscene: Some(0.1),
+        threat: Some(0.1),
+        insult: Some(insult),
+        identity_attack: Some(0.1),
+        sexual_explicit: None,
     }
 }
 
@@ -274,12 +458,12 @@ fn two_answers() -> Server {
     Server::start(&[(200, &first), (200, &second)])
 }
 
-/// 31,000 characters: two segments, the first ending after its last whole sentence.
+/// 18,600 characters: two segments, the first ending after its last whole sentence.
 fn long_text() -> String {
     format!(
         "{}{}",
-        "First part. ".repeat(1_500),
-        "Second part. ".repeat(1_000)
+        "First part. ".repeat(900),
+        "Second part. ".repeat(600)
     )
 }
 
@@ -349,7 +533,7 @@ async fn a_long_text_stops_at_the_first_segment_that_fails() {
         ),
     ]);
     let detoxify = client(&server).build().unwrap();
-    let long = format!("{}{}", long_text(), "Third part. ".repeat(2_000));
+    let long = format!("{}{}", long_text(), "Third part. ".repeat(1_200));
     let error = detoxify.analyze_segments(&long).await.unwrap_err();
 
     assert!(matches!(error, Error::InvalidRequest(_)));

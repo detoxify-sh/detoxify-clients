@@ -1,8 +1,24 @@
 extension DetoxifyClient {
-    /// The longest text the API takes in one request: 20,000 UTF-16 code units
-    /// (`text.utf16.count`). That is not `text.count`, which counts `Character`s: an emoji is
-    /// one `Character` and two or more code units.
-    public static let maxTextLength = 20_000
+    /// The longest text the API takes in one request when no model is named: 12,000 UTF-16
+    /// code units (`text.utf16.count`). That is not `text.count`, which counts `Character`s:
+    /// an emoji is one `Character` and two or more code units.
+    public static let maxTextLength = 12_000
+
+    /// The longest text each model takes, counted the same way. A model that costs more to
+    /// run takes less at once.
+    public static let maxTextLengths: [String: Int] = [
+        "original": maxTextLength,
+        "unbiased": 2_000,
+        "multilingual": 12_000,
+        "textdetox": 1_500,
+        "granite": 12_000,
+    ]
+
+    /// Where a text for this model is split: its own limit, or `maxTextLength` with no model
+    /// or one unknown here.
+    public static func maxTextLength(for model: String?) -> Int {
+        model.flatMap { maxTextLengths[$0] } ?? maxTextLength
+    }
 }
 
 // Everything here works on UTF-16 code units, because that is what the API counts. A cut made

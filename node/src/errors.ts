@@ -84,6 +84,7 @@ const CLASSES: Record<string, new (message: string, fields: ErrorFields) => Deto
   unauthorized: AuthenticationError,
   publishable_key_expired: AuthenticationError,
   key_not_allowed: PermissionDeniedError,
+  model_not_allowed: PermissionDeniedError,
   publishable_key_exhausted: QuotaExceededError,
   quota_exceeded: QuotaExceededError,
   anonymous_quota_exceeded: QuotaExceededError,

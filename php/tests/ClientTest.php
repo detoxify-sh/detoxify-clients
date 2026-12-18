@@ -92,6 +92,98 @@ final class ClientTest extends TestCase
         self::assertSame(['hi', 'hi ', 'Hi', '1', '01'], self::textsSent('success'));
     }
 
+    /** @return list<array<string, mixed>> The bodies the server was sent for the case. */
+    private static function bodiesSent(string $case): array
+    {
+        $requests = json_decode(self::control('GET', $case), true);
+
+        return array_map(
+            static fn (array $request): array => json_decode($request['body'], true),
+            is_array($requests) ? $requests : [],
+        );
+    }
+
+    public function testKeepsEachModelsAnswerForATextApartAndNoModelsApartFromThem(): void
+    {
+        $client = self::clientFor('success');
+        foreach ([1, 2] as $_) {
+            $client->analyze('hi');
+            $client->analyze('hi', model: 'textdetox');
+            $client->analyze('hi', model: 'original');
+        }
+        // A text that looks like a model and a text is still only a text.
+        $client->analyze('9:textdetoxhi');
+        $client->analyze('-hi');
+
+        self::assertEquals(
+            [
+                ['text' => 'hi'],
+                ['text' => 'hi', 'model' => 'textdetox'],
+                ['text' => 'hi', 'model' => 'original'],
+                ['text' => '9:textdetoxhi'],
+                ['text' => '-hi'],
+            ],
+            self::bodiesSent('success'),
+        );
+    }
+
+    public function testTakesAModelForEveryCallWhichACallMayReplaceAndRefusesAnEmptyName(): void
+    {
+        self::control('DELETE', 'model_of_client');
+        $client = new Client(null, \conformanceServerUrl() . '/case/model_of_client', cache: false, model: 'textdetox');
+
+        self::assertSame('textdetox', $client->model);
+        self::assertNull((new Client(null))->model);
+        $client->analyze('hi');
+        $client->analyze('hi', model: 'another');
+        $client->analyzeSegments('hi', 'a-third');
+        self::assertSame(['textdetox', 'another', 'a-third'], array_column(self::bodiesSent('model_of_client'), 'model'));
+
+        self::assertSame('invalid_configuration', self::refusal(static fn () => new Client(null, model: ''))->errorCode);
+        self::assertSame('invalid_configuration', self::refusal(static fn () => $client->analyze('hi', model: ''))->errorCode);
+        self::assertCount(3, self::bodiesSent('model_of_client'));
+    }
+
+    public function testAScoreAModelDoesNotGiveIsNullAndHasNoKey(): void
+    {
+        $result = self::clientFor('model_of_client')->analyze('hi', 'textdetox');
+
+        self::assertSame(0.0012, $result->scores->toxicity);
+        self::assertNull($result->scores->severeToxicity);
+        self::assertNull($result->scores->identityAttack);
+        self::assertSame(['toxicity' => 0.0012], $result->scores->toArray());
+    }
+
+    public function testReturnsASeventhScoreFromAModelThatHasOneOverSegmentsToo(): void
+    {
+        [$answer] = self::answersOf('model_with_seven_scores');
+        // Longer than the model takes at once, so it is sent as two segments.
+        $text = str_repeat('a', 1_500) . ' ' . str_repeat('b', 1_500);
+        $result = self::clientFor('model_with_seven_scores', false)->analyze($text, 'unbiased');
+
+        self::assertCount(2, self::textsSent('model_with_seven_scores'));
+        self::assertSame('unbiased', $result->model);
+        self::assertSame($answer['sexual_explicit'], $result->scores->sexualExplicit);
+        // All seven, the seventh last: the API's order, which a store's value keeps.
+        self::assertSame($answer, $result->scores->toArray());
+        self::assertSame('sexual_explicit', array_key_last($result->scores->toArray()));
+    }
+
+    public function testSplitsAtTheModelsOwnLimitAndAtTheDefaultsForOneItDoesNotKnow(): void
+    {
+        self::assertSame(1_500, Client::maxTextLengthOf('textdetox'));
+        self::assertSame(2_000, Client::maxTextLengthOf('unbiased'));
+        self::assertSame(Client::MAX_TEXT_LENGTH, Client::maxTextLengthOf('original'));
+        self::assertSame(Client::MAX_TEXT_LENGTH, Client::maxTextLengthOf('a-later-model'));
+        self::assertSame(Client::MAX_TEXT_LENGTH, Client::maxTextLengthOf(null));
+
+        $text = str_repeat('Aaaa bbbb cccc. ', 200);
+        $client = self::clientFor('success', false);
+        self::assertCount(1, $client->analyzeSegments($text));
+        self::assertCount(1, $client->analyzeSegments($text, 'a-later-model'));
+        self::assertCount(3, $client->analyzeSegments($text, 'textdetox'));
+    }
+
     public function testDoesNotKeepAnError(): void
     {
         $client = self::clientFor('error_invalid_request');
@@ -139,7 +231,7 @@ final class ClientTest extends TestCase
     /** Two segments: more than one request's worth, with sentences to cut at. */
     private static function longText(): string
     {
-        return str_repeat('First part. ', 1_500) . str_repeat('Second part. ', 1_000);
+        return str_repeat('First part. ', 900) . str_repeat('Second part. ', 600);
     }
 
     /**

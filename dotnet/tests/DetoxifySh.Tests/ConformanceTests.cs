@@ -82,13 +82,16 @@ public sealed class ConformanceTests : IClassFixture<ConformanceServer>
     private static Scores ScoresOf(JsonElement result)
     {
         var scores = result.GetProperty("scores");
+        // A score the expected result does not list must be absent: null.
+        double? Score(string name) => scores.TryGetProperty(name, out var score) ? score.GetDouble() : null;
         return new Scores(
             scores.GetProperty("toxicity").GetDouble(),
-            scores.GetProperty("severe_toxicity").GetDouble(),
-            scores.GetProperty("obscene").GetDouble(),
-            scores.GetProperty("threat").GetDouble(),
-            scores.GetProperty("insult").GetDouble(),
-            scores.GetProperty("identity_attack").GetDouble());
+            Score("severe_toxicity"),
+            Score("obscene"),
+            Score("threat"),
+            Score("insult"),
+            Score("identity_attack"),
+            Score("sexual_explicit"));
     }
 
     /// <summary>A case's text: its <c>text</c>, then each of its <c>repeat</c> runs.</summary>
@@ -116,7 +119,13 @@ public sealed class ConformanceTests : IClassFixture<ConformanceServer>
     };
 
     [Fact]
-    public void CarriesTheApisLongestText() => Assert.Equal(DetoxifyClient.MaxTextLength, All.GetProperty("maxTextLength").GetInt32());
+    public void CarriesTheApisLongestText()
+    {
+        Assert.Equal(DetoxifyClient.MaxTextLength, All.GetProperty("maxTextLength").GetInt32());
+        Assert.Equal(
+            All.GetProperty("maxTextLengths").EnumerateObject().OrderBy(model => model.Name, StringComparer.Ordinal).Select(model => (model.Name, model.Value.GetInt32())),
+            DetoxifyClient.MaxTextLengths.OrderBy(model => model.Key, StringComparer.Ordinal).Select(model => (model.Key, model.Value)));
+    }
 
     [Theory]
     [MemberData(nameof(Cases))]
@@ -139,6 +148,10 @@ public sealed class ConformanceTests : IClassFixture<ConformanceServer>
         var delays = new List<double>();
         var text = entry.TryGetProperty("text", out _) ? TextOf(entry) : "";
         var method = entry.TryGetProperty("method", out var named) ? named.GetString() : "analyze";
+        var clientModel = client.TryGetProperty("model", out var ofClient) ? ofClient.GetString() : null;
+        var callModel = entry.TryGetProperty("call", out var call) && call.TryGetProperty("model", out var ofCall) ? ofCall.GetString() : null;
+        // A case with nothing to say about the call uses the methods that take no options.
+        var callOptions = callModel is null ? null : new AnalyzeOptions { Model = callModel };
         IReadOnlyList<AnalyzeResult>? results = null;
         PublishableKey? minted = null;
         DetoxifyException? error = null;
@@ -158,6 +171,7 @@ public sealed class ConformanceTests : IClassFixture<ConformanceServer>
             if (fixedKey.ValueKind == JsonValueKind.String) options.PublishableKey = fixedKey.GetString();
             if (keys is not null) options.PublishableKeyProvider = _ => Task.FromResult(keys[Math.Min(keyFetches++, keys.Count - 1)]);
             options.DeviceKey = deviceKey;
+            options.Model = clientModel;
             if (client.TryGetProperty("maxRetries", out var retries)) options.MaxRetries = retries.GetInt32();
             if (client.TryGetProperty("timeoutMs", out var timeout)) options.Timeout = TimeSpan.FromMilliseconds(timeout.GetDouble());
             if (client.TryGetProperty("splitLongTexts", out var split)) options.SplitLongTexts = split.GetBoolean();
@@ -189,8 +203,8 @@ public sealed class ConformanceTests : IClassFixture<ConformanceServer>
                 // Refused when it was made.
             }
             else if (method == "createPublishableKey") minted = await detoxify.CreatePublishableKeyAsync(ParamsOf(entry.GetProperty("params")));
-            else if (method == "analyzeSegments") results = await detoxify.AnalyzeSegmentsAsync(text);
-            else results = new[] { await detoxify.AnalyzeAsync(text) };
+            else if (method == "analyzeSegments") results = callOptions is null ? await detoxify.AnalyzeSegmentsAsync(text) : await detoxify.AnalyzeSegmentsAsync(text, callOptions);
+            else results = new[] { callOptions is null ? await detoxify.AnalyzeAsync(text) : await detoxify.AnalyzeAsync(text, callOptions) };
         }
         catch (DetoxifyException caught)
         {
@@ -286,6 +300,9 @@ public sealed class ConformanceTests : IClassFixture<ConformanceServer>
         }
 
         var texts = new List<string>();
+        var models = new List<string?>();
+        // The model in force: the call's, else the client's, else none, and then none is sent.
+        var model = callModel ?? clientModel;
         foreach (var request in requests)
         {
             var headers = request.GetProperty("headers");
@@ -302,8 +319,17 @@ public sealed class ConformanceTests : IClassFixture<ConformanceServer>
                 Assert.True(JsonNode.DeepEquals(JsonNode.Parse(wantBody), JsonNode.Parse(body.GetRawText())), $"body was {body.GetRawText()}");
                 continue;
             }
-            Assert.Equal(1, body.EnumerateObject().Count());
+            Assert.Equal(
+                model is null ? new[] { "text" } : new[] { "model", "text" },
+                body.EnumerateObject().Select(field => field.Name).OrderBy(field => field, StringComparer.Ordinal));
             texts.Add(body.GetProperty("text").GetString()!);
+            models.Add(body.TryGetProperty("model", out var sentModel) ? sentModel.GetString() : null);
+        }
+        if (method != "createPublishableKey")
+        {
+            Assert.Equal(
+                expect.TryGetProperty("models", out var wantModels) ? wantModels.EnumerateArray().Select(wanted => wanted.GetString()) : requests.Select(_ => model),
+                models);
         }
         if (method == "createPublishableKey")
         {

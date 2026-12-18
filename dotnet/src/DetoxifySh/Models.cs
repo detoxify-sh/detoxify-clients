@@ -1,13 +1,18 @@
 using System;
 using System.Collections.Generic;
+using System.Text;
 
 namespace DetoxifySh
 {
-    /// <summary>Probabilities from 0 to 1 that the text is each of these.</summary>
+    /// <summary>
+    /// Probabilities from 0 to 1 that the text is each of these. Which there are depends on the
+    /// model: the default model (<c>original</c>) has the first six, <c>unbiased</c> has all seven,
+    /// and another may have only <see cref="Toxicity"/>, the rest then being null.
+    /// </summary>
     public sealed class Scores : IEquatable<Scores>
     {
-        /// <summary>Creates scores.</summary>
-        public Scores(double toxicity, double severeToxicity, double obscene, double threat, double insult, double identityAttack)
+        /// <summary>Creates scores. One the model does not return is null.</summary>
+        public Scores(double toxicity, double? severeToxicity = null, double? obscene = null, double? threat = null, double? insult = null, double? identityAttack = null)
         {
             Toxicity = toxicity;
             SevereToxicity = severeToxicity;
@@ -17,23 +22,35 @@ namespace DetoxifySh
             IdentityAttack = identityAttack;
         }
 
-        /// <summary><c>toxicity</c>: rude, abusive or disrespectful.</summary>
+        /// <summary>Creates scores with the seventh, <c>sexual_explicit</c>. One the model does not return is null.</summary>
+        // Its own constructor, with nothing optional, and not a seventh optional parameter of the
+        // one above: that would be a different method to a program compiled against the six.
+        public Scores(double toxicity, double? severeToxicity, double? obscene, double? threat, double? insult, double? identityAttack, double? sexualExplicit)
+            : this(toxicity, severeToxicity, obscene, threat, insult, identityAttack)
+        {
+            SexualExplicit = sexualExplicit;
+        }
+
+        /// <summary><c>toxicity</c>: rude, abusive or disrespectful. Every model returns it.</summary>
         public double Toxicity { get; }
 
-        /// <summary><c>severe_toxicity</c>: intensely hateful, aggressive or abusive.</summary>
-        public double SevereToxicity { get; }
+        /// <summary><c>severe_toxicity</c>: intensely hateful, aggressive or abusive. Null when the model does not return it.</summary>
+        public double? SevereToxicity { get; }
 
-        /// <summary><c>obscene</c>: swearing, profanity or other vulgar language.</summary>
-        public double Obscene { get; }
+        /// <summary><c>obscene</c>: swearing, profanity or other vulgar language. Null when the model does not return it.</summary>
+        public double? Obscene { get; }
 
-        /// <summary><c>threat</c>: a wish or intent to harm a person or group.</summary>
-        public double Threat { get; }
+        /// <summary><c>threat</c>: a wish or intent to harm a person or group. Null when the model does not return it.</summary>
+        public double? Threat { get; }
 
-        /// <summary><c>insult</c>: demeaning or derogatory towards a person or group.</summary>
-        public double Insult { get; }
+        /// <summary><c>insult</c>: demeaning or derogatory towards a person or group. Null when the model does not return it.</summary>
+        public double? Insult { get; }
 
-        /// <summary><c>identity_attack</c>: abuse aimed at people for who they are.</summary>
-        public double IdentityAttack { get; }
+        /// <summary><c>identity_attack</c>: abuse aimed at people for who they are. Null when the model does not return it.</summary>
+        public double? IdentityAttack { get; }
+
+        /// <summary><c>sexual_explicit</c>: explicit sexual content. Null when the model does not return it.</summary>
+        public double? SexualExplicit { get; }
 
         /// <inheritdoc />
         public bool Equals(Scores? other) =>
@@ -43,18 +60,42 @@ namespace DetoxifySh
             && Obscene.Equals(other.Obscene)
             && Threat.Equals(other.Threat)
             && Insult.Equals(other.Insult)
-            && IdentityAttack.Equals(other.IdentityAttack);
+            && IdentityAttack.Equals(other.IdentityAttack)
+            && SexualExplicit.Equals(other.SexualExplicit);
 
         /// <inheritdoc />
         public override bool Equals(object? obj) => Equals(obj as Scores);
 
         /// <inheritdoc />
         public override int GetHashCode() =>
-            (Toxicity, SevereToxicity, Obscene, Threat, Insult, IdentityAttack).GetHashCode();
+            (Toxicity, SevereToxicity, Obscene, Threat, Insult, IdentityAttack, SexualExplicit).GetHashCode();
 
-        /// <inheritdoc />
-        public override string ToString() =>
-            $"Scores {{ toxicity = {Toxicity}, severe_toxicity = {SevereToxicity}, obscene = {Obscene}, threat = {Threat}, insult = {Insult}, identity_attack = {IdentityAttack} }}";
+        /// <summary>Names the scores the model returned, and no others.</summary>
+        public override string ToString()
+        {
+            var text = new StringBuilder("Scores { toxicity = ").Append(Toxicity);
+            void Add(string name, double? score)
+            {
+                if (score is double value) text.Append(", ").Append(name).Append(" = ").Append(value);
+            }
+            Add("severe_toxicity", SevereToxicity);
+            Add("obscene", Obscene);
+            Add("threat", Threat);
+            Add("insult", Insult);
+            Add("identity_attack", IdentityAttack);
+            Add("sexual_explicit", SexualExplicit);
+            return text.Append(" }").ToString();
+        }
+    }
+
+    /// <summary>What one call of analyze may say for itself, in place of the client's settings.</summary>
+    public sealed class AnalyzeOptions
+    {
+        /// <summary>
+        /// The model to score this text with, in place of the client's (<see cref="DetoxifyOptions.Model"/>).
+        /// Null leaves the client's in force.
+        /// </summary>
+        public string? Model { get; set; }
     }
 
     /// <summary>What the API made of one piece of text: the model that scored it, and the scores.</summary>

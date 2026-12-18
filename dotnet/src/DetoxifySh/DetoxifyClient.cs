@@ -23,9 +23,15 @@ namespace DetoxifySh
         /// <remarks>
         /// A text too long for one request is sent in segments (see <see cref="DetoxifyOptions.SplitLongTexts"/>),
         /// and each score is the highest among them: a text is as toxic as its worst part. Use
-        /// <see cref="AnalyzeSegmentsAsync"/> for each segment's own scores.
+        /// <see cref="AnalyzeSegmentsAsync(string, CancellationToken)"/> for each segment's own scores.
         /// </remarks>
         Task<AnalyzeResult> AnalyzeAsync(string text, CancellationToken cancellationToken = default);
+
+        /// <summary>
+        /// Scores one piece of text as <paramref name="options"/> say: with a model of this call's own,
+        /// in place of the client's (<see cref="DetoxifyOptions.Model"/>).
+        /// </summary>
+        Task<AnalyzeResult> AnalyzeAsync(string text, AnalyzeOptions? options, CancellationToken cancellationToken = default);
 
         /// <summary>
         /// Scores a text segment by segment: one result for each segment it was sent in, in order.
@@ -34,6 +40,9 @@ namespace DetoxifySh
         /// the first error is thrown and nothing more is sent.
         /// </summary>
         Task<IReadOnlyList<AnalyzeResult>> AnalyzeSegmentsAsync(string text, CancellationToken cancellationToken = default);
+
+        /// <summary>Scores a text segment by segment as <paramref name="options"/> say: with a model of this call's own.</summary>
+        Task<IReadOnlyList<AnalyzeResult>> AnalyzeSegmentsAsync(string text, AnalyzeOptions? options, CancellationToken cancellationToken = default);
 
         /// <summary>
         /// Server mode. Mints a publishable key for an app or a page to call the API with, so your
@@ -71,10 +80,26 @@ namespace DetoxifySh
     public sealed class DetoxifyClient : IDetoxifyClient, IDisposable
     {
         /// <summary>This library's version, sent in its User-Agent: the one in the repository's VERSION.</summary>
-        public const string Version = "1.2.0";
+        public const string Version = "2.0.0";
 
-        /// <summary>The longest text the API takes in one request, in UTF-16 code units (a string's <c>Length</c>).</summary>
-        public const int MaxTextLength = 20_000;
+        /// <summary>
+        /// The longest text the API takes in one request, in UTF-16 code units (a string's <c>Length</c>),
+        /// when no model is named.
+        /// </summary>
+        public const int MaxTextLength = 12_000;
+
+        /// <summary>The longest text each model takes. A model that costs more to run takes less at once.</summary>
+        public static IReadOnlyDictionary<string, int> MaxTextLengths { get; } = new Dictionary<string, int>(StringComparer.Ordinal)
+        {
+            [OriginalModel] = MaxTextLength,
+            ["unbiased"] = 2_000,
+            ["multilingual"] = 12_000,
+            ["textdetox"] = 1_500,
+            ["granite"] = 12_000,
+        };
+
+        // The model whose answer always has its six scores.
+        private const string OriginalModel = "original";
 
         // Codes that may succeed if the same call is made again.
         private static readonly HashSet<string> RetriedCodes = new HashSet<string>
@@ -84,8 +109,12 @@ namespace DetoxifySh
 
         private static readonly string[] ScoreFields =
         {
-            "toxicity", "severe_toxicity", "obscene", "threat", "insult", "identity_attack",
+            "toxicity", "severe_toxicity", "obscene", "threat", "insult", "identity_attack", "sexual_explicit",
         };
+
+        // How many of ScoreFields, from the first, the default model always answers with;
+        // sexual_explicit is another model's.
+        private const int OriginalScoreFields = 6;
 
         // The longest wait a Retry-After can ask for; a longer one is waited this long.
         private const int MaxRetryAfterSeconds = 60;
@@ -99,6 +128,7 @@ namespace DetoxifySh
         // Client mode: the publishable key in use and how to get another, and what signs each request.
         private readonly DetoxifyPublishableKeys _keys;
         private readonly DeviceKey? _deviceKey;
+        private readonly string? _model;
         private readonly Uri _endpoint;
         private readonly Uri _publishableKeysEndpoint;
         private readonly TimeSpan _timeout;
@@ -160,6 +190,7 @@ namespace DetoxifySh
                 _apiKey = CheckedApiKey(options);
                 _keys = keys ?? new DetoxifyPublishableKeys(options);
                 _deviceKey = options.DeviceKey;
+                _model = CheckedModel(options.Model);
                 var baseUrl = options.BaseUrl.TrimEnd('/');
                 _endpoint = new Uri(baseUrl + "/v1/analyze");
                 _publishableKeysEndpoint = new Uri(baseUrl + "/v1/publishable-keys");
@@ -218,11 +249,22 @@ namespace DetoxifySh
             return apiKey;
         }
 
+        // A model's name as given, or null for none. An empty one is a mistake in the setup.
+        private static string? CheckedModel(string? model)
+        {
+            if (model is null) return null;
+            if (model.Length == 0) throw DetoxifyException.Configuration("Model must be the name of a model, such as \"textdetox\".");
+            return model;
+        }
+
         /// <summary>How to wait before a retry. Replaced in tests so that no real time passes.</summary>
         internal Func<TimeSpan, CancellationToken, Task> Delay { get; set; } = Task.Delay;
 
         /// <summary>The address calls go to.</summary>
         public Uri Endpoint => _endpoint;
+
+        /// <summary>The model calls are scored with unless they name one; null for the API's default.</summary>
+        public string? Model => _model;
 
         /// <summary>Whether this client runs on your server or on a person's device.</summary>
         public DetoxifyMode Mode => _mode;
@@ -231,34 +273,46 @@ namespace DetoxifySh
         public override string ToString() => $"DetoxifyClient {{ Endpoint = {_endpoint} }}";
 
         /// <inheritdoc />
-        public async Task<AnalyzeResult> AnalyzeAsync(string text, CancellationToken cancellationToken = default)
+        public Task<AnalyzeResult> AnalyzeAsync(string text, CancellationToken cancellationToken = default) =>
+            AnalyzeAsync(text, null, cancellationToken);
+
+        /// <inheritdoc />
+        public async Task<AnalyzeResult> AnalyzeAsync(string text, AnalyzeOptions? options, CancellationToken cancellationToken = default)
         {
-            var results = await AnalyzeSegmentsAsync(text, cancellationToken).ConfigureAwait(false);
+            var results = await AnalyzeSegmentsAsync(text, options, cancellationToken).ConfigureAwait(false);
             var first = results[0];
             if (results.Count == 1) return first;
 
             // Results cannot be changed, so the cache's own are safe to hand out; this one is new.
-            double Highest(Func<Scores, double> score) => results.Max(result => score(result.Scores));
+            // Only the scores the model has: one the first segment lacks stays absent.
+            double? Highest(Func<Scores, double?> score) =>
+                score(first.Scores) is null ? null : results.Max(result => score(result.Scores));
             return new AnalyzeResult(first.Model, new Scores(
-                Highest(scores => scores.Toxicity),
+                results.Max(result => result.Scores.Toxicity),
                 Highest(scores => scores.SevereToxicity),
                 Highest(scores => scores.Obscene),
                 Highest(scores => scores.Threat),
                 Highest(scores => scores.Insult),
-                Highest(scores => scores.IdentityAttack)));
+                Highest(scores => scores.IdentityAttack),
+                Highest(scores => scores.SexualExplicit)));
         }
 
         /// <inheritdoc />
-        public async Task<IReadOnlyList<AnalyzeResult>> AnalyzeSegmentsAsync(string text, CancellationToken cancellationToken = default)
+        public Task<IReadOnlyList<AnalyzeResult>> AnalyzeSegmentsAsync(string text, CancellationToken cancellationToken = default) =>
+            AnalyzeSegmentsAsync(text, null, cancellationToken);
+
+        /// <inheritdoc />
+        public async Task<IReadOnlyList<AnalyzeResult>> AnalyzeSegmentsAsync(string text, AnalyzeOptions? options, CancellationToken cancellationToken = default)
         {
             if (text is null) throw new ArgumentNullException(nameof(text));
-            var segments = _splitLongTexts ? Segments.Of(text) : new[] { text };
+            var model = CheckedModel(options?.Model) ?? _model;
+            var segments = _splitLongTexts ? Segments.Of(text, Segments.LimitOf(model)) : new[] { text };
             var results = new List<AnalyzeResult>(segments.Count);
 
             // One after another, never together: an error on one must stop the rest being sent (and charged).
             foreach (var segment in segments)
             {
-                results.Add(await AnalyzeOneAsync(segment, cancellationToken).ConfigureAwait(false));
+                results.Add(await AnalyzeOneAsync(segment, model, cancellationToken).ConfigureAwait(false));
             }
             return results;
         }
@@ -296,11 +350,11 @@ namespace DetoxifySh
         }
 
         // One request's worth of text: from the cache, or from the API.
-        private async Task<AnalyzeResult> AnalyzeOneAsync(string text, CancellationToken cancellationToken)
+        private async Task<AnalyzeResult> AnalyzeOneAsync(string text, string? model, CancellationToken cancellationToken)
         {
-            if (_cache.Get(text) is { } cached) return cached;
+            if (_cache.Get(text, model) is { } cached) return cached;
             var store = _cache.Store;
-            var key = store is null ? "" : CacheCodec.Key(_baseUrl, text);
+            var key = store is null ? "" : CacheCodec.Key(_baseUrl, text, model);
             if (store is not null)
             {
                 var kept = await StoreCallAsync(DetoxifyCacheOperation.Get, token => store.GetAsync(key, token).AsTask(), cancellationToken).ConfigureAwait(false);
@@ -308,9 +362,12 @@ namespace DetoxifySh
                 if (kept is not null && CacheCodec.Decode(kept) is { } shared) return shared;
             }
 
-            var body = JsonSerializer.Serialize(new Dictionary<string, string> { ["text"] = text });
+            // No model named is no "model" sent: the request it always was.
+            var fields = new Dictionary<string, string> { ["text"] = text };
+            if (model is not null) fields["model"] = model;
+            var body = JsonSerializer.Serialize(fields);
             var result = await CallAsync(_endpoint, body, ReadResult, cancellationToken).ConfigureAwait(false);
-            _cache.Set(text, result);
+            _cache.Set(text, model, result);
             if (store is not null)
             {
                 // Waited for, up to the limit, so the result is kept before this returns.
@@ -539,6 +596,7 @@ namespace DetoxifySh
                 case "publishable_key_expired":
                     return new AuthenticationException(message, code, status, details, helpUrl, retryAfter);
                 case "key_not_allowed":
+                case "model_not_allowed":
                     return new PermissionDeniedException(message, code, status, details, helpUrl, retryAfter);
                 case "publishable_key_exhausted":
                 case "quota_exceeded":
@@ -560,6 +618,8 @@ namespace DetoxifySh
             }
         }
 
+        // The API's answer to analyze, checked; null when it is not one. The default model must have
+        // its six scores. Any other must have toxicity. Either has whichever of the rest it sent as numbers.
         internal static AnalyzeResult? ReadResult(JsonElement? json)
         {
             if (json is not JsonElement root
@@ -569,13 +629,15 @@ namespace DetoxifySh
             {
                 return null;
             }
-            var values = new double[ScoreFields.Length];
+            var name = model.GetString()!;
+            var original = name == OriginalModel;
+            var values = new double?[ScoreFields.Length];
             for (var i = 0; i < ScoreFields.Length; i++)
             {
-                if (!scores.TryGetProperty(ScoreFields[i], out var value) || value.ValueKind != JsonValueKind.Number) return null;
-                values[i] = value.GetDouble();
+                if (scores.TryGetProperty(ScoreFields[i], out var value) && value.ValueKind == JsonValueKind.Number) values[i] = value.GetDouble();
+                else if (i == 0 || (original && i < OriginalScoreFields)) return null;
             }
-            return new AnalyzeResult(model.GetString()!, new Scores(values[0], values[1], values[2], values[3], values[4], values[5]));
+            return new AnalyzeResult(name, new Scores(values[0]!.Value, values[1], values[2], values[3], values[4], values[5], values[6]));
         }
 
         private static PublishableKey? ReadPublishableKey(JsonElement? json)

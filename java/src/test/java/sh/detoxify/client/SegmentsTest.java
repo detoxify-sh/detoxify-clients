@@ -1,6 +1,7 @@
 package sh.detoxify.client;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.sun.net.httpserver.HttpServer;
@@ -20,7 +21,7 @@ import org.junit.jupiter.api.Test;
 
 /** How a long text is cut, and what the client does with one, against a server that records texts. */
 class SegmentsTest {
-  private static final String LONG = "First part. ".repeat(1_500) + "Second part. ".repeat(1_000);
+  private static final String LONG = "First part. ".repeat(900) + "Second part. ".repeat(600);
 
   private HttpServer server;
   private final List<String> sent = Collections.synchronizedList(new ArrayList<>());
@@ -151,6 +152,50 @@ class SegmentsTest {
     assertEquals(result(0.9, 0.2), detoxify.analyzeSegments(LONG).get(0));
     assertEquals(result(0.3, 0.7), detoxify.analyzeSegmentsAsync(LONG).join().get(1));
     assertEquals(2, sent.size());
+  }
+
+  @Test
+  void splitsAtTheLimitOfTheModelInForceAndAtTheDefaultsForOneItDoesNotKnow() {
+    String text = "Aaaa bbbb cccc. ".repeat(200);
+
+    assertEquals(1_500, Detoxify.maxTextLengthOf("textdetox"));
+    assertEquals(2_000, Detoxify.maxTextLengthOf("unbiased"));
+    assertEquals(Detoxify.MAX_TEXT_LENGTH, Detoxify.maxTextLengthOf("original"));
+    assertEquals(Detoxify.MAX_TEXT_LENGTH, Detoxify.maxTextLengthOf("a-later-model"));
+    assertEquals(Detoxify.MAX_TEXT_LENGTH, Detoxify.maxTextLengthOf(null));
+
+    assertEquals(3, client().model("textdetox").build().analyzeSegments(text).size());
+    assertEquals(1, client().build().analyzeSegments(text).size());
+    assertEquals(
+        1, client().build().analyzeSegments(text, AnalyzeOptions.model("a-later-model")).size());
+    assertEquals(5, sent.size());
+  }
+
+  @Test
+  void theHighestIsOnlyOfTheScoresTheFirstSegmentHasAmongTheSegmentsThatHaveThem() {
+    AnalyzeResult first = new AnalyzeResult("m", Scores.of(0.2, null, 0.5, 0.1, null, 0.3));
+    AnalyzeResult second = new AnalyzeResult("n", Scores.of(0.6, 0.9, null, 0.4, null, 0.1));
+
+    assertEquals(
+        new AnalyzeResult("m", Scores.of(0.6, null, 0.5, 0.4, null, 0.3)),
+        Detoxify.worstOf(Arrays.asList(first, second)));
+  }
+
+  @Test
+  void aSeventhScoreFromAModelThatHasOneIsReadAndTheHighestAmongSegments() {
+    AnalyzeResult first =
+        Detoxify.readResult(
+            Json.parse(
+                "{\"model\":\"unbiased\",\"scores\":{\"toxicity\":0.1,\"severe_toxicity\":0.1,"
+                    + "\"obscene\":0.1,\"threat\":0.1,\"insult\":0.1,\"identity_attack\":0.1,"
+                    + "\"sexual_explicit\":0.2}}"));
+    AnalyzeResult second =
+        new AnalyzeResult("unbiased", Scores.of(0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.7));
+
+    assertEquals(0.2, first.getScores().getSexualExplicit());
+    assertEquals(second, Detoxify.worstOf(Arrays.asList(first, second)));
+    // The default model's six are still a whole answer: the seventh is never required.
+    assertNull(Detoxify.readResult(Json.parse(RecordingApi.OK)).getScores().getSexualExplicit());
   }
 
   @Test

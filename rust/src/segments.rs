@@ -6,10 +6,28 @@
 
 use crate::{AnalyzeResult, Scores};
 
-/// The longest text the API takes in one request, in UTF-16 code units: a `char` above U+FFFF
-/// counts 2, any other 1. For most text that is its number of `char`s, not its `len()` in
-/// bytes.
-pub const MAX_TEXT_LENGTH: usize = 20_000;
+/// The longest text the API takes in one request when no model is named, in UTF-16 code
+/// units: a `char` above U+FFFF counts 2, any other 1. For most text that is its number of
+/// `char`s, not its `len()` in bytes.
+pub const MAX_TEXT_LENGTH: usize = 12_000;
+
+/// The longest text each model takes, by its name. A model that costs more to run takes less
+/// at once.
+pub const MAX_TEXT_LENGTHS: &[(&str, usize)] = &[
+    ("original", MAX_TEXT_LENGTH),
+    ("unbiased", 2_000),
+    ("multilingual", 12_000),
+    ("textdetox", 1_500),
+    ("granite", 12_000),
+];
+
+/// Where a text for this model is split: its own limit, or the default's for one unknown here.
+pub(crate) fn max_text_length_of(model: Option<&str>) -> usize {
+    MAX_TEXT_LENGTHS
+        .iter()
+        .find(|(name, _)| Some(*name) == model)
+        .map_or(MAX_TEXT_LENGTH, |&(_, limit)| limit)
+}
 
 fn is_space(character: char) -> bool {
     matches!(character, ' ' | '\t' | '\n' | '\r')
@@ -86,8 +104,8 @@ fn cut_of(rest: &str, limit: usize) -> (usize, usize) {
     (rest.len(), units)
 }
 
-/// The segments' results as one: the first one's model and, for each score, the highest
-/// among them, since a text is as toxic as its worst part.
+/// The segments' results as one: the first one's model and, for each score it has, the
+/// highest among those that have it, since a text is as toxic as its worst part.
 pub(crate) fn worst_of(results: Vec<AnalyzeResult>) -> AnalyzeResult {
     let mut results = results.into_iter();
     let mut worst = results
@@ -102,17 +120,25 @@ pub(crate) fn worst_of(results: Vec<AnalyzeResult>) -> AnalyzeResult {
             threat,
             insult,
             identity_attack,
+            sexual_explicit,
         } = &mut worst.scores;
 
         *toxicity = toxicity.max(scores.toxicity);
-        *severe_toxicity = severe_toxicity.max(scores.severe_toxicity);
-        *obscene = obscene.max(scores.obscene);
-        *threat = threat.max(scores.threat);
-        *insult = insult.max(scores.insult);
-        *identity_attack = identity_attack.max(scores.identity_attack);
+        *severe_toxicity = higher(*severe_toxicity, scores.severe_toxicity);
+        *obscene = higher(*obscene, scores.obscene);
+        *threat = higher(*threat, scores.threat);
+        *insult = higher(*insult, scores.insult);
+        *identity_attack = higher(*identity_attack, scores.identity_attack);
+        *sexual_explicit = higher(*sexual_explicit, scores.sexual_explicit);
     }
 
     worst
+}
+
+/// The higher of two segments' scores. Only the scores the model has: one the first segment
+/// lacks stays absent, and a segment without one changes nothing.
+fn higher(worst: Option<f64>, score: Option<f64>) -> Option<f64> {
+    worst.map(|worst| score.map_or(worst, |score| worst.max(score)))
 }
 
 #[cfg(test)]
@@ -126,7 +152,7 @@ mod tests {
     #[test]
     fn leaves_a_text_that_fits_alone_whatever_is_in_it() {
         let longest = "a".repeat(MAX_TEXT_LENGTH);
-        // 20,000 code units, but 30,000 bytes: it is the units that count.
+        // 12,000 code units, but 24,000 bytes: it is the units that count.
         let accented = "é".repeat(MAX_TEXT_LENGTH);
         let emoji = "😀".repeat(MAX_TEXT_LENGTH / 2);
 
@@ -191,6 +217,38 @@ mod tests {
                 .iter()
                 .all(|segment| units(segment) <= MAX_TEXT_LENGTH)
         );
+    }
+
+    #[test]
+    fn each_model_has_its_own_limit_and_one_unknown_here_has_the_defaults() {
+        assert_eq!(max_text_length_of(None), MAX_TEXT_LENGTH);
+        assert_eq!(max_text_length_of(Some("original")), MAX_TEXT_LENGTH);
+        assert_eq!(max_text_length_of(Some("unbiased")), 2_000);
+        assert_eq!(max_text_length_of(Some("textdetox")), 1_500);
+        assert_eq!(max_text_length_of(Some("a-later-model")), MAX_TEXT_LENGTH);
+    }
+
+    #[test]
+    fn the_worst_of_segments_has_only_the_scores_the_first_has() {
+        let result = |toxicity, insult, threat| AnalyzeResult {
+            model: "a-later-model".to_string(),
+            scores: Scores {
+                toxicity,
+                severe_toxicity: None,
+                obscene: None,
+                threat,
+                insult,
+                identity_attack: None,
+                sexual_explicit: None,
+            },
+        };
+        let worst = worst_of(vec![
+            result(0.2, Some(0.5), None),
+            result(0.9, None, Some(0.8)),
+            result(0.1, Some(0.7), None),
+        ]);
+
+        assert_eq!(worst, result(0.9, Some(0.7), None));
     }
 
     #[test]

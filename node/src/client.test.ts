@@ -177,6 +177,88 @@ describe("the cache", () => {
     expect(texts).toEqual(["hi", "hi ", "Hi"]);
   });
 
+  it("returns a seventh score from a model that has one, the highest among segments", async () => {
+    const seven = (sexual_explicit: number) => ({
+      model: "unbiased",
+      scores: {
+        identity_attack: 0.1,
+        insult: 0.1,
+        obscene: 0.1,
+        severe_toxicity: 0.1,
+        sexual_explicit,
+        threat: 0.1,
+        toxicity: 0.1,
+      },
+    });
+    const answers = [seven(0.2), seven(0.7)];
+    const client = new Detoxify({
+      apiKey: "dtx_test_0123456789abcdef",
+      cache: false,
+      fetch: async () => new Response(JSON.stringify(answers.shift())),
+      model: "unbiased",
+    });
+    // Longer than the model takes at once, so it is sent as two segments.
+    const text = `${"a".repeat(1_500)} ${"b".repeat(1_500)}`;
+
+    expect((await client.analyze(text)).scores.sexual_explicit).toBe(0.7);
+    expect(answers).toEqual([]);
+  });
+
+  it("keeps each model's answer for a text apart, and no model's apart from them", async () => {
+    const bodies: { text: string; model?: string }[] = [];
+    const client = new Detoxify({
+      fetch: async (_: unknown, init?: RequestInit) => {
+        const body = JSON.parse(init!.body as string) as { text: string; model?: string };
+
+        bodies.push(body);
+
+        return body.model === "textdetox"
+          ? new Response(JSON.stringify({ model: "textdetox", scores: { toxicity: 0.9 } }))
+          : ok();
+      },
+    });
+
+    for (let round = 0; round < 2; round++) {
+      expect((await client.analyze("hi")).model).toBe("original");
+      expect((await client.analyze("hi", { model: "textdetox" })).scores).toEqual({
+        toxicity: 0.9,
+      });
+      expect(Object.keys((await client.analyze("hi", { model: "original" })).scores)).toHaveLength(
+        6,
+      );
+    }
+    // A text that looks like a model and a text is still only a text.
+    await client.analyze("9:textdetoxhi");
+
+    expect(bodies).toEqual([
+      { text: "hi" },
+      { model: "textdetox", text: "hi" },
+      { model: "original", text: "hi" },
+      { text: "9:textdetoxhi" },
+    ]);
+  });
+
+  it("takes a model for every call, which a call may replace, and refuses one that is not a name", async () => {
+    const models: unknown[] = [];
+    const client = new Detoxify({
+      cache: false,
+      fetch: async (_: unknown, init?: RequestInit) => {
+        models.push((JSON.parse(init!.body as string) as { model?: string }).model);
+
+        return new Response(JSON.stringify({ model: "textdetox", scores: { toxicity: 0.9 } }));
+      },
+      model: "textdetox",
+    });
+
+    expect(client.model).toBe("textdetox");
+    await client.analyze("hi");
+    await client.analyze("hi", { model: "another" });
+    expect(models).toEqual(["textdetox", "another"]);
+    expect(() => new Detoxify({ model: "" })).toThrow(DetoxifyError);
+    expect(() => new Detoxify({ model: 7 as unknown as string })).toThrow(DetoxifyError);
+    await expect(client.analyze("hi", { model: "" })).rejects.toThrow(DetoxifyError);
+  });
+
   it("does not keep an error", async () => {
     const { fetch, texts } = recording(invalid, ok);
     const client = new Detoxify({ fetch });

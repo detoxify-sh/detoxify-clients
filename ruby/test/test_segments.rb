@@ -35,7 +35,7 @@ class TestSegments < Minitest::Test
 
   def test_counts_utf16_code_units_and_never_parts_the_two_halves_of_one_character
     assert_equal ["a😀", "😀😀", "😀😀"], DetoxifySh.segments_of("a#{'😀' * 5}", 4)
-    # 20,000 characters, but 40,000 code units.
+    # 12,000 characters, but 24,000 code units.
     segments = DetoxifySh.segments_of("😀" * MAX)
     assert_equal [MAX, MAX], segments.map { |segment| units(segment) }
     # Characters of one code unit are not mistaken for two, however many bytes they take.
@@ -55,8 +55,8 @@ class TestSegments < Minitest::Test
   end
 
   def test_counts_a_text_in_another_encoding_the_same_way
-    text = ("word " * 5_000).encode(Encoding::UTF_16LE)
-    assert_equal [MAX, 5_000], DetoxifySh.segments_of(text).map { |segment| units(segment) }
+    text = ("word " * 3_000).encode(Encoding::UTF_16LE)
+    assert_equal [MAX, 3_000], DetoxifySh.segments_of(text).map { |segment| units(segment) }
   end
 
   def scores(toxicity, insult)
@@ -68,7 +68,7 @@ class TestSegments < Minitest::Test
     DetoxifySh::AnalyzeResult.new(model: "original", scores: scores(toxicity, insult))
   end
 
-  LONG = ("First part. " * 1_500) + ("Second part. " * 1_000)
+  LONG = ("First part. " * 900) + ("Second part. " * 600)
 
   # A client whose attempts answer with the given outcomes in turn (the last repeating), and the
   # texts it was asked to send.
@@ -94,6 +94,52 @@ class TestSegments < Minitest::Test
     client, = recording(result(0.9, 0.2), result(0.3, 0.7))
     assert_equal [result(0.9, 0.2), result(0.3, 0.7)], client.analyze_segments(LONG)
     assert_equal 1, client.analyze_segments("short").size
+  end
+
+  def test_splits_at_the_limit_of_the_model_in_force_and_at_the_default_for_one_it_does_not_know
+    text = "Aaaa bbbb cccc. " * 200
+    one = DetoxifySh::AnalyzeResult.new(model: "textdetox", scores: DetoxifySh::Scores.new(toxicity: 0.2))
+    assert_equal MAX, DetoxifySh.max_text_length_of(nil)
+    assert_equal MAX, DetoxifySh.max_text_length_of("a-later-model")
+    assert_equal 1_500, DetoxifySh.max_text_length_of("textdetox")
+
+    client, texts = recording(one, cache: false)
+    client.analyze(text)
+    client.analyze(text, model: "a-later-model")
+    assert_equal [text, text], texts
+    client.analyze(text, model: "textdetox")
+    assert_equal [1487, 1488, 225], texts.drop(2).map(&:length)
+
+    of_client, texts = recording(one, cache: false, model: "textdetox")
+    assert_equal 3, of_client.analyze_segments(text).size
+    of_client.analyze(text, model: "original")
+    assert_equal text, texts.last
+  end
+
+  def test_returns_a_seventh_score_from_a_model_that_has_one_the_highest_among_segments
+    outcomes = [0.2, 0.7].map do |sexual_explicit|
+      DetoxifySh::AnalyzeResult.new(model: "unbiased", scores: scores(0.1, 0.1).with(sexual_explicit: sexual_explicit))
+    end
+    client, texts = recording(*outcomes, cache: false, model: "unbiased")
+    assert_equal 2_000, DetoxifySh.max_text_length_of("unbiased")
+
+    # Longer than the model takes at once, so it is sent as two segments.
+    answer = client.analyze("#{"a" * 1_500} #{"b" * 1_500}")
+
+    assert_equal 2, texts.size
+    assert_in_delta 0.7, answer.scores.sexual_explicit
+    assert_equal DetoxifySh::SCORE_FIELDS, answer.scores.to_h.keys
+  end
+
+  def test_analyze_over_segments_returns_the_scores_the_first_has_each_the_highest_among_those_that_have_it
+    scores = [{ toxicity: 0.2, insult: 0.5 }, { toxicity: 0.7 }, { toxicity: 0.1, insult: 0.6, threat: 0.9 }]
+    outcomes = scores.map { |given| DetoxifySh::AnalyzeResult.new(model: "a-later-model", scores: DetoxifySh::Scores.new(**given)) }
+    client, = recording(*outcomes, cache: false)
+    result = client.analyze("Aaaa bbbb cccc. " * 200, model: "textdetox")
+
+    assert_equal "a-later-model", result.model
+    assert_equal({ toxicity: 0.7, insult: 0.6 }, result.scores.to_h)
+    assert_nil result.scores.threat
   end
 
   def test_caches_each_segment_so_a_repeat_sends_nothing

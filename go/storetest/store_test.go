@@ -18,6 +18,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -91,7 +92,7 @@ func exercise(t *testing.T, store detoxify.CacheStore) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if calls.Load() != 1 || *first != *second {
+	if calls.Load() != 1 || !reflect.DeepEqual(first, second) {
 		t.Errorf("%d requests; %+v then %+v", calls.Load(), *first, *second)
 	}
 	value, found, err := store.Get(ctx, detoxify.CacheKey(address, text))

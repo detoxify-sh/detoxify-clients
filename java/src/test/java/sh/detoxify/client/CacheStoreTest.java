@@ -12,6 +12,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -57,13 +58,15 @@ class CacheStoreTest {
 
     return new AnalyzeResult(
         (String) json.get("model"),
-        new Scores(
+        // A score the result does not list is null, as the client reads it.
+        Scores.of(
             (Double) scores.get("toxicity"),
             (Double) scores.get("severe_toxicity"),
             (Double) scores.get("obscene"),
             (Double) scores.get("threat"),
             (Double) scores.get("insult"),
-            (Double) scores.get("identity_attack")));
+            (Double) scores.get("identity_attack"),
+            (Double) scores.get("sexual_explicit")));
   }
 
   @Test
@@ -71,6 +74,7 @@ class CacheStoreTest {
     Map<?, ?> spec = RecordingApi.spec();
 
     assertEquals(spec.get("keyPrefix"), StoreCache.KEY_PREFIX);
+    assertEquals(spec.get("modelKeyPrefix"), StoreCache.MODEL_KEY_PREFIX);
     assertEquals(((Double) spec.get("ttlSeconds")).longValue(), StoreCache.TTL_SECONDS);
     assertEquals(
         ((Double) spec.get("timeoutMs")).longValue(), StoreCache.DEFAULT_TIMEOUT.toMillis());
@@ -88,6 +92,49 @@ class CacheStoreTest {
           example.get("key"),
           StoreCache.key((String) example.get("baseUrl"), (String) example.get("text")));
     }
+  }
+
+  @Test
+  void makesTheKeysEveryClientMakesForARequestThatNamesAModel() throws IOException {
+    List<?> keys = (List<?>) RecordingApi.spec().get("modelKeys");
+
+    assertFalse(keys.isEmpty());
+    for (Object entry : keys) {
+      Map<?, ?> example = (Map<?, ?>) entry;
+
+      assertEquals(
+          example.get("key"),
+          StoreCache.key(
+              (String) example.get("baseUrl"),
+              (String) example.get("text"),
+              (String) example.get("model")));
+    }
+  }
+
+  @Test
+  void keepsANamedModelsResultsUnderKeysOfTheirOwnAndNoModelsWhereTheyWere() {
+    MapStore store = new MapStore();
+    Detoxify detoxify = api.client().cacheStore(store).build();
+    AnalyzeResult oneScore =
+        new AnalyzeResult("textdetox", Scores.of(0.9, null, null, null, null, null));
+
+    assertEquals("original", detoxify.analyze("hello").getModel());
+    assertEquals(oneScore, detoxify.analyze("hello", AnalyzeOptions.model("textdetox")));
+    // Each again: answered by the store, one entry each.
+    detoxify.analyze("hello");
+    assertEquals(oneScore, detoxify.analyzeAsync("hello", AnalyzeOptions.model("textdetox")).join());
+    // And by a client whose own model it is.
+    assertEquals(oneScore, api.client().cacheStore(store).model("textdetox").build().analyze("hello"));
+
+    assertEquals(Arrays.asList("hello", "hello"), api.texts);
+    assertEquals(Arrays.asList(null, "textdetox"), api.models);
+    Map<String, String> expected = new HashMap<>();
+
+    expected.put(StoreCache.key(api.url(), "hello"), RecordingApi.OK);
+    expected.put(StoreCache.key(api.url(), "hello", "textdetox"), RecordingApi.ONE_SCORE);
+    assertEquals(expected, store.entries);
+    assertTrue(StoreCache.key(api.url(), "hello").startsWith("detoxify:v1:"));
+    assertTrue(StoreCache.key(api.url(), "hello", "textdetox").startsWith("detoxify:v3:"));
   }
 
   @Test
@@ -120,6 +167,18 @@ class CacheStoreTest {
 
     assertEquals(
         first.get("value"), StoreCache.encode(resultOf((Map<?, ?>) first.get("result"))));
+  }
+
+  @Test
+  void writesOnlyTheScoresAResultHasInTheApisOrder() {
+    assertEquals(
+        RecordingApi.ONE_SCORE,
+        StoreCache.encode(
+            new AnalyzeResult("textdetox", Scores.of(0.9, null, null, null, null, null))));
+    assertEquals(
+        "{\"model\":\"a-later-model\",\"scores\":{\"toxicity\":0.9,\"threat\":0.2,\"insult\":0.7}}",
+        StoreCache.encode(
+            new AnalyzeResult("a-later-model", Scores.of(0.9, null, null, 0.2, 0.7, null))));
   }
 
   @Test

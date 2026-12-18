@@ -64,7 +64,7 @@ public sealed class SegmentsTests
 /// <summary>A long text through the client, against a handler that records the texts it is sent.</summary>
 public sealed class LongTextTests
 {
-    private static readonly string Long = new StringBuilder().Insert(0, "First part. ", 1_500).Insert(18_000, "Second part. ", 1_000).ToString();
+    private static readonly string Long = new StringBuilder().Insert(0, "First part. ", 900).Insert(10_800, "Second part. ", 600).ToString();
 
     private static Scores ScoresOf(double toxicity, double insult) => new(toxicity, 0.1, 0.1, 0.1, insult, 0.1);
 
@@ -116,6 +116,82 @@ public sealed class LongTextTests
         Assert.Equal(Long, string.Concat(handler.Texts));
         Assert.Equal("original", result.Model);
         Assert.Equal(ScoresOf(0.9, 0.7), result.Scores);
+    }
+
+    // Longer than one model's limit, and well within the default's.
+    private static readonly string Medium = new StringBuilder().Insert(0, "Aaaa bbbb cccc. ", 200).ToString();
+
+    /// <summary>Answers with the given bodies in turn, and records each request's text.</summary>
+    private sealed class Scripted : HttpMessageHandler
+    {
+        private readonly string[] _answers;
+
+        public Scripted(params string[] answers) => _answers = answers;
+
+        public List<string> Texts { get; } = new();
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var body = await request.Content!.ReadAsStringAsync(cancellationToken);
+            string answer;
+            lock (Texts)
+            {
+                Texts.Add(JsonDocument.Parse(body).RootElement.GetProperty("text").GetString()!);
+                answer = _answers[Math.Min(Texts.Count, _answers.Length) - 1];
+            }
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(answer, Encoding.UTF8, "application/json") };
+        }
+    }
+
+    [Fact]
+    public async Task SplitsAtTheLimitOfTheModelInForceAndAtTheDefaultsForOneItDoesNotKnow()
+    {
+        Assert.Equal(1500, Segments.LimitOf("textdetox"));
+        Assert.Equal(2000, Segments.LimitOf("unbiased"));
+        Assert.Equal(DetoxifyClient.MaxTextLength, Segments.LimitOf("original"));
+        Assert.Equal(DetoxifyClient.MaxTextLength, Segments.LimitOf("a-later-model"));
+        Assert.Equal(DetoxifyClient.MaxTextLength, Segments.LimitOf(null));
+
+        const string One = "{\"model\":\"textdetox\",\"scores\":{\"toxicity\":0.2}}";
+        var text = Medium;
+        var handler = new Scripted(One);
+        var client = new DetoxifyClient(new HttpClient(handler), new DetoxifyOptions { ApiKey = null, Model = "textdetox" });
+        Assert.Equal(3, (await client.AnalyzeSegmentsAsync(text)).Count);
+        Assert.All(handler.Texts, segment => Assert.InRange(segment.Length, 1, 1500));
+        Assert.Equal(text, string.Concat(handler.Texts));
+        // The call's model decides, not the client's.
+        Assert.Single(await client.AnalyzeSegmentsAsync(text, new AnalyzeOptions { Model = "a-later-model" }));
+    }
+
+    [Fact]
+    public async Task AnalyzeReturnsASeventhScoreFromAModelThatHasOneTheHighestAmongSegments()
+    {
+        static string Seven(string sexualExplicit) =>
+            "{\"model\":\"unbiased\",\"scores\":{\"toxicity\":0.1,\"severe_toxicity\":0.1,\"obscene\":0.1,"
+            + "\"threat\":0.1,\"insult\":0.1,\"identity_attack\":0.1,\"sexual_explicit\":" + sexualExplicit + "}}";
+        var handler = new Scripted(Seven("0.2"), Seven("0.7"));
+        var client = new DetoxifyClient(new HttpClient(handler), new DetoxifyOptions { ApiKey = null, Cache = null, Model = "unbiased" });
+        // Longer than the model takes at once, so it is sent as two segments.
+        var text = new string('a', 1_500) + " " + new string('b', 1_500);
+
+        var result = await client.AnalyzeAsync(text);
+        Assert.Equal(2, handler.Texts.Count);
+        Assert.Equal(new Scores(0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.7), result.Scores);
+    }
+
+    [Fact]
+    public async Task AnalyzeReturnsTheHighestOfEachScoreTheFirstSegmentHasAmongThoseThatHaveIt()
+    {
+        var handler = new Scripted(
+            "{\"model\":\"a-later-model\",\"scores\":{\"toxicity\":0.2,\"insult\":0.5}}",
+            "{\"model\":\"a-later-model\",\"scores\":{\"toxicity\":0.9,\"threat\":0.8}}",
+            "{\"model\":\"a-later-model\",\"scores\":{\"toxicity\":0.1,\"insult\":0.6}}");
+        var client = new DetoxifyClient(new HttpClient(handler), new DetoxifyOptions { ApiKey = null });
+        var result = await client.AnalyzeAsync(Medium, new AnalyzeOptions { Model = "textdetox" });
+        Assert.Equal(3, handler.Texts.Count);
+        Assert.Equal("a-later-model", result.Model);
+        Assert.Equal(new Scores(0.9, insult: 0.6), result.Scores);
+        Assert.Null(result.Scores.Threat);
     }
 
     [Fact]

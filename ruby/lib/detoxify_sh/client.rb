@@ -9,10 +9,26 @@ require "uri"
 module DetoxifySh
   DEFAULT_BASE_URL = "https://api.detoxify.sh"
 
-  SCORE_FIELDS = %i[toxicity severe_toxicity obscene threat insult identity_attack].freeze
+  SCORE_FIELDS = %i[toxicity severe_toxicity obscene threat insult identity_attack sexual_explicit].freeze
 
-  # Probabilities from 0 to 1 that the text is each of these.
-  Scores = Data.define(*SCORE_FIELDS)
+  # Probabilities from 0 to 1 that the text is each of these. Which there are depends on the
+  # model: the default model ("original") has the first six, "unbiased" has all seven, and
+  # another may have only `toxicity`. A score the model does not return is nil, and `to_h`
+  # leaves it out.
+  Scores = Data.define(*SCORE_FIELDS) do
+    def initialize(toxicity:, severe_toxicity: nil, obscene: nil, threat: nil, insult: nil, identity_attack: nil,
+                   sexual_explicit: nil)
+      super
+    end
+
+    # Only the scores the model returned, so that what is printed or compared is what there is.
+    def to_h(&)
+      # The block is kept from super, which would otherwise be given it before the absent
+      # scores are left out.
+      present = super(&nil).compact
+      block_given? ? present.to_h(&) : present
+    end
+  end
 
   # The model that produced the scores, and the scores.
   AnalyzeResult = Data.define(:model, :scores)
@@ -37,8 +53,9 @@ module DetoxifySh
   # charged: by default 1000 of them, each for six hours. Errors are never kept. Given a store
   # (see Store) as `cache:`, results are kept there and shared by every process that uses it.
   #
-  # A text longer than one request takes (MAX_TEXT_LENGTH) is sent as several, one after
-  # another: see `analyze` and `analyze_segments`.
+  # A text longer than one request takes (MAX_TEXT_LENGTH, or the model's own limit in
+  # MAX_TEXT_LENGTHS) is sent as several, one after another: see `analyze` and
+  # `analyze_segments`.
   #
   # An API key must never be in a browser or an app. There, your server mints a short-lived
   # publishable key (`create_publishable_key`) and the app calls the API with that. A Ruby
@@ -69,6 +86,8 @@ module DetoxifySh
                      :API_KEY_PREFIX, :PUBLISHABLE_KEY_PREFIX
 
     attr_reader :mode, :base_url, :timeout, :max_retries, :split_long_texts
+    # The model calls are scored with unless they name one; nil for the API's default.
+    attr_reader :model
 
     # mode: :server on your server, with your API key; :client in a program that runs where an
     # API key must never be, with a publishable key your server minted. Left out (nil), it is
@@ -86,14 +105,17 @@ module DetoxifySh
     # in place of memory. cache_timeout: seconds one read or write of a store may take (nil
     # for no limit of the client's own). on_cache_error: called with the error and :get or
     # :set when a store fails or is too slow; the call it was part of goes on regardless.
-    # split_long_texts: sends a text longer than MAX_TEXT_LENGTH as several
+    # split_long_texts: sends a text longer than the model takes (MAX_TEXT_LENGTHS) as several
     # requests, cut between sentences where it can be, each charged as one; with false a long
-    # text is sent whole and the API refuses it (InvalidRequestError). sleep: how to wait
-    # before a retry (for tests; it is given seconds).
+    # text is sent whole and the API refuses it (InvalidRequestError). model: the model to
+    # score with, for every call that does not name one itself: "textdetox", say, which reads
+    # many languages, returns only `toxicity`, needs a paid plan and costs more units; nil
+    # (the default) names none, which is the API's default model ("original"). sleep: how to
+    # wait before a retry (for tests; it is given seconds).
     def initialize(api_key: :from_environment, base_url: DEFAULT_BASE_URL, timeout: 30,
                    max_retries: 2, cache: true, split_long_texts: true,
                    sleep: ->(seconds) { Kernel.sleep(seconds) }, mode: nil, publishable_key: nil,
-                   cache_timeout: Store::DEFAULT_TIMEOUT, on_cache_error: nil)
+                   cache_timeout: Store::DEFAULT_TIMEOUT, on_cache_error: nil, model: nil)
       # A publishable key, or a way to fetch one, says where the client runs.
       mode = publishable_key.nil? || publishable_key == "" ? :server : :client if mode.nil?
       @mode = mode.respond_to?(:to_sym) ? mode.to_sym : mode
@@ -101,6 +123,7 @@ module DetoxifySh
 
       @key_mutex = Mutex.new
       @mode == :client ? configure_client(api_key, publishable_key) : configure_server(api_key, publishable_key)
+      @model = checked_model(model)
       @base_url = base_url.sub(%r{/+\z}, "")
       @timeout = timeout
       @max_retries = max_retries
@@ -153,12 +176,17 @@ module DetoxifySh
     # A text too long for one request is sent in segments (see split_long_texts), and each
     # score is the highest among them: a text is as toxic as its worst part. Use
     # analyze_segments for each segment's own scores.
-    def analyze(text)
-      results = analyze_segments(text)
+    #
+    # model: the model to score this text with, in place of the client's.
+    def analyze(text, model: nil)
+      results = analyze_segments(text, model: model)
       return results.first if results.size == 1
 
       # Results are immutable, so the highest scores go in a new one, not in a cached one.
-      highest = SCORE_FIELDS.to_h { |field| [field, results.map { |result| result.scores.public_send(field) }.max] }
+      # Only the scores the first segment has: one the model does not return stays absent.
+      highest = results.first.scores.to_h do |field, _score|
+        [field, results.filter_map { |result| result.scores.public_send(field) }.max]
+      end
       AnalyzeResult.new(model: results.first.model, scores: Scores.new(**highest))
     end
 
@@ -166,11 +194,14 @@ module DetoxifySh
     # Always an Array, of one result when the text fits in one request (or split_long_texts is
     # off). Segments are sent one after another; the first error is raised and nothing more
     # is sent.
-    def analyze_segments(text)
+    #
+    # model: the model to score this text with, in place of the client's.
+    def analyze_segments(text, model: nil)
       raise TypeError, "analyze takes the text to analyze, as a String." unless text.is_a?(String)
 
-      segments = @split_long_texts ? DetoxifySh.segments_of(text) : [text]
-      segments.map { |segment| analyze_one(segment) }
+      model = checked_model(model) || @model
+      segments = @split_long_texts ? DetoxifySh.segments_of(text, DetoxifySh.max_text_length_of(model)) : [text]
+      segments.map { |segment| analyze_one(segment, model) }
     end
 
     private
@@ -222,6 +253,17 @@ module DetoxifySh
       key.dup.freeze
     end
 
+    # A model's name as given, or nil for none; anything else is a mistake in the setup. The
+    # client need not know the name: a model newer than this client is sent as it is.
+    def checked_model(model)
+      return nil if model.nil?
+      unless model.is_a?(String) && !model.empty?
+        raise DetoxifySh.configuration_error('model must be the name of a model, such as "textdetox".')
+      end
+
+      model.dup.freeze
+    end
+
     # The key to send: the API key, or the publishable key, fetched if there is none yet.
     def credential
       return @api_key if @mode == :server
@@ -246,27 +288,36 @@ module DetoxifySh
     end
 
     # One request's worth of text: from the cache, or from the API with retries.
-    def analyze_one(text)
-      return analyze_through_store(text) if @store
+    def analyze_one(text, model)
+      return analyze_through_store(text, model) if @store
+      return fetch_result(text, model) unless @cache
 
-      cached = @cache&.get(text)
+      # The model beside the text, so one model's result for a text is never another's, nor
+      # no model's, and no text can be mistaken for a model and a text. The text is copied
+      # because a Hash copies only a key that is itself a String, and the caller may change
+      # theirs afterwards.
+      key = [model, text.frozen? ? text : text.dup.freeze].freeze
+      cached = @cache.get(key)
       return cached if cached
 
-      result = fetch_result(text)
-      @cache&.set(text, result)
+      result = fetch_result(text, model)
+      @cache.set(key, result)
       result
     end
 
-    def fetch_result(text)
-      perform("/v1/analyze", JSON.generate({ text: text.encode(Encoding::UTF_8) })) { |data| read_result(data) }
+    def fetch_result(text, model)
+      body = { text: text.encode(Encoding::UTF_8) }
+      # No model named is no `model` sent: the request it always was.
+      body[:model] = model.encode(Encoding::UTF_8) if model
+      perform("/v1/analyze", JSON.generate(body)) { |data| read_result(data) }
     end
 
-    def analyze_through_store(text)
-      key = Store.key(@base_url, text)
+    def analyze_through_store(text, model)
+      key = Store.key(@base_url, text, model)
       cached = Store.decode(store_call(:get) { @store.get(key) })
       return cached if cached
 
-      result = fetch_result(text)
+      result = fetch_result(text, model)
       # Waited for, up to the limit, so the result is kept by the time the caller has it.
       store_call(:set) { @store.set(key, Store.encode(result), Store::DEFAULT_TTL_SECONDS) }
       result

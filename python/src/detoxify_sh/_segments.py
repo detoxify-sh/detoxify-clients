@@ -1,8 +1,27 @@
 from __future__ import annotations
 
-#: The longest text the API takes in one request, in UTF-16 code units: a character beyond
-#: U+FFFF counts as two, so this is not always ``len(text)``.
-MAX_TEXT_LENGTH = 20_000
+from types import MappingProxyType
+from typing import Mapping
+
+#: The longest text the API takes in one request when no model is named, in UTF-16 code
+#: units: a character beyond U+FFFF counts as two, so this is not always ``len(text)``.
+MAX_TEXT_LENGTH = 12_000
+
+#: The longest text each model takes. A model that costs more to run takes less at once.
+MAX_TEXT_LENGTHS: Mapping[str, int] = MappingProxyType(
+    {
+        "original": MAX_TEXT_LENGTH,
+        "unbiased": 2_000,
+        "multilingual": 12_000,
+        "textdetox": 1_500,
+        "granite": 12_000,
+    }
+)
+
+
+def max_text_length_of(model: str | None) -> int:
+    """Where a text for this model is split: its own limit, or the default's for one unknown here."""
+    return MAX_TEXT_LENGTH if model is None else MAX_TEXT_LENGTHS.get(model, MAX_TEXT_LENGTH)
 
 _SPACES = " \t\n\r"
 _SENTENCE_ENDS = ".!?"

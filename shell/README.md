@@ -5,7 +5,7 @@ from one command. It is one POSIX shell script that needs only `curl` and the st
 utilities, and runs on macOS, Linux and Windows (Git Bash, MSYS2 or WSL).
 
 ```sh
-curl -fsSLO https://raw.githubusercontent.com/detoxify-sh/detoxify-clients/refs/tags/shell/v1.2.0/shell/detoxify.sh
+curl -fsSLO https://raw.githubusercontent.com/detoxify-sh/detoxify-clients/refs/tags/shell/v2.0.0/shell/detoxify.sh
 chmod +x detoxify.sh
 ```
 
@@ -28,8 +28,8 @@ export DETOXIFY_API_KEY=dtx_…
 }
 ```
 
-The six scores are probabilities from 0 to 1. Your script chooses the thresholds, and
-`--threshold` turns one into an exit status:
+The six scores are probabilities from 0 to 1 (another model may return only `toxicity`; see
+Models). Your script chooses the thresholds, and `--threshold` turns one into an exit status:
 
 ```sh
 if ! ./detoxify.sh --quiet --threshold 0.8 "$comment"; then
@@ -51,6 +51,7 @@ overrides its variable.
 | `--mode MODE`                       | `DETOXIFY_MODE`                    | `server` or `client`; see Publishable keys.              |
 | `--publishable-key KEY`             | `DETOXIFY_PUBLISHABLE_KEY`         | Client mode: the publishable key to call with.           |
 | `--publishable-key-command COMMAND` | `DETOXIFY_PUBLISHABLE_KEY_COMMAND` | Client mode: a command that prints one.                  |
+| `-m`, `--model NAME`                | `DETOXIFY_MODEL`                   | The model to score with; see Models.                     |
 | `-u`, `--base-url URL`              | `DETOXIFY_BASE_URL`                | The API's address. Default `https://api.detoxify.sh`.    |
 | `--json`, `--table`                 | `DETOXIFY_FORMAT`                  | Print JSON (`json`, the default) or a table (`table`).   |
 | `-t`, `--threshold N`               | `DETOXIFY_THRESHOLD`               | Exit with status 1 when any score is N or higher.        |
@@ -84,6 +85,52 @@ threat           0.00014
 insult           0.00018
 identity_attack  0.00014
 ```
+
+## Models
+
+Without a model named, the API scores with its default model, `original`, which reads English
+and returns all six scores. Name another for every run with the variable, or for one run
+with the option, which wins:
+
+```sh
+export DETOXIFY_MODEL=textdetox
+./detoxify.sh "Ты замечательный человек"
+./detoxify.sh --model original "You are a wonderful person"
+```
+
+```json
+{ "model": "textdetox", "scores": { "toxicity": 0.0012 } }
+```
+
+`textdetox` reads many languages and returns only `toxicity`: the other five scores are not
+in the JSON, and `--table` prints the one line. `--threshold` looks at the scores there are.
+A script that reads a score should not expect one the model does not return:
+
+```sh
+toxicity=$(./detoxify.sh --table "$comment" | awk '$1 == "toxicity" { print $2 }')
+```
+
+- `textdetox` needs a paid plan. Without one the run ends with exit status 18
+  (`PermissionDenied`, code `model_not_allowed`), and `help_url` says where to subscribe.
+- A request to it costs more units than one to the default model.
+- Its longest text is 1,500 characters. The command splits a longer one; see Long texts.
+
+`unbiased` is English, like the default, and fairer to text that names an identity (a
+religion, a race, a sexuality). It returns the six scores and a seventh, `sexual_explicit`,
+which no other model has: it is the last field of the JSON and the last line of `--table`, and
+`--threshold` looks at it too. It needs no paid plan and costs the same units, and its longest
+text is 2,000 characters.
+
+`multilingual` returns the same seven scores for text in English, French, Spanish, Italian,
+Portuguese, Turkish or Russian. It needs no paid plan and costs the same units, and takes up
+to 12,000 characters in one request.
+
+`granite` is English and returns one score, `toxicity`, like `textdetox`. It is a small model
+and the quickest to answer. It needs no paid plan and costs the same units, and takes up to
+12,000 characters in one request.
+
+A name is sent as it is given, so a model newer than this script can be named too. An empty
+`--model` names none, whatever the variable says. Results are cached for each model apart.
 
 ## Publishable keys
 
@@ -175,13 +222,14 @@ how often it was refused.
 
 ## Long texts
 
-The API takes up to 20,000 characters in one request. They are counted in UTF-16 code units:
+The API takes up to 12,000 characters in one request, or as many as the model named takes
+(2,000 for `unbiased`, 1,500 for `textdetox`). They are counted in UTF-16 code units:
 a character above U+FFFF (most emoji) counts 2 and every other character 1. A longer text is
 sent as several requests, one after another, each cut after a sentence where one ends in
 reach, otherwise after a word.
 
-- By default the command prints one result: for each score, the highest among the segments. A
-  text is as toxic as its worst part.
+- By default the command prints one result: for each score the model returns, the highest
+  among the segments. A text is as toxic as its worst part.
 - With `--segments` it prints a JSON array with one result for each segment, in order. It is
   always an array, of one result for a text that fits in one request.
 
@@ -233,7 +281,7 @@ Each kind of problem has its own exit status:
 | 15     | `RateLimit`          | Too many requests in a short time.                                      |
 | 16     | `ServiceUnavailable` | The service could not answer right now.                                 |
 | 17     | `Network`            | The API could not be reached, or did not answer in time.                |
-| 18     | `PermissionDenied`   | A publishable key used from an origin or device it is not locked to.    |
+| 18     | `PermissionDenied`   | A key used where it is not allowed, or a model the plan does not have.  |
 | 19     | `KeyCommand`         | The publishable key command failed; nothing was sent.                   |
 
 ```sh
@@ -268,8 +316,8 @@ least recently used go first), each for six hours after it was fetched, however 
 read. Errors are never kept.
 
 Results are kept in `$XDG_CACHE_HOME/detoxify.sh`, or `~/.cache/detoxify.sh` without that
-variable, in a directory only you can read. Each file is named by a SHA-256 of the address
-and the text and holds the scores: the text itself is never written. Naming them needs
+variable, in a directory only you can read. Each file is named by a SHA-256 of the address,
+the model if one was named, and the text, and holds the scores: the text itself is never written. Naming them needs
 `sha256sum`, `shasum` or `openssl`; without any of the three nothing is kept. Turn it off with
 `--no-cache` or `DETOXIFY_CACHE=0`, and empty it with `--clear-cache`.
 

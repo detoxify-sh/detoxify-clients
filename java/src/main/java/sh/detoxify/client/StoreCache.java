@@ -29,6 +29,9 @@ import java.util.function.BiConsumer;
 final class StoreCache {
   static final String KEY_PREFIX = "detoxify:v1:";
 
+  /** The prefix of a key for a request that names a model. */
+  static final String MODEL_KEY_PREFIX = "detoxify:v3:";
+
   /** How long a result is kept: as long as in memory, from when it was fetched. */
   static final long TTL_SECONDS = CacheOptions.DEFAULT_MAX_AGE.getSeconds();
 
@@ -71,9 +74,19 @@ final class StoreCache {
 
   /**
    * The key a result is kept under: a hash of the address and the text, never the text itself,
-   * so a store holds nothing a person wrote. {@code baseUrl} has no slash at its end.
+   * so a store holds nothing a person wrote. {@code baseUrl} has no slash at its end. For a
+   * request that names no model.
    */
   static String key(String baseUrl, String text) {
+    return key(baseUrl, text, null);
+  }
+
+  /**
+   * The key of a request for {@code model}, or for none when it is null. With no model named
+   * the key is what it was before there were models to name, so results kept then are still
+   * found; a named model has a prefix and a hash of its own.
+   */
+  static String key(String baseUrl, String text, String model) {
     MessageDigest sha256;
 
     try {
@@ -81,9 +94,10 @@ final class StoreCache {
     } catch (NoSuchAlgorithmException e) {
       throw new IllegalStateException(e); // Every Java runtime and Android has SHA-256.
     }
-    StringBuilder key = new StringBuilder(KEY_PREFIX);
+    StringBuilder key = new StringBuilder(model == null ? KEY_PREFIX : MODEL_KEY_PREFIX);
+    String hashed = model == null ? baseUrl + "\n" + text : baseUrl + "\n" + model + "\n" + text;
 
-    for (byte b : sha256.digest((baseUrl + "\n" + text).getBytes(StandardCharsets.UTF_8))) {
+    for (byte b : sha256.digest(hashed.getBytes(StandardCharsets.UTF_8))) {
       key.append(Character.forDigit((b >> 4) & 0xf, 16)).append(Character.forDigit(b & 0xf, 16));
     }
     return key.toString();
@@ -92,22 +106,20 @@ final class StoreCache {
   /** A result as a store keeps it: the API's own JSON, and nothing else. */
   static String encode(AnalyzeResult result) {
     Scores scores = result.getScores();
+    Double[] others = scores.others();
+    StringBuilder json =
+        new StringBuilder("{\"model\":")
+            .append(Json.quote(result.getModel()))
+            .append(",\"scores\":{\"toxicity\":")
+            .append(scores.getToxicity());
 
-    return "{\"model\":"
-        + Json.quote(result.getModel())
-        + ",\"scores\":{\"toxicity\":"
-        + scores.getToxicity()
-        + ",\"severe_toxicity\":"
-        + scores.getSevereToxicity()
-        + ",\"obscene\":"
-        + scores.getObscene()
-        + ",\"threat\":"
-        + scores.getThreat()
-        + ",\"insult\":"
-        + scores.getInsult()
-        + ",\"identity_attack\":"
-        + scores.getIdentityAttack()
-        + "}}";
+    // The scores the result has, in the API's order.
+    for (int i = 0; i < others.length; i++) {
+      if (others[i] != null) {
+        json.append(",\"").append(Detoxify.SCORE_FIELDS[i + 1]).append("\":").append(others[i]);
+      }
+    }
+    return json.append("}}").toString();
   }
 
   /** What a store answered, as a result; null for anything that is not one. */

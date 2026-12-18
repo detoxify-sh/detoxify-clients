@@ -28,6 +28,7 @@ class TestConformance < Minitest::Test
 
   def test_carries_the_apis_longest_text
     assert_equal CASES.fetch("maxTextLength"), DetoxifySh::MAX_TEXT_LENGTH
+    assert_equal CASES.fetch("maxTextLengths"), DetoxifySh::MAX_TEXT_LENGTHS
   end
 
   def closed_port
@@ -63,6 +64,7 @@ class TestConformance < Minitest::Test
     chosen[:timeout] = options["timeoutMs"] / 1000.0 if options.key?("timeoutMs")
     chosen[:split_long_texts] = options["splitLongTexts"] if options.key?("splitLongTexts")
     chosen[:mode] = options["mode"].to_sym if options.key?("mode")
+    chosen[:model] = options["model"] if options.key?("model")
     chosen[:publishable_key] = options["publishableKey"] if options.key?("publishableKey")
     if options.key?("publishableKeys")
       keys = options["publishableKeys"]
@@ -81,10 +83,12 @@ class TestConformance < Minitest::Test
   end
 
   def call(client, entry)
+    # What one call is given beside the text: its own model, when the case has one.
+    named = entry.fetch("call", {}).slice("model").transform_keys(&:to_sym)
     case entry["method"]
     when "createPublishableKey" then client.create_publishable_key(**params_of(entry))
-    when "analyzeSegments" then client.analyze_segments(text_of(entry))
-    else client.analyze(text_of(entry))
+    when "analyzeSegments" then client.analyze_segments(text_of(entry), **named)
+    else client.analyze(text_of(entry), **named)
     end
   end
 
@@ -167,9 +171,12 @@ class TestConformance < Minitest::Test
   def check_texts(entry, requests)
     expected = entry.fetch("expect")
     text = text_of(entry)
-    sent = requests.map do |request|
-      body = JSON.parse(request["body"])
-      assert_equal ["text"], body.keys
+    # The model in force: the call's, else the client's, else none, and then none is sent.
+    model = entry.fetch("call", {})["model"] || entry.fetch("client")["model"]
+    bodies = requests.map { |request| JSON.parse(request["body"]) }
+    assert_equal expected.fetch("models") { requests.map { model } }, bodies.map { |body| body["model"] }
+    sent = bodies.map do |body|
+      assert_equal model ? %w[model text] : ["text"], body.keys.sort
       # Compared with ==, not assert_equal, whose message would print both long texts.
       assert body["text"] == text, "a request's text is not the case's" unless expected.key?("segments")
       body["text"]

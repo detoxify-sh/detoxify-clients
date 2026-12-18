@@ -10,12 +10,13 @@ from ._client import (
     PublishableKey,
     Scores,
 )
-from ._segments import MAX_TEXT_LENGTH
+from ._segments import MAX_TEXT_LENGTH, MAX_TEXT_LENGTHS
 from ._lru import DEFAULT_CACHE_MAX_AGE, DEFAULT_CACHE_MAX_SIZE, CacheOptions
 from ._store import (
     CACHE_KEY_PREFIX,
     DEFAULT_CACHE_TIMEOUT,
     DEFAULT_CACHE_TTL_SECONDS,
+    MODEL_CACHE_KEY_PREFIX,
     AsyncCacheStore,
     CacheErrorHook,
     CacheOperation,
@@ -45,6 +46,8 @@ __all__ = [
     "DEFAULT_CACHE_TTL_SECONDS",
     "FROM_ENVIRONMENT",
     "MAX_TEXT_LENGTH",
+    "MAX_TEXT_LENGTHS",
+    "MODEL_CACHE_KEY_PREFIX",
     "AccountSuspendedError",
     "AnalyzeResult",
     "AsyncCacheStore",

@@ -10,6 +10,7 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.List;
 import java.util.Map;
+import java.util.TreeMap;
 import java.util.stream.Stream;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -57,6 +58,10 @@ class ConformanceTest {
   @Test
   void carriesTheApisLongestText() {
     assertEquals(((Double) cases.get("maxTextLength")).intValue(), Detoxify.MAX_TEXT_LENGTH);
+    Map<String, Double> lengths = new TreeMap<>();
+
+    Detoxify.MAX_TEXT_LENGTHS.forEach((model, length) -> lengths.put(model, length.doubleValue()));
+    assertEquals(cases.get("maxTextLengths"), lengths);
   }
 
   @TestFactory

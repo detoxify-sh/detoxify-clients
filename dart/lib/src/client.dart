@@ -121,6 +121,10 @@ class Detoxify {
   ///   [publishableKey] is used until it expires. With neither, calls are anonymous.
   /// - [deviceKey]: client mode. The device key the publishable key is locked to; each
   ///   request is then signed with it.
+  /// - [model]: the model to score with, for every call that does not name one itself:
+  ///   `textdetox`, say, which reads many languages, returns only `toxicity`, needs a paid
+  ///   plan and costs more units. Left out, none is named, which is the API's default model
+  ///   (`original`).
   /// - [baseUrl]: defaults to https://api.detoxify.sh.
   /// - [timeout]: how long one attempt may take.
   /// - [maxRetries]: how many times to retry a call that may succeed if retried.
@@ -132,8 +136,8 @@ class Detoxify {
   ///   is a miss and a write is dropped.
   /// - [onCacheError]: told when a [CacheStore] fails or is too slow. Nothing is logged
   ///   otherwise.
-  /// - [splitLongTexts]: sends a text longer than the API takes in one request
-  ///   ([maxTextLength]) as several, cut between sentences where it can be. Each segment is a
+  /// - [splitLongTexts]: sends a text longer than the model takes in one request
+  ///   ([maxTextLengths]) as several, cut between sentences where it can be. Each segment is a
   ///   request of its own, and is charged as one. With false a long text is sent whole and the
   ///   API refuses it ([InvalidRequestException]).
   /// - [httpClient]: an `HttpClient` to use (for a proxy, say). The client closes it in
@@ -143,7 +147,7 @@ class Detoxify {
   ///
   /// Throws a [DetoxifyException] with code `invalid_configuration` for a key in the wrong
   /// place: an API key in client mode, or a publishable key, a provider or a device key in
-  /// server mode.
+  /// server mode. And for a [model] that is empty.
   Detoxify({
     DetoxifyMode? mode,
     String? apiKey,
@@ -151,6 +155,7 @@ class Detoxify {
     String? publishableKey,
     PublishableKeyProvider? publishableKeyProvider,
     DeviceKey? deviceKey,
+    String? model,
     String baseUrl = defaultBaseUrl,
     Duration timeout = const Duration(seconds: 30),
     int maxRetries = 2,
@@ -171,6 +176,7 @@ class Detoxify {
           publishableKey,
           publishableKeyProvider,
           deviceKey,
+          model,
           baseUrl,
           timeout,
           maxRetries,
@@ -191,6 +197,7 @@ class Detoxify {
     String? publishableKey,
     PublishableKeyProvider? publishableKeyProvider,
     DeviceKey? deviceKey,
+    String? model,
     String baseUrl,
     this.timeout,
     this.maxRetries,
@@ -208,6 +215,7 @@ class Detoxify {
             mode, publishableKey, publishableKeyProvider, deviceKey),
         _provider = publishableKeyProvider,
         _deviceKey = deviceKey,
+        model = _checkedModel(model),
         _http = httpClient ?? HttpClient(),
         _ownsHttp = httpClient == null,
         _sleep = sleep ?? Future<void>.delayed,
@@ -233,6 +241,9 @@ class Detoxify {
 
   /// The mode in force: the one given, or the one chosen for it (see the constructor).
   final DetoxifyMode mode;
+
+  /// The model calls are scored with unless they name one; null for the API's default.
+  final String? model;
   final String baseUrl;
   final Duration timeout;
   final int maxRetries;
@@ -307,6 +318,21 @@ class Detoxify {
     return null;
   }
 
+  /// A model's name as given, or null for none. An empty one is a mistake in the setup.
+  static String? _checkedModel(String? model) {
+    if (model != null && model.isEmpty) {
+      throw configurationException(
+          "model must be the name of a model, such as 'textdetox'.");
+    }
+    return model;
+  }
+
+  /// The memory cache's key: one model's result for a text is never another's, nor no
+  /// model's. The model's length comes first so that no text can be mistaken for a model and
+  /// a text.
+  static String _memoryKey(String text, String? model) =>
+      model == null ? '-$text' : '${model.length}:$model$text';
+
   /// A publishable key as given or fetched, or the reason it cannot be one. The key is never
   /// part of the message.
   static String _checkedPublishableKey(String key) {
@@ -372,25 +398,31 @@ class Detoxify {
   /// score is the highest among them: a text is as toxic as its worst part. Use
   /// [analyzeSegments] for each segment's own scores.
   ///
+  /// [model] is the model to score this text with, in place of the client's.
+  ///
   /// The text is not otherwise checked here: the API decides what is empty, so this client
   /// cannot disagree with a server whose rules change.
-  Future<AnalyzeResult> analyze(String text) async {
-    final results = await analyzeSegments(text);
+  Future<AnalyzeResult> analyze(String text, {String? model}) async {
+    final results = await analyzeSegments(text, model: model);
     final first = results.first;
     // The cache's own instance, which is immutable and so safe to hand out.
     if (results.length == 1) return first;
-    double highest(double Function(Scores) score) =>
-        results.map((result) => score(result.scores)).reduce(max);
+    // Only the scores the model has: one the first segment lacks stays absent.
+    double? highest(double? Function(Scores) score) => score(first.scores) ==
+            null
+        ? null
+        : results.map((result) => score(result.scores)).nonNulls.reduce(max);
 
     return AnalyzeResult(
       model: first.model,
       scores: Scores(
-        toxicity: highest((scores) => scores.toxicity),
+        toxicity: highest((scores) => scores.toxicity)!,
         severeToxicity: highest((scores) => scores.severeToxicity),
         obscene: highest((scores) => scores.obscene),
         threat: highest((scores) => scores.threat),
         insult: highest((scores) => scores.insult),
         identityAttack: highest((scores) => scores.identityAttack),
+        sexualExplicit: highest((scores) => scores.sexualExplicit),
       ),
     );
   }
@@ -398,29 +430,38 @@ class Detoxify {
   /// Scores a text segment by segment: one result for each segment it was sent in, in order.
   /// Always a list, of one result when the text fits in one request (or [splitLongTexts] is
   /// off). Segments are sent one after another; the first error is thrown and nothing more is
-  /// sent.
-  Future<List<AnalyzeResult>> analyzeSegments(String text) async {
+  /// sent. [model] is as for [analyze].
+  Future<List<AnalyzeResult>> analyzeSegments(String text,
+      {String? model}) async {
+    final inForce = _checkedModel(model) ?? this.model;
+    final limit = maxTextLengthOf(inForce);
     final results = <AnalyzeResult>[];
 
-    for (final segment in splitLongTexts ? segmentsOf(text) : [text]) {
-      results.add(await _analyzeOne(segment));
+    for (final segment in splitLongTexts ? segmentsOf(text, limit) : [text]) {
+      results.add(await _analyzeOne(segment, inForce));
     }
     return results;
   }
 
   /// One request's worth of text: from the cache, or from the API with retries.
-  Future<AnalyzeResult> _analyzeOne(String text) async {
+  Future<AnalyzeResult> _analyzeOne(String text, String? model) async {
     final store = _store;
-    final key = store == null ? '' : cacheKey(baseUrl, text);
+    final key = store == null
+        ? _memoryKey(text, model)
+        : cacheKey(baseUrl, text, model: model);
     final cached = store == null
-        ? _cache?.get(text)
+        ? _cache?.get(key)
         : decodeResult(await _storeCall<String?>(
             CacheOperation.get, () => store.get(key)));
     if (cached != null) return cached;
     final result = await _call(
-        _analyzeUrl, utf8.encode(jsonEncode({'text': text})), readResult);
+        _analyzeUrl,
+        // No model named is no `model` sent: the request it always was.
+        utf8.encode(
+            jsonEncode({'text': text, if (model != null) 'model': model})),
+        readResult);
     if (store == null) {
-      _cache?.set(text, result);
+      _cache?.set(key, result);
     } else {
       // Waited for, up to the limit, so the result is kept by the time the caller has it.
       await _storeCall<void>(CacheOperation.set,

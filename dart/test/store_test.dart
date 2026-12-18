@@ -25,9 +25,14 @@ const _scores = {
   'identity_attack': 0.02,
 };
 const _body = {'model': 'original', 'scores': _scores};
+const _oneScore = {
+  'model': 'textdetox',
+  'scores': {'toxicity': 0.9}
+};
 
-/// A real server that answers every text with the same scores, or with an error while
-/// [failing], and records the texts it was sent.
+/// A real server that answers every text with the same scores (the one score of `textdetox`
+/// when that is the model named), or with an error while [failing], and records the texts and
+/// bodies it was sent.
 class _Api {
   _Api._(this._server);
 
@@ -40,6 +45,7 @@ class _Api {
 
   final HttpServer _server;
   final texts = <String>[];
+  final bodies = <Map<String, Object?>>[];
   var failing = false;
 
   String get url => 'http://127.0.0.1:${_server.port}';
@@ -48,13 +54,16 @@ class _Api {
     final body = jsonDecode(await utf8.decoder.bind(request).join())
         as Map<String, Object?>;
     texts.add(body['text'] as String? ?? '');
+    bodies.add(body);
     request.response.statusCode = failing ? 400 : 200;
     request.response.headers.contentType = ContentType.json;
     request.response.write(jsonEncode(failing
         ? {
             'error': {'code': 'invalid_request', 'message': 'No.'}
           }
-        : _body));
+        : body['model'] == 'textdetox'
+            ? _oneScore
+            : _body));
     await request.response.close();
   }
 }
@@ -118,6 +127,7 @@ void main() {
   group('the shared format', () {
     test("has this client's constants", () {
       expect(cacheKeyPrefix, _spec['keyPrefix']);
+      expect(modelCacheKeyPrefix, _spec['modelKeyPrefix']);
       expect(cacheTtlSeconds, _spec['ttlSeconds']);
       expect(defaultCacheTimeout.inMilliseconds, _spec['timeoutMs']);
     });
@@ -131,6 +141,20 @@ void main() {
         expect(cacheKey(baseUrl, text), example['key'], reason: text);
         // The address is the same with any slashes at its end.
         expect(cacheKey('$baseUrl//', text), example['key'], reason: text);
+      }
+    });
+
+    test('derives every example key of a request that names a model', () {
+      final keys = _list('modelKeys');
+      expect(keys, isNotEmpty);
+      for (final example in keys) {
+        final baseUrl = example['baseUrl']! as String;
+        final model = example['model']! as String;
+        final text = example['text']! as String;
+        expect(cacheKey(baseUrl, text, model: model), example['key'],
+            reason: text);
+        expect(cacheKey('$baseUrl//', text, model: model), example['key'],
+            reason: text);
       }
     });
 
@@ -152,6 +176,17 @@ void main() {
       expect(written, isNot(contains(' ')));
       expect(written, isNot(contains('\n')));
       expect(jsonDecode(written), _body);
+    });
+
+    test("writes only the scores a result has, in the API's order", () {
+      expect(encodeResult(readResult(_oneScore)!),
+          '{"model":"textdetox","scores":{"toxicity":0.9}}');
+      expect(
+          encodeResult(readResult({
+            'model': 'a-later-model',
+            'scores': {'insult': 0.7, 'something_new': 1, 'toxicity': 0.9},
+          })!),
+          '{"model":"a-later-model","scores":{"toxicity":0.9,"insult":0.7}}');
     });
 
     test('reads every invalid value as nothing', () {
@@ -219,6 +254,35 @@ void main() {
       await _client(api, store, baseUrl: other).analyze('hello');
       expect(api.texts, ['hello', 'hello']);
       expect(store.entries, hasLength(2));
+    });
+
+    test(
+        "keeps a named model's results under keys of their own, and no model's where they were",
+        () async {
+      final api = await _Api.start();
+      final store = _MapStore();
+      final client = _client(api, store);
+      final base = client.baseUrl;
+
+      expect((await client.analyze('hello')).model, 'original');
+      expect((await client.analyze('hello', model: 'textdetox')).toJson(),
+          _oneScore);
+      // Each again: answered by the store, one entry each.
+      await client.analyze('hello');
+      expect((await client.analyze('hello', model: 'textdetox')).scores,
+          const Scores(toxicity: 0.9));
+
+      expect(api.bodies, [
+        {'text': 'hello'},
+        {'text': 'hello', 'model': 'textdetox'},
+      ]);
+      expect(store.entries, {
+        cacheKey(base, 'hello'): jsonEncode(_body),
+        cacheKey(base, 'hello', model: 'textdetox'):
+            '{"model":"textdetox","scores":{"toxicity":0.9}}',
+      });
+      expect([for (final key in store.entries.keys) key.substring(0, 12)],
+          [_spec['keyPrefix'], _spec['modelKeyPrefix']]);
     });
 
     test('keeps each segment of a long text under its own key', () async {

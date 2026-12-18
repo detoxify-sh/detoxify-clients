@@ -1,6 +1,6 @@
 import Foundation
 
-/// Anything the API refused, or that went wrong reaching it. Every error `analyze(_:)` throws
+/// Anything the API refused, or that went wrong reaching it. Every error `analyze(_:model:)` throws
 /// is a `DetoxifyError`, except a `CancellationError` when the caller's task was cancelled.
 ///
 /// Branch on `kind` for one kind of problem, or on `code`. `code` is the API's stable error
@@ -20,6 +20,8 @@ public struct DetoxifyError: Error, Sendable, CustomStringConvertible {
         case authentication
         /// The key is genuine and may not be used this way (`key_not_allowed`): a publishable
         /// key from an origin or device it is not locked to, or used for anything but analyzing.
+        /// Or the account's plan does not include the model named (`model_not_allowed`); see
+        /// `helpURL`.
         case permissionDenied
         /// The free plan's month (`quota_exceeded`), the day's calls without a key
         /// (`anonymous_quota_exceeded`) or the units a publishable key was given
@@ -94,7 +96,7 @@ public struct DetoxifyError: Error, Sendable, CustomStringConvertible {
         switch code {
         case "invalid_request", "payload_too_large": .invalidRequest
         case "unauthorized", "publishable_key_expired": .authentication
-        case "key_not_allowed": .permissionDenied
+        case "key_not_allowed", "model_not_allowed": .permissionDenied
         case "quota_exceeded", "anonymous_quota_exceeded", "publishable_key_exhausted":
             .quotaExceeded
         case "account_suspended": .accountSuspended

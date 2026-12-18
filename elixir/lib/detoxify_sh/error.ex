@@ -44,6 +44,7 @@ defmodule DetoxifySh.Error do
     "unauthorized" => DetoxifySh.AuthenticationError,
     "publishable_key_expired" => DetoxifySh.AuthenticationError,
     "key_not_allowed" => DetoxifySh.PermissionDeniedError,
+    "model_not_allowed" => DetoxifySh.PermissionDeniedError,
     "publishable_key_exhausted" => DetoxifySh.QuotaExceededError,
     "quota_exceeded" => DetoxifySh.QuotaExceededError,
     "anonymous_quota_exceeded" => DetoxifySh.QuotaExceededError,
@@ -96,7 +97,9 @@ end
 defmodule DetoxifySh.PermissionDeniedError do
   @moduledoc """
   The key is genuine and may not be used this way (`key_not_allowed`): a publishable key from
-  an origin or device it is not locked to, or used for anything but analyzing.
+  an origin or device it is not locked to, or used for anything but analyzing. Or the account
+  may not use the model it named (`model_not_allowed`): `:help_url` says where to get a plan
+  that may.
   """
   defexception [:code, :status, :message, :details, :help_url, :retry_after]
 end

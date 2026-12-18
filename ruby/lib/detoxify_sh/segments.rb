@@ -2,8 +2,24 @@
 
 module DetoxifySh
   # The longest text the API takes in one request, in UTF-16 code units: a character above
-  # U+FFFF counts as two, so this can be fewer than 20,000 of a String's own characters.
-  MAX_TEXT_LENGTH = 20_000
+  # U+FFFF counts as two, so this can be fewer than 12,000 of a String's own characters. It
+  # is the limit when no model is named.
+  MAX_TEXT_LENGTH = 12_000
+
+  # The longest text each model takes. A model that costs more to run takes less at once.
+  MAX_TEXT_LENGTHS = {
+    "original" => MAX_TEXT_LENGTH,
+    "unbiased" => 2_000,
+    "multilingual" => 12_000,
+    "textdetox" => 1_500,
+    "granite" => 12_000
+  }.freeze
+
+  # Where a text for this model is split: its own limit, or the default's for no model (nil)
+  # and for one unknown here.
+  def self.max_text_length_of(model)
+    MAX_TEXT_LENGTHS.fetch(model, MAX_TEXT_LENGTH)
+  end
 
   # A text as the segments it is sent in: itself when it is no longer than `limit`, otherwise
   # pieces of at most `limit`, each cut after a sentence where one ends in reach, else after a

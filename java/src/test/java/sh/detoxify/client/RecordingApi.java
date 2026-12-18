@@ -14,15 +14,23 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 
-/** A stand-in for the API that records the texts it is sent, for the cache stores' tests. */
+/**
+ * A stand-in for the API that records the texts it is sent, and the model named with each, for
+ * the cache stores' tests.
+ */
 final class RecordingApi implements AutoCloseable {
   static final String OK =
       "{\"model\":\"original\",\"scores\":{\"toxicity\":0.9,\"severe_toxicity\":0.1,"
           + "\"obscene\":0.8,\"threat\":0.01,\"insult\":0.7,\"identity_attack\":0.02}}";
+  /** What the model textdetox answers: its one score. */
+  static final String ONE_SCORE = "{\"model\":\"textdetox\",\"scores\":{\"toxicity\":0.9}}";
+
   private static final String INVALID =
       "{\"error\":{\"code\":\"invalid_request\",\"message\":\"No.\"}}";
 
   final List<String> texts = Collections.synchronizedList(new ArrayList<>());
+  /** Each request's model, null where it named none. */
+  final List<String> models = Collections.synchronizedList(new ArrayList<>());
   /** The statuses to answer with in turn; the last repeats. */
   volatile List<Integer> statuses = Arrays.asList(200);
 
@@ -34,13 +42,17 @@ final class RecordingApi implements AutoCloseable {
         "/v1/analyze",
         exchange -> {
           String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+          Map<?, ?> sent = (Map<?, ?>) Json.parse(body);
+          String model = (String) sent.get("model");
           int status;
 
           synchronized (texts) {
-            texts.add((String) ((Map<?, ?>) Json.parse(body)).get("text"));
+            texts.add((String) sent.get("text"));
+            models.add(model);
             status = statuses.get(Math.min(texts.size(), statuses.size()) - 1);
           }
-          byte[] answer = (status == 200 ? OK : INVALID).getBytes(StandardCharsets.UTF_8);
+          String ok = "textdetox".equals(model) ? ONE_SCORE : OK;
+          byte[] answer = (status == 200 ? ok : INVALID).getBytes(StandardCharsets.UTF_8);
 
           exchange.sendResponseHeaders(status, answer.length);
           try (OutputStream out = exchange.getResponseBody()) {

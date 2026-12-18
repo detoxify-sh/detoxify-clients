@@ -6,7 +6,7 @@ feature, and needs Rust 1.85 or later.
 
 ```toml
 [dependencies]
-detoxify-sh = "1.2.0"
+detoxify-sh = "2.0.0"
 ```
 
 ```rust
@@ -21,7 +21,9 @@ if result.scores.toxicity > 0.8 {
 ```
 
 `result.scores` has six probabilities from 0 to 1: `toxicity`, `severe_toxicity`, `obscene`,
-`threat`, `insult` and `identity_attack`. Your application chooses the thresholds.
+`threat`, `insult` and `identity_attack`. Your application chooses the thresholds. `toxicity` is
+an `f64`; the other five are `Option<f64>`, and are `Some` with the default model (see
+[Models](#models)).
 
 Build one client and share it: cloning is cheap, and clones share one connection pool and one
 cache. In Axum, put it in your application's state.
@@ -39,6 +41,7 @@ let detoxify = Detoxify::builder()
     .max_retries(2)
     .cache(CacheOptions::default()) // 1,000 results for six hours; CacheOptions::disabled() turns it off
     .split_long_texts(true) // the default; see Long texts
+    .model("textdetox") // default: none, the API's default model; see Models
     .build()?;
 ```
 
@@ -165,16 +168,63 @@ A publishable key cannot be revoked alone. Deleting the API key that minted them
 them within five minutes. The console's Usage page lists each publishable key, what it used and
 how often it was refused.
 
+## Models
+
+The API scores with its default model, `original`, unless you name another. Name one for every
+call of a client, or for one call, which wins over the client's:
+
+```rust
+use detoxify_sh::{AnalyzeOptions, Detoxify};
+
+let detoxify = Detoxify::builder().model("textdetox").build()?;
+let result = detoxify.analyze("Ты замечательный человек").await?;
+
+// Or for this call alone, on any client:
+let result = detoxify
+    .analyze_with("Ты замечательный человек", AnalyzeOptions::new().model("textdetox"))
+    .await?;
+
+println!("{}", result.scores.toxicity);
+if let Some(insult) = result.scores.insult {
+    // Only a model that returns this score gets here; textdetox does not.
+    println!("{insult}");
+}
+```
+
+`analyze_segments_with` does the same for `analyze_segments`.
+
+`textdetox` reads many languages and returns only `toxicity`: the other five scores are `None`.
+It needs a paid plan, without which a call fails with an `Error::PermissionDenied` whose code is
+`model_not_allowed`, and a request to it costs more units. Its longest text is 1,500 characters;
+the client splits a longer one (see the next section).
+
+`unbiased` is English, like the default, and fairer to text that names an identity (a
+religion, a race, a sexuality). It returns the six scores and a seventh,
+`scores.sexual_explicit`, which no other model has and is `None` from any other. It needs no
+paid plan and costs the same units, and its longest text is 2,000 characters.
+
+`multilingual` returns the same seven scores for text in English, French, Spanish, Italian,
+Portuguese, Turkish or Russian. It needs no paid plan and costs the same units, and takes up
+to 12,000 characters in one request.
+
+`granite` is English and returns one score, `toxicity`, like `textdetox`. It is a small model
+and the quickest to answer. It needs no paid plan and costs the same units, and takes up to
+12,000 characters in one request.
+
+The name is sent as given, so a model newer than this client works too. Its result has
+`toxicity` and whichever of the other scores it returns.
+
 ## Long texts
 
-One request takes a text of up to 20,000 characters (`detoxify_sh::MAX_TEXT_LENGTH`). They are
-counted as the API counts them, in UTF-16 code units: a `char` above U+FFFF (most emoji) counts
-2 and any other 1, so it is not the text's `len()`, which is in bytes. A longer text is sent in
-segments, each cut after a sentence where one ends in reach, otherwise after a word, and never
-inside a `char`.
+One request takes a text of up to 12,000 characters (`detoxify_sh::MAX_TEXT_LENGTH`), or as many
+as the model named takes (`detoxify_sh::MAX_TEXT_LENGTHS`: 1,500 for `textdetox`, 2,000 for
+`unbiased`). They are counted as the API counts them, in UTF-16 code units: a `char` above
+U+FFFF (most emoji) counts 2 and any other 1, so it is not the text's `len()`, which is in
+bytes. A longer text is sent in segments, each cut after a sentence where one ends in reach,
+otherwise after a word, and never inside a `char`.
 
-- `analyze(text)` returns one result: for each score, the highest among the segments. A text is as
-  toxic as its worst part.
+- `analyze(text)` returns one result: for each score the model has, the highest among the
+  segments. A text is as toxic as its worst part.
 - `analyze_segments(text)` returns a `Vec` with one result for each segment, in order. It is
   always a `Vec`, of one result for a text that fits in one request.
 
@@ -196,18 +246,18 @@ text is sent whole and the API refuses it with an `Error::InvalidRequest`.
 `Result<Vec<AnalyzeResult>, detoxify_sh::Error>`). Match a variant to handle one kind
 of problem:
 
-| Variant                     | When                                                                    |
-| --------------------------- | ----------------------------------------------------------------------- |
-| `Error::InvalidRequest`     | The text is empty or too long (`invalid_request`, `payload_too_large`). |
-| `Error::Authentication`     | The key was not accepted, or a publishable key has expired.             |
-| `Error::PermissionDenied`   | A publishable key used from an origin or device it is not locked to.    |
-| `Error::QuotaExceeded`      | The month, the anonymous day or a publishable key's units are used up.  |
-| `Error::AccountSuspended`   | Unpaid usage must be paid first. See `help_url`.                        |
-| `Error::RateLimit`          | Too many requests in a short time.                                      |
-| `Error::ServiceUnavailable` | The service could not answer right now.                                 |
-| `Error::Network`            | The API could not be reached, or did not answer in time.                |
-| `Error::Callback`           | Your own key function or device key signer returned an error.           |
-| `Error::Api`                | Anything else, including codes newer than this client.                  |
+| Variant                     | When                                                                                                                             |
+| --------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| `Error::InvalidRequest`     | The text is empty or too long (`invalid_request`, `payload_too_large`).                                                          |
+| `Error::Authentication`     | The key was not accepted, or a publishable key has expired.                                                                      |
+| `Error::PermissionDenied`   | A publishable key used from an origin or device it is not locked to, or a model the plan does not include (`model_not_allowed`). |
+| `Error::QuotaExceeded`      | The month, the anonymous day or a publishable key's units are used up.                                                           |
+| `Error::AccountSuspended`   | Unpaid usage must be paid first. See `help_url`.                                                                                 |
+| `Error::RateLimit`          | Too many requests in a short time.                                                                                               |
+| `Error::ServiceUnavailable` | The service could not answer right now.                                                                                          |
+| `Error::Network`            | The API could not be reached, or did not answer in time.                                                                         |
+| `Error::Callback`           | Your own key function or device key signer returned an error.                                                                    |
+| `Error::Api`                | Anything else, including codes newer than this client.                                                                           |
 
 Every variant but `Network` and `Callback` holds an `ApiError`. The `Error` itself answers:
 
@@ -255,10 +305,11 @@ The client remembers recent results in memory, so analyzing the same text again 
 without calling the API or being charged. It keeps up to `max_size` results (the least recently
 used go first), each for `max_age` after it was fetched, however often it is read. `max_age: None`
 keeps results until they are pushed out. Errors are never kept, and two calls for the same text
-at the same moment both reach the API.
+at the same moment both reach the API. A model's result for a text is kept apart from another
+model's and from no model's.
 
 The cache belongs to the client and its clones, so keep one client and reuse it. A request's text can
-be up to 20,000 characters, so at the default size the cache holds a few tens of megabytes at
+be up to 12,000 characters, so at the default size the cache holds a few tens of megabytes at
 most. Turn it off with `.cache(CacheOptions::disabled())`.
 
 ### A shared cache: Redis, PostgreSQL, MariaDB and others
@@ -306,7 +357,8 @@ and never creates it unasked. Rows past their time are never read; call
 What a store holds:
 
 - **The key is a hash, never the text**: `detoxify:v1:` and the SHA-256 of the API's address
-  and the text. The value is the scores as JSON.
+  and the text, or `detoxify:v3:` and the SHA-256 of the address, the model and the text for a
+  request that names a model. The value is the scores as JSON.
 - **Every Detoxify client uses the same keys and values**, so services in different languages
   share one store.
 - **A result is kept six hours** from when it was fetched. `.ttl_seconds(n)` on either store
@@ -361,7 +413,7 @@ For code without an async runtime, turn on the `blocking` feature:
 
 ```toml
 [dependencies]
-detoxify-sh = { version = "1.2.0", features = ["blocking"] }
+detoxify-sh = { version = "2.0.0", features = ["blocking"] }
 ```
 
 ```rust

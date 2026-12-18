@@ -34,7 +34,9 @@ interface Case {
     publishableKey?: string;
     publishableKeys?: string[];
     deviceKey?: boolean;
+    model?: string;
   };
+  call?: { model?: string };
   method?: "analyze" | "analyzeSegments" | "createPublishableKey";
   params?: detoxify.CreatePublishableKeyOptions;
   text?: string;
@@ -47,6 +49,7 @@ interface Case {
     authorizations?: string[];
     deviceProofs?: number;
     segments?: number[];
+    models?: (string | null)[];
     error?: Expected;
     attempts: number | null;
     delays?: (number | "backoff")[];
@@ -62,10 +65,11 @@ interface Recorded {
   deviceProof?: { valid: boolean; problem: string | null; thumbprint: string; jti: string };
 }
 
-const { apiKey, userAgent, maxTextLength, cases } = CASES as {
+const { apiKey, userAgent, maxTextLength, maxTextLengths, cases } = CASES as {
   apiKey: string;
   userAgent: string;
   maxTextLength: number;
+  maxTextLengths: Record<string, number>;
   cases: Case[];
 };
 
@@ -99,6 +103,7 @@ describe("conformance", () => {
 
   it("carries the API's longest text", () => {
     expect(detoxify.MAX_TEXT_LENGTH).toBe(maxTextLength);
+    expect(detoxify.MAX_TEXT_LENGTHS).toEqual(maxTextLengths);
   });
 
   it.each(cases.map((entry) => [entry.name, entry] as const))("%s", async (_, entry) => {
@@ -120,6 +125,7 @@ describe("conformance", () => {
           ? async () => keys[Math.min(keyFetches++, keys.length - 1)]!
           : entry.client.publishableKey,
         deviceKey,
+        model: entry.client.model,
         baseUrl:
           entry.connect === "refused"
             ? `http://127.0.0.1:${await closedPort()}`
@@ -135,8 +141,8 @@ describe("conformance", () => {
       return entry.method === "createPublishableKey"
         ? client.createPublishableKey(entry.params)
         : entry.method === "analyzeSegments"
-          ? client.analyzeSegments(text)
-          : client.analyze(text);
+          ? client.analyzeSegments(text, entry.call)
+          : client.analyze(text, entry.call);
     })().then(
       (result) => ({ result }),
       (error: unknown) => ({ error }),
@@ -251,7 +257,16 @@ describe("conformance", () => {
       return;
     }
 
-    const sent = requests.map((request) => (JSON.parse(request.body) as { text: string }).text);
+    const bodies = requests.map(
+      (request) => JSON.parse(request.body) as { text: string; model?: string },
+    );
+    const sent = bodies.map((body) => body.text);
+    // The model in force: the call's, else the client's, else none, and then none is sent.
+    const model = entry.call?.model ?? entry.client.model;
+
+    expect(bodies.map((body) => body.model ?? null)).toEqual(
+      entry.expect.models ?? requests.map(() => model ?? null),
+    );
 
     expect(
       requests.map((request, index) => ({
@@ -266,7 +281,7 @@ describe("conformance", () => {
         path: "/v1/analyze",
         json: true,
         userAgent: true,
-        keys: ["text"],
+        keys: model === undefined ? ["text"] : ["text", "model"],
       })),
     );
 

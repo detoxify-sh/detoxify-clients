@@ -6,7 +6,7 @@
     "client: options for the client. Omitted maxRetries means the default (2); omitted timeoutMs means the default (30000).",
     "expect.delays: a number is exact seconds; 'backoff' is the n-th retry's backoff (n = 0, 1, ...), within [0.25 * 2^n, 0.75 * 2^n] seconds.",
     "expect.attempts: how many requests the server recorded (null: not checked). expect.request: checked on the first request; null means absent.",
-    "Every request: POST <base>/v1/analyze, content-type application/json, body parsing to exactly {text}, user-agent matching userAgent.",
+    "Every request: POST <base>/v1/analyze, content-type application/json, body parsing to exactly {text} (or exactly {text, model} when a model is in force, see Models), user-agent matching userAgent.",
     "Every error: class ('Error' is 'Exception' in Java, .NET and Dart; Go, Rust and Swift map a class to their own form, and the shell to an exit status, see their runners), code, status, helpUrl, details and retryAfter as listed, message when listed,",
     "and its string form never contains apiKey, nor any publishable key the case uses.",
     "Long texts. maxTextLength is the longest text the API takes, in UTF-16 code units; every client carries the number and counts in those units, whatever its strings are made of.",
@@ -18,6 +18,9 @@
     "the first error is raised and nothing more is sent. analyze returns the first segment's model and, for each score, the highest among the segments.",
     "expect.segments, when listed: the k-th request's text has that many UTF-16 code units, and the requests' texts joined are the start of the case's text. When not listed, every request's text is the case's text.",
     "A segment the client has cached is not sent again, so a case's segments all differ.",
+    "Models. The API has several models, and a caller may name one: client.model is the client's own option, used for every call, and call.model is an option of one call (analyze or analyzeSegments), which wins over the client's. With neither, no model is in force and the body is exactly {text}, as it always was; with one, the body is exactly {text, model}, the name sent as it was given, known to the client or not. expect.models, when listed, is each request's model in order, null where the body had none.",
+    "A result's scores depend on its model. For the model 'original' all six are numbers, or the response is unexpected_response. For any other model toxicity is a number, or the response is unexpected_response, and each of the other six (the other five of 'original', and sexual_explicit) is in the result when the response has it as a number and absent (the language's own way of saying so: undefined, nil, null, None, a missing key) when it has not. A result of 'original' has sexual_explicit on the same terms: when the response has it as a number. analyze over segments returns, for each score the first segment has, the highest among the segments that have it.",
+    "maxTextLengths is the longest text each model takes; a text is split at the limit of the model in force, and at maxTextLength when none is or when the client does not know the model. The client's cache keeps a model's result apart from another's and from no model's.",
     "Publishable keys. client.mode is 'server' or 'client'. A case without one means server mode, and its runner says so to the client, unless the case gives a publishable key (client.publishableKey or client.publishableKeys): then the runner leaves the mode unsaid, and the client must take it to be client mode. (Left to itself with no key of either kind, a client is in server mode except where it can only be on someone else's device: the Node.js client in a browser or React Native, Swift on iOS, tvOS, watchOS and visionOS, Java on Android, Dart under Flutter. An explicit mode always wins. No case can show that; each such client's own tests do.) In client mode the credential is client.publishableKey, a string; or client.publishableKeys, for which the runner gives the client a function that returns them in order (the last repeating) and counts its calls (expect.keyFetches).",
     "The function is asked for a key before the first request that needs one, and again, once for each request's worth of text (each segment), when the API answers publishable_key_expired; the request is then sent again at once with the new key, without a wait and without using up a retry. Calls in flight together share one fetch, where the language has calls in flight together. What the function raises is the call's error, unchanged; a key it returns that starts 'dtx_' is invalid_configuration and is not sent.",
     "expect.authorizations, when listed, is each request's Authorization header in order.",
@@ -33,7 +36,7 @@
   ],
   "apiKey": "dtx_conformance_0123456789abcdef",
   "userAgent": "^detoxify-sh-(node|python|ruby|php|java|dotnet|go|rust|elixir|swift|dart|shell)/\\d+\\.\\d+\\.\\d+(-[0-9A-Za-z.]+)? \\(.+\\)$",
-  "maxTextLength": 20000,
+  "maxTextLength": 12000,
   "cases": [
     {
       "name": "success",
@@ -811,6 +814,42 @@
       }
     },
     {
+      "name": "error_model_not_allowed",
+      "description": "model_not_allowed (403) raises PermissionDeniedError with its help_url, without retrying.",
+      "client": {
+        "apiKey": "dtx_conformance_0123456789abcdef",
+        "maxRetries": 2,
+        "model": "textdetox"
+      },
+      "text": "hello",
+      "responses": [
+        {
+          "status": 403,
+          "body": {
+            "error": {
+              "code": "model_not_allowed",
+              "message": "Message for model_not_allowed.",
+              "help_url": "https://console.example.test/plan/"
+            }
+          }
+        }
+      ],
+      "expect": {
+        "error": {
+          "class": "PermissionDeniedError",
+          "code": "model_not_allowed",
+          "status": 403,
+          "message": "Message for model_not_allowed.",
+          "helpUrl": "https://console.example.test/plan/",
+          "details": null,
+          "retryAfter": null
+        },
+        "attempts": 1,
+        "delays": [],
+        "models": ["textdetox"]
+      }
+    },
+    {
       "name": "error_publishable_key_exhausted",
       "description": "publishable_key_exhausted (429) raises QuotaExceededError, without retrying.",
       "client": {
@@ -1222,7 +1261,7 @@
       "repeat": [
         {
           "unit": "word ",
-          "times": 4000
+          "times": 2400
         }
       ],
       "responses": [
@@ -1254,7 +1293,7 @@
           }
         },
         "attempts": 1,
-        "segments": [20000]
+        "segments": [12000]
       }
     },
     {
@@ -1267,7 +1306,7 @@
       "repeat": [
         {
           "unit": "Aaaa bbbb cccc. ",
-          "times": 1500
+          "times": 900
         }
       ],
       "responses": [
@@ -1313,7 +1352,7 @@
           }
         },
         "attempts": 2,
-        "segments": [19999, 4001]
+        "segments": [11999, 2401]
       }
     },
     {
@@ -1327,7 +1366,7 @@
       "repeat": [
         {
           "unit": "word ",
-          "times": 9000
+          "times": 5400
         }
       ],
       "responses": [
@@ -1411,7 +1450,7 @@
           }
         ],
         "attempts": 3,
-        "segments": [19997, 20000, 5005]
+        "segments": [11997, 12000, 3005]
       }
     },
     {
@@ -1424,7 +1463,7 @@
       "repeat": [
         {
           "unit": "😀",
-          "times": 15000
+          "times": 9000
         }
       ],
       "responses": [
@@ -1470,7 +1509,7 @@
           }
         },
         "attempts": 2,
-        "segments": [19999, 10002]
+        "segments": [11999, 6002]
       }
     },
     {
@@ -1483,11 +1522,11 @@
       "repeat": [
         {
           "unit": "word ",
-          "times": 4000
+          "times": 2400
         },
         {
           "unit": " ",
-          "times": 20000
+          "times": 12000
         }
       ],
       "responses": [
@@ -1519,7 +1558,7 @@
           }
         },
         "attempts": 1,
-        "segments": [20000]
+        "segments": [12000]
       }
     },
     {
@@ -1533,7 +1572,7 @@
       "repeat": [
         {
           "unit": "word ",
-          "times": 5000
+          "times": 3000
         }
       ],
       "responses": [
@@ -1546,7 +1585,7 @@
               "details": [
                 {
                   "path": "text",
-                  "message": "Too big: expected string to have <=20000 characters"
+                  "message": "Too big: expected string to have <=12000 characters"
                 }
               ]
             }
@@ -1563,14 +1602,14 @@
           "details": [
             {
               "path": "text",
-              "message": "Too big: expected string to have <=20000 characters"
+              "message": "Too big: expected string to have <=12000 characters"
             }
           ],
           "retryAfter": null
         },
         "attempts": 1,
         "delays": [],
-        "segments": [25000]
+        "segments": [15000]
       }
     },
     {
@@ -1583,7 +1622,7 @@
       "repeat": [
         {
           "unit": "word ",
-          "times": 9000
+          "times": 5400
         }
       ],
       "responses": [
@@ -1610,7 +1649,7 @@
               "details": [
                 {
                   "path": "text",
-                  "message": "Too big: expected string to have <=20000 characters"
+                  "message": "Too big: expected string to have <=12000 characters"
                 }
               ]
             }
@@ -1627,14 +1666,14 @@
           "details": [
             {
               "path": "text",
-              "message": "Too big: expected string to have <=20000 characters"
+              "message": "Too big: expected string to have <=12000 characters"
             }
           ],
           "retryAfter": null
         },
         "attempts": 2,
         "delays": [],
-        "segments": [19997, 20000]
+        "segments": [11997, 12000]
       }
     },
     {
@@ -1676,6 +1715,413 @@
           }
         ],
         "attempts": 1
+      }
+    },
+    {
+      "name": "model_of_client",
+      "description": "A client given a model names it in every request, and returns that model's one score.",
+      "client": {
+        "apiKey": "dtx_conformance_0123456789abcdef",
+        "model": "textdetox"
+      },
+      "text": "Ты замечательный человек",
+      "responses": [
+        {
+          "status": 200,
+          "body": {
+            "model": "textdetox",
+            "scores": {
+              "toxicity": 0.0012
+            }
+          }
+        }
+      ],
+      "expect": {
+        "result": {
+          "model": "textdetox",
+          "scores": {
+            "toxicity": 0.0012
+          }
+        },
+        "attempts": 1,
+        "models": ["textdetox"]
+      }
+    },
+    {
+      "name": "model_with_seven_scores",
+      "description": "A model that answers with sexual_explicit beside the six has all seven in its result.",
+      "client": {
+        "apiKey": "dtx_conformance_0123456789abcdef"
+      },
+      "call": {
+        "model": "unbiased"
+      },
+      "text": "hello",
+      "responses": [
+        {
+          "status": 200,
+          "body": {
+            "model": "unbiased",
+            "scores": {
+              "toxicity": 0.93,
+              "severe_toxicity": 0.02,
+              "obscene": 0.4,
+              "threat": 0.01,
+              "insult": 0.88,
+              "identity_attack": 0.03,
+              "sexual_explicit": 0.05
+            }
+          }
+        }
+      ],
+      "expect": {
+        "result": {
+          "model": "unbiased",
+          "scores": {
+            "toxicity": 0.93,
+            "severe_toxicity": 0.02,
+            "obscene": 0.4,
+            "threat": 0.01,
+            "insult": 0.88,
+            "identity_attack": 0.03,
+            "sexual_explicit": 0.05
+          }
+        },
+        "attempts": 1,
+        "models": ["unbiased"]
+      }
+    },
+    {
+      "name": "model_of_call",
+      "description": "A call may name the model itself.",
+      "client": {
+        "apiKey": "dtx_conformance_0123456789abcdef"
+      },
+      "call": {
+        "model": "textdetox"
+      },
+      "text": "hello",
+      "responses": [
+        {
+          "status": 200,
+          "body": {
+            "model": "textdetox",
+            "scores": {
+              "toxicity": 0.0012
+            }
+          }
+        }
+      ],
+      "expect": {
+        "result": {
+          "model": "textdetox",
+          "scores": {
+            "toxicity": 0.0012
+          }
+        },
+        "attempts": 1,
+        "models": ["textdetox"]
+      }
+    },
+    {
+      "name": "model_of_call_wins",
+      "description": "A call's model wins over the client's, and a model named is sent even when it is the default.",
+      "client": {
+        "apiKey": "dtx_conformance_0123456789abcdef",
+        "model": "textdetox"
+      },
+      "call": {
+        "model": "original"
+      },
+      "text": "hello",
+      "responses": [
+        {
+          "status": 200,
+          "body": {
+            "model": "original",
+            "scores": {
+              "toxicity": 0.0007,
+              "severe_toxicity": 0.0001,
+              "obscene": 0.0002,
+              "threat": 0.00014,
+              "insult": 0.00018,
+              "identity_attack": 0.00014
+            }
+          }
+        }
+      ],
+      "expect": {
+        "result": {
+          "model": "original",
+          "scores": {
+            "toxicity": 0.0007,
+            "severe_toxicity": 0.0001,
+            "obscene": 0.0002,
+            "threat": 0.00014,
+            "insult": 0.00018,
+            "identity_attack": 0.00014
+          }
+        },
+        "attempts": 1,
+        "models": ["original"]
+      }
+    },
+    {
+      "name": "model_unknown_to_client",
+      "description": "A model the client has never heard of is sent as given, and its scores are whichever of the six it answers with.",
+      "client": {
+        "apiKey": "dtx_conformance_0123456789abcdef"
+      },
+      "call": {
+        "model": "a-later-model"
+      },
+      "text": "hello",
+      "responses": [
+        {
+          "status": 200,
+          "body": {
+            "model": "a-later-model",
+            "scores": {
+              "toxicity": 0.4,
+              "insult": 0.3,
+              "a_new_score": 0.5,
+              "threat": "high"
+            }
+          }
+        }
+      ],
+      "expect": {
+        "result": {
+          "model": "a-later-model",
+          "scores": {
+            "toxicity": 0.4,
+            "insult": 0.3
+          }
+        },
+        "attempts": 1,
+        "models": ["a-later-model"]
+      }
+    },
+    {
+      "name": "model_without_toxicity",
+      "description": "A model's answer with no toxicity score is unexpected_response, not retried.",
+      "client": {
+        "apiKey": "dtx_conformance_0123456789abcdef",
+        "model": "textdetox"
+      },
+      "text": "hello",
+      "responses": [
+        {
+          "status": 200,
+          "body": {
+            "model": "textdetox",
+            "scores": {
+              "insult": 0.3
+            }
+          }
+        }
+      ],
+      "expect": {
+        "error": {
+          "class": "DetoxifyError",
+          "code": "unexpected_response",
+          "status": 200,
+          "helpUrl": null,
+          "details": null,
+          "retryAfter": null
+        },
+        "attempts": 1,
+        "delays": [],
+        "models": ["textdetox"]
+      }
+    },
+    {
+      "name": "original_needs_all_six",
+      "description": "The default model's answer with a score missing is unexpected_response, as it always was.",
+      "client": {
+        "apiKey": "dtx_conformance_0123456789abcdef"
+      },
+      "text": "hello",
+      "responses": [
+        {
+          "status": 200,
+          "body": {
+            "model": "original",
+            "scores": {
+              "toxicity": 0.4
+            }
+          }
+        }
+      ],
+      "expect": {
+        "error": {
+          "class": "DetoxifyError",
+          "code": "unexpected_response",
+          "status": 200,
+          "helpUrl": null,
+          "details": null,
+          "retryAfter": null
+        },
+        "attempts": 1,
+        "delays": [],
+        "models": [null]
+      }
+    },
+    {
+      "name": "model_splits_at_its_own_limit",
+      "description": "A text is split at the limit of the model in force, each segment names the model, and analyze returns the highest toxicity.",
+      "client": {
+        "apiKey": "dtx_conformance_0123456789abcdef",
+        "model": "textdetox"
+      },
+      "text": "",
+      "repeat": [
+        {
+          "unit": "Aaaa bbbb cccc. ",
+          "times": 200
+        }
+      ],
+      "responses": [
+        {
+          "status": 200,
+          "body": {
+            "model": "textdetox",
+            "scores": {
+              "toxicity": 0.05
+            }
+          }
+        },
+        {
+          "status": 200,
+          "body": {
+            "model": "textdetox",
+            "scores": {
+              "toxicity": 0.91
+            }
+          }
+        },
+        {
+          "status": 200,
+          "body": {
+            "model": "textdetox",
+            "scores": {
+              "toxicity": 0.3
+            }
+          }
+        }
+      ],
+      "expect": {
+        "result": {
+          "model": "textdetox",
+          "scores": {
+            "toxicity": 0.91
+          }
+        },
+        "attempts": 3,
+        "segments": [1487, 1488, 225],
+        "models": ["textdetox", "textdetox", "textdetox"]
+      }
+    },
+    {
+      "name": "model_limit_is_not_the_default_models",
+      "description": "The same text with no model in force is one request: the default model takes it whole.",
+      "client": {
+        "apiKey": "dtx_conformance_0123456789abcdef"
+      },
+      "text": "",
+      "repeat": [
+        {
+          "unit": "Aaaa bbbb cccc. ",
+          "times": 200
+        }
+      ],
+      "responses": [
+        {
+          "status": 200,
+          "body": {
+            "model": "original",
+            "scores": {
+              "toxicity": 0.0007,
+              "severe_toxicity": 0.0001,
+              "obscene": 0.0002,
+              "threat": 0.00014,
+              "insult": 0.00018,
+              "identity_attack": 0.00014
+            }
+          }
+        }
+      ],
+      "expect": {
+        "result": {
+          "model": "original",
+          "scores": {
+            "toxicity": 0.0007,
+            "severe_toxicity": 0.0001,
+            "obscene": 0.0002,
+            "threat": 0.00014,
+            "insult": 0.00018,
+            "identity_attack": 0.00014
+          }
+        },
+        "attempts": 1,
+        "models": [null]
+      }
+    },
+    {
+      "name": "model_segments",
+      "description": "analyzeSegments with a call's model returns each segment's own scores.",
+      "client": {
+        "apiKey": "dtx_conformance_0123456789abcdef"
+      },
+      "call": {
+        "model": "textdetox"
+      },
+      "method": "analyzeSegments",
+      "text": "",
+      "repeat": [
+        {
+          "unit": "Dddd eeee ffff! ",
+          "times": 100
+        }
+      ],
+      "responses": [
+        {
+          "status": 200,
+          "body": {
+            "model": "textdetox",
+            "scores": {
+              "toxicity": 0.05
+            }
+          }
+        },
+        {
+          "status": 200,
+          "body": {
+            "model": "textdetox",
+            "scores": {
+              "toxicity": 0.91
+            }
+          }
+        }
+      ],
+      "expect": {
+        "results": [
+          {
+            "model": "textdetox",
+            "scores": {
+              "toxicity": 0.05
+            }
+          },
+          {
+            "model": "textdetox",
+            "scores": {
+              "toxicity": 0.91
+            }
+          }
+        ],
+        "attempts": 2,
+        "segments": [1487, 113],
+        "models": ["textdetox", "textdetox"]
       }
     },
     {
@@ -2507,5 +2953,12 @@
       }
     }
   ],
-  "publishableKey": "dtxp_conformance_first_0123456789abcdef"
+  "publishableKey": "dtxp_conformance_first_0123456789abcdef",
+  "maxTextLengths": {
+    "original": 12000,
+    "unbiased": 2000,
+    "multilingual": 12000,
+    "textdetox": 1500,
+    "granite": 12000
+  }
 }

@@ -27,6 +27,7 @@ defmodule DetoxifySh.ConformanceTest do
 
   test "carries the API's longest text" do
     assert DetoxifySh.max_text_length() == @suite["maxTextLength"]
+    assert DetoxifySh.max_text_lengths() == @suite["maxTextLengths"]
   end
 
   for entry <- @suite["cases"] do
@@ -74,6 +75,7 @@ defmodule DetoxifySh.ConformanceTest do
 
     expect = entry["expect"]
     text = text_of(entry)
+    call = if entry["call"]["model"], do: [model: entry["call"]["model"]], else: []
 
     # Making the client is part of the case: a setup the client refuses is its outcome.
     outcome =
@@ -92,6 +94,7 @@ defmodule DetoxifySh.ConformanceTest do
               if(publishable_key, do: [publishable_key: publishable_key], else: []) ++
               if(options["maxRetries"], do: [max_retries: options["maxRetries"]], else: []) ++
               if(options["timeoutMs"], do: [timeout: options["timeoutMs"]], else: []) ++
+              if(options["model"], do: [model: options["model"]], else: []) ++
               if(Map.has_key?(options, "splitLongTexts"),
                 do: [split_long_texts: options["splitLongTexts"]],
                 else: []
@@ -105,10 +108,10 @@ defmodule DetoxifySh.ConformanceTest do
             DetoxifySh.create_publishable_key(client, params(entry["params"]))
 
           "analyzeSegments" ->
-            DetoxifySh.analyze_segments(client, text)
+            DetoxifySh.analyze_segments(client, text, call)
 
           _ ->
-            DetoxifySh.analyze(client, text)
+            DetoxifySh.analyze(client, text, call)
         end
       rescue
         error in DetoxifySh.Error -> {:error, error}
@@ -194,7 +197,7 @@ defmodule DetoxifySh.ConformanceTest do
 
     if entry["method"] == "createPublishableKey",
       do: check_mint(requests, expect),
-      else: check_analyze(requests, expect, text)
+      else: check_analyze(requests, entry, text)
   end
 
   defp shape(request) do
@@ -215,16 +218,25 @@ defmodule DetoxifySh.ConformanceTest do
     end
   end
 
-  defp check_analyze(requests, expect, text) do
-    sent = for request <- requests, do: Jason.decode!(request["body"])["text"]
+  defp check_analyze(requests, entry, text) do
+    expect = entry["expect"]
+    bodies = for request <- requests, do: Jason.decode!(request["body"])
+    sent = for body <- bodies, do: body["text"]
+    # The model in force: the call's, else the client's, else none, and then none is sent.
+    model = entry["call"]["model"] || entry["client"]["model"]
 
-    for {request, segment} <- Enum.zip(requests, sent) do
-      assert Map.put(shape(request), :body, Jason.decode!(request["body"])) == %{
+    assert Enum.map(bodies, & &1["model"]) ==
+             (expect["models"] || Enum.map(requests, fn _ -> model end))
+
+    for {request, body} <- Enum.zip(requests, bodies) do
+      expected = %{"text" => if(expect["segments"], do: body["text"], else: text)}
+
+      assert Map.put(shape(request), :body, body) == %{
                method: "POST",
                path: "/v1/analyze",
                json: true,
                user_agent: true,
-               body: %{"text" => if(expect["segments"], do: segment, else: text)}
+               body: if(model, do: Map.put(expected, "model", model), else: expected)
              }
     end
 
@@ -278,8 +290,13 @@ defmodule DetoxifySh.ConformanceTest do
     end
   end
 
-  defp as_json(%DetoxifySh.Result{model: model, scores: scores}),
-    do: %{"model" => model, "scores" => as_json(Map.from_struct(scores))}
+  # A score the model did not return is nil in the struct, and absent from the case.
+  defp as_json(%DetoxifySh.Result{model: model, scores: scores}) do
+    present =
+      for {field, score} <- Map.from_struct(scores), score != nil, into: %{}, do: {field, score}
+
+    %{"model" => model, "scores" => as_json(present)}
+  end
 
   defp as_json(%DetoxifySh.PublishableKey{} = key) do
     %{

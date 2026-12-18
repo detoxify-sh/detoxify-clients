@@ -16,6 +16,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ScheduledExecutorService;
@@ -44,8 +45,11 @@ import java.util.function.Supplier;
  * never kept. To share results between processes, keep them in Redis or a database instead
  * (see {@link Builder#cacheStore(CacheStore)}).
  *
- * <p>A text longer than {@link #MAX_TEXT_LENGTH} is sent as several requests (see {@link
- * Builder#splitLongTexts(boolean)} and {@link #analyzeSegments(String)}).
+ * <p>A text longer than the model takes ({@link #MAX_TEXT_LENGTHS}) is sent as several requests
+ * (see {@link Builder#splitLongTexts(boolean)} and {@link #analyzeSegments(String)}).
+ *
+ * <p>The API has more than one model: {@link Builder#model(String)} names one for every call,
+ * and {@link AnalyzeOptions#model(String)} for one call.
  *
  * <p>In an app on someone else's device, never use your API key. Your server mints a
  * short-lived publishable key ({@link #createPublishableKey(PublishableKeyOptions)}) locked to
@@ -64,12 +68,39 @@ import java.util.function.Supplier;
  */
 public final class Detoxify {
   /** This library's version, sent in its User-Agent: the one in the repository's VERSION. */
-  public static final String VERSION = "1.2.0";
+  public static final String VERSION = "2.0.0";
 
   public static final String DEFAULT_BASE_URL = "https://api.detoxify.sh";
 
-  /** The longest text the API takes in one request, in UTF-16 code units ({@link String#length()}). */
-  public static final int MAX_TEXT_LENGTH = 20_000;
+  /**
+   * The longest text the API takes in one request, in UTF-16 code units ({@link
+   * String#length()}), when no model is named.
+   */
+  public static final int MAX_TEXT_LENGTH = 12_000;
+
+  /** The longest text each model takes. A model that costs more to run takes less at once. */
+  public static final Map<String, Integer> MAX_TEXT_LENGTHS = maxTextLengths();
+
+  private static Map<String, Integer> maxTextLengths() {
+    Map<String, Integer> lengths = new TreeMap<>();
+
+    lengths.put("original", MAX_TEXT_LENGTH);
+    lengths.put("unbiased", 2_000);
+    lengths.put("multilingual", 12_000);
+    lengths.put("textdetox", 1_500);
+    lengths.put("granite", 12_000);
+    return Collections.unmodifiableMap(lengths);
+  }
+
+  /** Where a text for this model is split: its own limit, or the default's for one unknown here. */
+  static int maxTextLengthOf(String model) {
+    Integer length = model == null ? null : MAX_TEXT_LENGTHS.get(model);
+
+    return length == null ? MAX_TEXT_LENGTH : length;
+  }
+
+  /** The model whose answer always has its six scores. */
+  private static final String ORIGINAL_MODEL = "original";
 
   /** Codes that may succeed if the same call is made again. */
   private static final Set<String> RETRIED_CODES =
@@ -82,9 +113,21 @@ public final class Detoxify {
               "analysis_failed",
               "analysis_timeout"));
 
-  private static final String[] SCORE_FIELDS = {
-    "toxicity", "severe_toxicity", "obscene", "threat", "insult", "identity_attack"
+  static final String[] SCORE_FIELDS = {
+    "toxicity",
+    "severe_toxicity",
+    "obscene",
+    "threat",
+    "insult",
+    "identity_attack",
+    "sexual_explicit"
   };
+
+  /**
+   * How many of SCORE_FIELDS, from the first, the default model always answers with; {@code
+   * sexual_explicit} is another model's.
+   */
+  private static final int ORIGINAL_SCORE_FIELDS = 6;
 
   /** The runtime, for the User-Agent. Android's java.version says nothing ("0"). */
   private static final String RUNTIME =
@@ -163,6 +206,8 @@ public final class Detoxify {
   private String publishableKey;
   /** The fetch of a publishable key that is under way, which calls made meanwhile share. */
   private CompletableFuture<String> fetchingKey;
+  /** The model calls are scored with unless they name one, or null for the API's default. */
+  private final String model;
   private final String baseUrl;
   private final Duration timeout;
   private final int maxRetries;
@@ -234,6 +279,7 @@ public final class Detoxify {
       this.publishableKey = null;
       this.deviceKey = null;
     }
+    this.model = checkedModel(builder.model);
     this.baseUrl = builder.baseUrl.replaceAll("/+$", "");
     this.timeout = builder.timeout;
     this.maxRetries = builder.maxRetries;
@@ -269,6 +315,11 @@ public final class Detoxify {
   /** Whether this client holds an API key ({@link Mode#SERVER}) or a publishable key. */
   public Mode getMode() {
     return mode;
+  }
+
+  /** The model calls are scored with unless they name one; null for the API's default. */
+  public String getModel() {
+    return model;
   }
 
   @Override
@@ -336,11 +387,29 @@ public final class Detoxify {
   }
 
   /**
+   * Scores one piece of text as {@link #analyze(String)} does, with what this call says for
+   * itself: its model, say ({@link AnalyzeOptions#model(String)}).
+   *
+   * @throws DetoxifyException or one of its subclasses
+   */
+  public AnalyzeResult analyze(String text, AnalyzeOptions options) {
+    return await(analyzeAsync(text, options));
+  }
+
+  /**
    * Scores one piece of text, without blocking, as {@link #analyze(String)} does. The future
    * fails with a {@link DetoxifyException} (or one of its subclasses).
    */
   public CompletableFuture<AnalyzeResult> analyzeAsync(String text) {
-    return analyzeSegmentsAsync(text).thenApply(Detoxify::worstOf);
+    return analyzeAsync(text, AnalyzeOptions.defaults());
+  }
+
+  /**
+   * Scores one piece of text, without blocking, as {@link #analyze(String, AnalyzeOptions)}
+   * does. The future fails with a {@link DetoxifyException} (or one of its subclasses).
+   */
+  public CompletableFuture<AnalyzeResult> analyzeAsync(String text, AnalyzeOptions options) {
+    return analyzeSegmentsAsync(text, options).thenApply(Detoxify::worstOf);
   }
 
   /**
@@ -356,15 +425,46 @@ public final class Detoxify {
   }
 
   /**
+   * Scores a text segment by segment as {@link #analyzeSegments(String)} does, with what this
+   * call says for itself: its model, say ({@link AnalyzeOptions#model(String)}).
+   *
+   * @throws DetoxifyException or one of its subclasses
+   */
+  public List<AnalyzeResult> analyzeSegments(String text, AnalyzeOptions options) {
+    return await(analyzeSegmentsAsync(text, options));
+  }
+
+  /**
    * Scores a text segment by segment, without blocking, as {@link #analyzeSegments(String)}
    * does. The future fails with a {@link DetoxifyException} (or one of its subclasses).
    */
   public CompletableFuture<List<AnalyzeResult>> analyzeSegmentsAsync(String text) {
-    if (text == null) throw new NullPointerException("analyze() takes the text to analyze.");
-    List<String> segments =
-        splitLongTexts ? Segments.of(text, MAX_TEXT_LENGTH) : Collections.singletonList(text);
+    return analyzeSegmentsAsync(text, AnalyzeOptions.defaults());
+  }
 
-    return analyzeFrom(segments, 0, new ArrayList<>(segments.size()));
+  /**
+   * Scores a text segment by segment, without blocking, as {@link #analyzeSegments(String,
+   * AnalyzeOptions)} does. The future fails with a {@link DetoxifyException} (or one of its
+   * subclasses).
+   */
+  public CompletableFuture<List<AnalyzeResult>> analyzeSegmentsAsync(
+      String text, AnalyzeOptions options) {
+    if (text == null) throw new NullPointerException("analyze() takes the text to analyze.");
+    String named;
+
+    try {
+      named = options == null ? null : checkedModel(options.getModel());
+    } catch (DetoxifyException e) {
+      return failed(e);
+    }
+    // The model in force: the call's, else the client's, else none.
+    String inForce = named != null ? named : model;
+    List<String> segments =
+        splitLongTexts
+            ? Segments.of(text, maxTextLengthOf(inForce))
+            : Collections.singletonList(text);
+
+    return analyzeFrom(segments, inForce, 0, new ArrayList<>(segments.size()));
   }
 
   private static <T> T await(CompletableFuture<T> future) {
@@ -378,9 +478,9 @@ public final class Detoxify {
 
   /** The segments from {@code from} on, one after another, added to {@code results}. */
   private CompletableFuture<List<AnalyzeResult>> analyzeFrom(
-      List<String> segments, int from, List<AnalyzeResult> results) {
+      List<String> segments, String model, int from, List<AnalyzeResult> results) {
     for (int at = from; at < segments.size(); at++) {
-      CompletableFuture<AnalyzeResult> one = analyzeOne(segments.get(at));
+      CompletableFuture<AnalyzeResult> one = analyzeOne(segments.get(at), model);
       int next = at + 1;
 
       // Only a segment that has to wait is chained: a very long text answered from the cache
@@ -389,7 +489,7 @@ public final class Detoxify {
         return one.thenCompose(
             result -> {
               results.add(result);
-              return analyzeFrom(segments, next, results);
+              return analyzeFrom(segments, model, next, results);
             });
       }
       results.add(one.join());
@@ -397,45 +497,50 @@ public final class Detoxify {
     return CompletableFuture.completedFuture(results);
   }
 
-  /** The first segment's model and, for each score, the highest among the segments. */
-  private static AnalyzeResult worstOf(List<AnalyzeResult> results) {
+  /**
+   * The first segment's model and, for each score it has, the highest among the segments that
+   * have it.
+   */
+  static AnalyzeResult worstOf(List<AnalyzeResult> results) {
     AnalyzeResult first = results.get(0);
     // One segment's result is returned as it is: results cannot be changed, so the cache's may
     // be shared.
     if (results.size() == 1) return first;
-    double[] highest = new double[SCORE_FIELDS.length];
+    double toxicity = first.getScores().getToxicity();
+    // Only the scores the model has: one it does not return stays absent.
+    Double[] highest = first.getScores().others();
 
     for (AnalyzeResult result : results) {
-      Scores scores = result.getScores();
-      double[] values = {
-        scores.getToxicity(),
-        scores.getSevereToxicity(),
-        scores.getObscene(),
-        scores.getThreat(),
-        scores.getInsult(),
-        scores.getIdentityAttack()
-      };
+      Double[] values = result.getScores().others();
 
-      for (int i = 0; i < values.length; i++) highest[i] = Math.max(highest[i], values[i]);
+      toxicity = Math.max(toxicity, result.getScores().getToxicity());
+      for (int i = 0; i < values.length; i++) {
+        if (highest[i] != null && values[i] != null && values[i] > highest[i]) {
+          highest[i] = values[i];
+        }
+      }
     }
     return new AnalyzeResult(
         first.getModel(),
-        new Scores(highest[0], highest[1], highest[2], highest[3], highest[4], highest[5]));
+        Scores.of(
+            toxicity, highest[0], highest[1], highest[2], highest[3], highest[4], highest[5]));
   }
 
   /** One request's worth of text: from the cache, or from the API with retries. */
-  private CompletableFuture<AnalyzeResult> analyzeOne(String text) {
-    if (store != null) return analyzeStored(text);
+  private CompletableFuture<AnalyzeResult> analyzeOne(String text, String model) {
+    if (store != null) return analyzeStored(text, model);
+    String key = memoryKey(text, model);
+
     if (cache != null) {
-      AnalyzeResult cached = cache.get(text);
+      AnalyzeResult cached = cache.get(key);
       if (cached != null) return CompletableFuture.completedFuture(cached);
     }
     CompletableFuture<AnalyzeResult> result =
-        call("/v1/analyze", "{\"text\":" + Json.quote(text) + "}", Detoxify::readResult);
+        call("/v1/analyze", analyzeBody(text, model), Detoxify::readResult);
     if (cache == null) return result;
     return result.thenApply(
         analyzed -> {
-          cache.put(text, analyzed);
+          cache.put(key, analyzed);
           return analyzed;
         });
   }
@@ -444,8 +549,8 @@ public final class Detoxify {
    * One request's worth of text with a store: what the store holds, or else the API's answer,
    * kept there before it is returned. The store cannot fail either step.
    */
-  private CompletableFuture<AnalyzeResult> analyzeStored(String text) {
-    String key = StoreCache.key(baseUrl, text);
+  private CompletableFuture<AnalyzeResult> analyzeStored(String text, String model) {
+    String key = StoreCache.key(baseUrl, text, model);
 
     return store
         .get(key)
@@ -453,12 +558,33 @@ public final class Detoxify {
             cached ->
                 cached != null
                     ? CompletableFuture.completedFuture(cached)
-                    : call(
-                            "/v1/analyze",
-                            "{\"text\":" + Json.quote(text) + "}",
-                            Detoxify::readResult)
+                    : call("/v1/analyze", analyzeBody(text, model), Detoxify::readResult)
                         .thenCompose(
                             result -> store.set(key, result).thenApply(ignored -> result)));
+  }
+
+  /** The request's body. No model named is no {@code model} sent: the request it always was. */
+  private static String analyzeBody(String text, String model) {
+    return "{\"text\":"
+        + Json.quote(text)
+        + (model == null ? "" : ",\"model\":" + Json.quote(model))
+        + "}";
+  }
+
+  /**
+   * The memory cache's key: one model's result for a text is never another's, nor no model's.
+   * The model's length comes first so that no text can be mistaken for a model and a text.
+   */
+  static String memoryKey(String text, String model) {
+    return model == null ? "-" + text : model.length() + ":" + model + text;
+  }
+
+  /** A model's name as given, or null for none; an empty one is a mistake in the setup. */
+  private static String checkedModel(String model) {
+    if (model != null && model.isEmpty()) {
+      throw configurationError("model must be the name of a model, such as \"textdetox\".");
+    }
+    return model;
   }
 
   /** One call to the API: its attempts, the waits between them, and one change of key. */
@@ -678,6 +804,7 @@ public final class Detoxify {
       case "publishable_key_expired":
         return new AuthenticationException(message, code, status, details, helpUrl, retryAfter, null);
       case "key_not_allowed":
+      case "model_not_allowed":
         return new PermissionDeniedException(
             message, code, status, details, helpUrl, retryAfter, null);
       case "publishable_key_exhausted":
@@ -716,6 +843,11 @@ public final class Detoxify {
     return result;
   }
 
+  /**
+   * The API's answer to analyze, checked; null when it is not one. The default model must have
+   * its six scores. Any other must have toxicity. Either has whichever of the rest it sent as
+   * numbers.
+   */
   static AnalyzeResult readResult(Object json) {
     if (!(json instanceof Map)) return null;
     Map<?, ?> fields = (Map<?, ?>) json;
@@ -723,17 +855,19 @@ public final class Detoxify {
     Object scores = fields.get("scores");
 
     if (!(model instanceof String) || !(scores instanceof Map)) return null;
-    double[] values = new double[SCORE_FIELDS.length];
+    boolean original = ORIGINAL_MODEL.equals(model);
+    Double[] values = new Double[SCORE_FIELDS.length];
 
     for (int i = 0; i < SCORE_FIELDS.length; i++) {
       Object value = ((Map<?, ?>) scores).get(SCORE_FIELDS[i]);
 
-      if (!(value instanceof Double)) return null;
-      values[i] = (Double) value;
+      if (value instanceof Double) values[i] = (Double) value;
+      else if (i == 0 || (original && i < ORIGINAL_SCORE_FIELDS)) return null;
     }
     return new AnalyzeResult(
         (String) model,
-        new Scores(values[0], values[1], values[2], values[3], values[4], values[5]));
+        Scores.of(
+            values[0], values[1], values[2], values[3], values[4], values[5], values[6]));
   }
 
   private static PublishableKey readPublishableKey(Object json) {
@@ -831,6 +965,7 @@ public final class Detoxify {
     private Supplier<String> publishableKeyProvider;
     private Function<DeviceKey, String> deviceKeyProvider;
     private DeviceKey deviceKey;
+    private String model;
     private String baseUrl = DEFAULT_BASE_URL;
     private Duration timeout = Duration.ofSeconds(30);
     private int maxRetries = 2;
@@ -928,6 +1063,17 @@ public final class Detoxify {
       return this;
     }
 
+    /**
+     * The model to score with, for every call that does not name one itself ({@link
+     * AnalyzeOptions#model(String)}): {@code textdetox}, say, which reads many languages,
+     * returns only {@code toxicity}, needs a paid plan and costs more units. Default: none,
+     * which is the API's default model ({@code original}).
+     */
+    public Builder model(String model) {
+      this.model = model;
+      return this;
+    }
+
     /** Defaults to {@value Detoxify#DEFAULT_BASE_URL}. */
     public Builder baseUrl(String baseUrl) {
       this.baseUrl = baseUrl;
@@ -1009,10 +1155,10 @@ public final class Detoxify {
     }
 
     /**
-     * Sends a text longer than the API takes in one request ({@link Detoxify#MAX_TEXT_LENGTH})
-     * as several, cut between sentences where it can be. Default true. Each segment is a
-     * request of its own, and is charged as one. With false a long text is sent whole and the
-     * API refuses it ({@link InvalidRequestException}).
+     * Sends a text longer than the model takes in one request ({@link
+     * Detoxify#MAX_TEXT_LENGTHS}) as several, cut between sentences where it can be. Default
+     * true. Each segment is a request of its own, and is charged as one. With false a long
+     * text is sent whole and the API refuses it ({@link InvalidRequestException}).
      */
     public Builder splitLongTexts(boolean splitLongTexts) {
       this.splitLongTexts = splitLongTexts;
@@ -1041,7 +1187,8 @@ public final class Detoxify {
 
     /**
      * @throws DetoxifyException with the code {@code invalid_configuration} for a setup the
-     *     client refuses: an API key in client mode, or a publishable key in server mode
+     *     client refuses: an API key in client mode, a publishable key in server mode, or a
+     *     model with no name
      */
     public Detoxify build() {
       return new Detoxify(this);

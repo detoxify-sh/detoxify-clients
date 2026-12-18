@@ -6,6 +6,7 @@ import { redisStore } from "./cache/redis.js";
 import { sqlStatements, sqlStore, type SqlDialect } from "./cache/sql.js";
 import {
   CACHE_KEY_PREFIX,
+  MODEL_CACHE_KEY_PREFIX,
   DEFAULT_CACHE_TIMEOUT_MS,
   DEFAULT_CACHE_TTL_SECONDS,
   Detoxify,
@@ -22,7 +23,9 @@ const spec = JSON.parse(
   keyPrefix: string;
   ttlSeconds: number;
   timeoutMs: number;
+  modelKeyPrefix: string;
   keys: { baseUrl: string; text: string; key: string }[];
+  modelKeys: { baseUrl: string; model: string; text: string; key: string }[];
   values: { value: string; result: AnalyzeResult }[];
   invalidValues: string[];
   sql: {
@@ -90,6 +93,15 @@ describe("the shared cache format", () => {
     }
   });
 
+  it("derives every example key of a request that names a model", async () => {
+    expect(MODEL_CACHE_KEY_PREFIX).toBe(spec.modelKeyPrefix);
+    for (const example of spec.modelKeys) {
+      expect(await cacheKey(example.baseUrl, example.text, example.model), example.text).toBe(
+        example.key,
+      );
+    }
+  });
+
   it("reads every example value, and its own writing of it", () => {
     for (const example of spec.values) {
       expect(decodeResult(example.value)).toEqual(example.result);
@@ -143,10 +155,52 @@ describe("a cache store", () => {
     expect(texts).toEqual(["hi", "hi"]);
   });
 
+  it("keeps a named model's results under keys of their own, and no model's where they were", async () => {
+    const { store, entries } = memoryStore();
+    const bodies: unknown[] = [];
+    const fetch = async (_: unknown, init?: RequestInit) => {
+      const body = JSON.parse(init!.body as string) as { model?: string };
+
+      bodies.push(body);
+
+      return new Response(
+        body.model === "textdetox"
+          ? JSON.stringify({ model: "textdetox", scores: { toxicity: 0.9 } })
+          : stored,
+        { status: 200 },
+      );
+    };
+    const client = new Detoxify({ baseUrl: "https://api.example.test", cache: store, fetch });
+
+    expect((await client.analyze("hello")).model).toBe("original");
+    expect(await client.analyze("hello", { model: "textdetox" })).toEqual({
+      model: "textdetox",
+      scores: { toxicity: 0.9 },
+    });
+    // Each again: answered by the store, one entry each.
+    await client.analyze("hello");
+    expect((await client.analyze("hello", { model: "textdetox" })).scores).toEqual({
+      toxicity: 0.9,
+    });
+
+    expect(bodies).toEqual([{ text: "hello" }, { model: "textdetox", text: "hello" }]);
+    expect([...entries]).toEqual([
+      [await cacheKey("https://api.example.test", "hello"), stored],
+      [
+        await cacheKey("https://api.example.test", "hello", "textdetox"),
+        '{"model":"textdetox","scores":{"toxicity":0.9}}',
+      ],
+    ]);
+    expect([...entries.keys()].map((key) => key.slice(0, 12))).toEqual([
+      spec.keyPrefix,
+      spec.modelKeyPrefix,
+    ]);
+  });
+
   it("keeps each segment of a long text under its own key", async () => {
     const { fetch, texts } = recording();
     const { store, entries } = memoryStore();
-    const long = `${"a".repeat(15_000)}. ${"b".repeat(15_000)}.`;
+    const long = `${"a".repeat(9_000)}. ${"b".repeat(9_000)}.`;
 
     await new Detoxify({ fetch, cache: store }).analyze(long);
     await new Detoxify({ fetch, cache: store }).analyze(long);

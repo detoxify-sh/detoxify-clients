@@ -18,7 +18,8 @@ if result.scores.toxicity > 0.8:
 ```
 
 `result.scores` has six probabilities from 0 to 1: `toxicity`, `severe_toxicity`, `obscene`,
-`threat`, `insult` and `identity_attack`. Your application chooses the thresholds.
+`threat`, `insult` and `identity_attack`. Your application chooses the thresholds. Another
+model may return only `toxicity`: see [Models](#models).
 
 With asyncio:
 
@@ -36,6 +37,7 @@ Detoxify(
     "dtx_…",  # default: DETOXIFY_API_KEY; None calls without a key
     mode=None,  # "server" or "client"; by default "client" when given a publishable key
     publishable_key=None,  # client mode: a dtxp_… key, or a function that fetches one
+    model=None,  # the model to score with; by default the API's own. See Models
     base_url="https://api.detoxify.sh",  # the default
     timeout=30.0,  # seconds, per attempt
     max_retries=2,
@@ -51,6 +53,56 @@ Get an API key from the [console](https://console.detoxify.sh/keys/). Without on
 anonymous and limited to a few a day. A client holds a connection pool: make one and reuse it, and
 close it (or use `with`) when done. Keep the key on your server. For a browser or an app, mint a
 publishable key instead: see the next section.
+
+## Models
+
+The API scores with its default model, `original`, unless a request names another. Name one for
+every call of a client, or for one call, which wins over the client's:
+
+```python
+detoxify = Detoxify(model="textdetox")
+result = detoxify.analyze("Ты замечательный человек")
+
+detoxify.analyze(text, model="original")  # this call only
+```
+
+`analyze_segments` takes `model` too, and so do both methods of `AsyncDetoxify`.
+`detoxify.model` is the client's model, `None` when it names none.
+
+- **`textdetox` reads many languages and returns only `toxicity`.** The other five scores are
+  `None`, so check for that before comparing one:
+
+  ```python
+  scores = detoxify.analyze(text, model="textdetox").scores
+
+  if scores.toxicity > 0.8 or (scores.insult is not None and scores.insult > 0.8):
+      ...
+  ```
+
+  `original` always returns all six.
+
+- **It needs a paid plan and costs more units for each request.** Without one
+  the call raises a `PermissionDeniedError` with the code `model_not_allowed`; its
+  `help_url` is where to subscribe.
+- **Its longest text is 1,500 characters**, where `original` takes 12,000. The client splits a
+  longer one, as [Long texts](#long-texts) describes; `MAX_TEXT_LENGTHS` has each model's limit.
+
+`unbiased` is English, like the default, and fairer to text that names an identity (a
+religion, a race, a sexuality). It returns the six scores and a seventh,
+`scores.sexual_explicit`, which no other model has (so it is `None` from them). It needs no
+paid plan and costs the same units, and takes up to 2,000 characters in one request.
+
+`multilingual` returns the same seven scores for text in English, French, Spanish, Italian,
+Portuguese, Turkish or Russian. It needs no paid plan and costs the same units, and takes up
+to 12,000 characters in one request.
+
+`granite` is English and returns one score, `toxicity`, like `textdetox`. It is a small model
+and the quickest to answer. It needs no paid plan and costs the same units, and takes up to
+12,000 characters in one request.
+
+A model's name is sent as you give it, so one newer than this client works too: its text is
+split at 12,000 characters, and its result has `toxicity` and whichever other scores it returns.
+The cache keeps each model's result for a text apart.
 
 ## Publishable keys
 
@@ -131,14 +183,15 @@ refuses a publishable key the same way.
 
 ## Long texts
 
-The API takes up to 20,000 characters in one request (`MAX_TEXT_LENGTH`). They are counted in
+The API takes up to 12,000 characters in one request (`MAX_TEXT_LENGTH`), and fewer for some
+models (`MAX_TEXT_LENGTHS`; see [Models](#models)). They are counted in
 UTF-16 code units, so a character beyond U+FFFF, such as an emoji, counts as two, and a text
 with any can be over the limit while `len(text)` is under it. A longer text is sent as several
 requests, one after another, each cut after a sentence where one ends in reach, otherwise after
 a word.
 
-- `analyze(text)` returns one result: for each score, the highest among the segments. A text is
-  as toxic as its worst part.
+- `analyze(text)` returns one result: for each score the model returns, the highest among the
+  segments. A text is as toxic as its worst part.
 - `analyze_segments(text)` returns a list with one result for each segment, in order. It is
   always a list, of one result for a text that fits in one request.
 
@@ -168,16 +221,16 @@ Everything the client raises is a `DetoxifyError`, with:
 
 Catch a subclass to handle one kind of problem:
 
-| Class                     | When                                                                    |
-| ------------------------- | ----------------------------------------------------------------------- |
-| `InvalidRequestError`     | The text is empty or too long (`invalid_request`, `payload_too_large`). |
-| `AuthenticationError`     | The key was not accepted, or a publishable key has expired.             |
-| `PermissionDeniedError`   | A publishable key used from an origin or device it is not locked to.    |
-| `QuotaExceededError`      | The month, the anonymous day or a publishable key's units are used up.  |
-| `AccountSuspendedError`   | Unpaid usage must be paid first. See `help_url`.                        |
-| `RateLimitError`          | Too many requests in a short time.                                      |
-| `ServiceUnavailableError` | The service could not answer right now.                                 |
-| `NetworkError`            | The API could not be reached, or did not answer in time.                |
+| Class                     | When                                                                        |
+| ------------------------- | --------------------------------------------------------------------------- |
+| `InvalidRequestError`     | The text is empty or too long (`invalid_request`, `payload_too_large`).     |
+| `AuthenticationError`     | The key was not accepted, or a publishable key has expired.                 |
+| `PermissionDeniedError`   | A publishable key used where it is not allowed, or a model your plan lacks. |
+| `QuotaExceededError`      | The month, the anonymous day or a publishable key's units are used up.      |
+| `AccountSuspendedError`   | Unpaid usage must be paid first. See `help_url`.                            |
+| `RateLimitError`          | Too many requests in a short time.                                          |
+| `ServiceUnavailableError` | The service could not answer right now.                                     |
+| `NetworkError`            | The API could not be reached, or did not answer in time.                    |
 
 ```python
 from detoxify_sh import QuotaExceededError
@@ -217,7 +270,7 @@ detoxify = Detoxify(cache=CacheOptions(max_size=10_000, max_age=24 * 60 * 60))
 ```
 
 The cache belongs to the client and is safe to share between threads, so keep one client and
-reuse it. A request's text can be up to 20,000 characters, so at the default size the cache holds a few tens of megabytes at most. Turn it off with `cache=False` (or `None`, or `max_size=0`).
+reuse it. A request's text can be up to 12,000 characters, so at the default size the cache holds a few tens of megabytes at most. Turn it off with `cache=False` (or `None`, or `max_size=0`).
 
 ### A shared cache: Redis, PostgreSQL, MariaDB and others
 
@@ -271,7 +324,8 @@ job to delete them.
 What a store holds:
 
 - **The key is a hash, never the text**: `detoxify:v1:` and the SHA-256 of the API's address
-  and the text. The value is the scores as JSON.
+  and the text; for a request that names a model, `detoxify:v3:` and the SHA-256 of the
+  address, the model and the text. The value is the scores as JSON.
 - **Every Detoxify client uses the same keys and values**, so services in different languages
   share one store.
 - **A result is kept six hours** from when it was fetched. `ttl_seconds` on any of these

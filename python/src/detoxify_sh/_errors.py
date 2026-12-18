@@ -59,7 +59,8 @@ class AuthenticationError(DetoxifyError):
 
 class PermissionDeniedError(DetoxifyError):
     """The key is genuine and may not be used this way (``key_not_allowed``): a publishable key
-    from an origin or device it is not locked to, or used for anything but analyzing."""
+    from an origin or device it is not locked to, or used for anything but analyzing. Or the
+    account's plan does not include the model named (``model_not_allowed``); see ``help_url``."""
 
 
 class QuotaExceededError(DetoxifyError):
@@ -89,6 +90,7 @@ _CLASSES: dict[str, type[DetoxifyError]] = {
     "unauthorized": AuthenticationError,
     "publishable_key_expired": AuthenticationError,
     "key_not_allowed": PermissionDeniedError,
+    "model_not_allowed": PermissionDeniedError,
     "publishable_key_exhausted": QuotaExceededError,
     "quota_exceeded": QuotaExceededError,
     "anonymous_quota_exceeded": QuotaExceededError,

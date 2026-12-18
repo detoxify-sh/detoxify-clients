@@ -14,8 +14,9 @@ use DetoxifySh\CacheStore;
  *     new Client(cache: new Psr16Store($cache))
  *
  * PSR-16 does not allow `:` in a key, so here the key's colons are dots:
- * `detoxify.v1.<hash>`, 76 characters. Clients in other languages that reach the same server
- * directly use `detoxify:v1:<hash>` and so do not share these entries.
+ * `detoxify.v1.<hash>` (`detoxify.v3.<hash>` for a call that names a model), 76 characters.
+ * Clients in other languages that reach the same server directly use `detoxify:v1:<hash>` and
+ * so do not share these entries.
  *
  * This library does not depend on `psr/simple-cache`: it takes any object with PSR-16's `get`
  * and `set`.

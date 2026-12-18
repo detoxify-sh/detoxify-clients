@@ -15,6 +15,9 @@
 // A text longer than one request takes (MaxTextLength) is sent in segments (see
 // WithSplitLongTexts and AnalyzeSegments).
 //
+// The API has more than one model. WithModel names one for every call and Model for one
+// call; with neither, the API's default model ("original") scores the text.
+//
 // In an app on someone's device, never use your API key. Your server mints a short-lived
 // publishable key (CreatePublishableKey), and the app uses that:
 //
@@ -58,14 +61,37 @@ const maxRetryAfter = 60 * time.Second
 // An answer larger than this is not the API's; reading it whole would only cost memory.
 const maxResponseBytes = 1 << 20
 
-// Scores are probabilities from 0 to 1 that the text is each of these.
+// The model whose answer always has its six scores.
+const originalModel = "original"
+
+// Scores are probabilities from 0 to 1 that the text is each of these. Which there are
+// depends on the model: the default model ("original") has the first six, "unbiased" has all
+// seven, and another may have only Toxicity. A score the model does not return is nil.
 type Scores struct {
-	Toxicity       float64 `json:"toxicity"`
-	SevereToxicity float64 `json:"severe_toxicity"`
-	Obscene        float64 `json:"obscene"`
-	Threat         float64 `json:"threat"`
-	Insult         float64 `json:"insult"`
-	IdentityAttack float64 `json:"identity_attack"`
+	Toxicity       float64  `json:"toxicity"`
+	SevereToxicity *float64 `json:"severe_toxicity,omitempty"`
+	Obscene        *float64 `json:"obscene,omitempty"`
+	Threat         *float64 `json:"threat,omitempty"`
+	Insult         *float64 `json:"insult,omitempty"`
+	IdentityAttack *float64 `json:"identity_attack,omitempty"`
+	SexualExplicit *float64 `json:"sexual_explicit,omitempty"`
+}
+
+// The API's names for the scores a model may leave out, in the order of optional.
+var optionalScores = [...]string{
+	"severe_toxicity", "obscene", "threat", "insult", "identity_attack", "sexual_explicit",
+}
+
+// How many of optionalScores, from the first, the default model always answers with;
+// sexual_explicit is another model's.
+const originalOptionalScores = 5
+
+// optional lists the scores a model may leave out, so that each rule about them is written
+// once and not six times.
+func (s *Scores) optional() [len(optionalScores)]**float64 {
+	return [...]**float64{
+		&s.SevereToxicity, &s.Obscene, &s.Threat, &s.Insult, &s.IdentityAttack, &s.SexualExplicit,
+	}
 }
 
 // AnalyzeResult is what Analyze returns, and AnalyzeSegments for each segment.
@@ -73,6 +99,18 @@ type AnalyzeResult struct {
 	// Model is the model that produced the scores.
 	Model  string `json:"model"`
 	Scores Scores `json:"scores"`
+}
+
+// clone returns a copy that shares nothing with r: the scores behind pointers are copied
+// too, so what a caller does with a result never reaches the cache's.
+func (r AnalyzeResult) clone() AnalyzeResult {
+	for _, score := range r.Scores.optional() {
+		if *score != nil {
+			copied := **score
+			*score = &copied
+		}
+	}
+	return r
 }
 
 // Client calls the Detoxify API. Make one with New.
@@ -86,6 +124,8 @@ type Client struct {
 	// Client mode: how to get a publishable key, and what signs each request.
 	keyFunc   PublishableKeyFunc
 	deviceKey *DeviceKey
+	// The model of a call that names none; empty for none, which is the API's default.
+	model string
 	// keyMu guards the publishable key in use and the fetch of the next one.
 	keyMu          sync.Mutex
 	publishableKey string
@@ -114,6 +154,7 @@ type settings struct {
 	publishableKey string
 	keyFunc        PublishableKeyFunc
 	deviceKey      *DeviceKey
+	model          string
 	baseURL        string
 	timeout        time.Duration
 	maxRetries     int
@@ -133,6 +174,27 @@ type settings struct {
 // mode an API key is refused (see WithMode).
 func WithAPIKey(key string) Option {
 	return func(s *settings) { s.apiKey = &key }
+}
+
+// WithModel sets the model to score with, for every call that does not name one itself (see
+// Model): "textdetox", say, which reads many languages, returns only Toxicity, needs a paid
+// plan and costs more units. The name is sent as given, so a model newer than this client
+// can be named. The default, and "", is none: the API's default model ("original").
+func WithModel(name string) Option {
+	return func(s *settings) { s.model = name }
+}
+
+// An AnalyzeOption changes one call of Analyze or AnalyzeSegments.
+type AnalyzeOption func(*analyzeSettings)
+
+type analyzeSettings struct {
+	model string
+}
+
+// Model names the model to score one call's text with, in place of the client's (see
+// WithModel). An empty name names none, and the client's is used.
+func Model(name string) AnalyzeOption {
+	return func(s *analyzeSettings) { s.model = name }
 }
 
 // WithBaseURL sets the API's address. The default is DefaultBaseURL.
@@ -168,8 +230,8 @@ func WithCache(cache *CacheOptions) Option {
 	}
 }
 
-// WithSplitLongTexts sets whether a text longer than the API takes in one request
-// (MaxTextLength) is sent as several, cut between sentences where it can be. The default is
+// WithSplitLongTexts sets whether a text longer than the model takes in one request
+// (MaxTextLengthOf) is sent as several, cut between sentences where it can be. The default is
 // true. Each segment is a request of its own, and is charged as one. With false a long text
 // is sent whole and the API refuses it (*InvalidRequestError).
 func WithSplitLongTexts(split bool) Option {
@@ -242,6 +304,7 @@ func New(options ...Option) *Client {
 
 	client := &Client{
 		mode:       s.mode,
+		model:      s.model,
 		baseURL:    strings.TrimRight(s.baseURL, "/"),
 		timeout:    s.timeout,
 		maxRetries: s.maxRetries,
@@ -312,8 +375,10 @@ func New(options ...Option) *Client {
 // A text too long for one request is sent in segments (see WithSplitLongTexts), and each
 // score is the highest among them: a text is as toxic as its worst part. Use AnalyzeSegments
 // for each segment's own scores.
-func (c *Client) Analyze(ctx context.Context, text string) (*AnalyzeResult, error) {
-	results, err := c.AnalyzeSegments(ctx, text)
+func (c *Client) Analyze(
+	ctx context.Context, text string, options ...AnalyzeOption,
+) (*AnalyzeResult, error) {
+	results, err := c.AnalyzeSegments(ctx, text, options...)
 	if err != nil {
 		return nil, err
 	}
@@ -321,11 +386,13 @@ func (c *Client) Analyze(ctx context.Context, text string) (*AnalyzeResult, erro
 	result := &results[0]
 	for _, other := range results[1:] {
 		result.Scores.Toxicity = max(result.Scores.Toxicity, other.Scores.Toxicity)
-		result.Scores.SevereToxicity = max(result.Scores.SevereToxicity, other.Scores.SevereToxicity)
-		result.Scores.Obscene = max(result.Scores.Obscene, other.Scores.Obscene)
-		result.Scores.Threat = max(result.Scores.Threat, other.Scores.Threat)
-		result.Scores.Insult = max(result.Scores.Insult, other.Scores.Insult)
-		result.Scores.IdentityAttack = max(result.Scores.IdentityAttack, other.Scores.IdentityAttack)
+		theirs := other.Scores.optional()
+		for i, score := range result.Scores.optional() {
+			// Only the scores the model has: one it does not return stays nil.
+			if *score != nil && *theirs[i] != nil {
+				**score = max(**score, **theirs[i])
+			}
+		}
 	}
 	return result, nil
 }
@@ -334,17 +401,27 @@ func (c *Client) Analyze(ctx context.Context, text string) (*AnalyzeResult, erro
 // in, in order. It is always a slice, of one result when the text fits in one request (or
 // WithSplitLongTexts is off). Segments are sent one after another; the first error is
 // returned, with no results, and nothing more is sent. Errors and ctx are as for Analyze.
-func (c *Client) AnalyzeSegments(ctx context.Context, text string) ([]AnalyzeResult, error) {
+func (c *Client) AnalyzeSegments(
+	ctx context.Context, text string, options ...AnalyzeOption,
+) ([]AnalyzeResult, error) {
 	if c.configErr != nil {
 		return nil, c.configErr
 	}
+	var call analyzeSettings
+	for _, option := range options {
+		option(&call)
+	}
+	model := c.model
+	if call.model != "" {
+		model = call.model
+	}
 	segments := []string{text}
 	if c.splitLong {
-		segments = segmentsOf(text, MaxTextLength)
+		segments = segmentsOf(text, MaxTextLengthOf(model))
 	}
 	results := make([]AnalyzeResult, 0, len(segments))
 	for _, segment := range segments {
-		result, err := c.analyzeOne(ctx, segment)
+		result, err := c.analyzeOne(ctx, segment, model)
 		if err != nil {
 			return nil, err
 		}
@@ -355,23 +432,27 @@ func (c *Client) AnalyzeSegments(ctx context.Context, text string) ([]AnalyzeRes
 
 // analyzeOne scores one request's worth of text: from the cache, or from the API with
 // retries.
-func (c *Client) analyzeOne(ctx context.Context, text string) (*AnalyzeResult, error) {
+func (c *Client) analyzeOne(ctx context.Context, text, model string) (*AnalyzeResult, error) {
 	key := ""
 	if c.store != nil {
-		key = CacheKey(c.baseURL, text)
+		key = ModelCacheKey(c.baseURL, model, text)
 		if cached := c.fromStore(ctx, key); cached != nil {
 			return cached, nil
 		}
 	} else if c.cache != nil {
-		// AnalyzeResult holds only values, so handing out a copy of the cached one leaves the
-		// cache untouched by whatever the caller does with it.
-		if cached, ok := c.cache.get(text); ok {
+		key = memoryKey(text, model)
+		// A copy of the cached one, so the cache is untouched by whatever the caller does
+		// with it.
+		if cached, ok := c.cache.get(key); ok {
+			cached = cached.clone()
 			return &cached, nil
 		}
 	}
+	// No model named is no "model" sent: the request it always was.
 	body, err := json.Marshal(struct {
-		Text string `json:"text"`
-	}{text})
+		Text  string `json:"text"`
+		Model string `json:"model,omitempty"`
+	}{text, model})
 	if err != nil {
 		return nil, err
 	}
@@ -382,9 +463,19 @@ func (c *Client) analyzeOne(ctx context.Context, text string) (*AnalyzeResult, e
 	if c.store != nil {
 		c.toStore(ctx, key, result)
 	} else if c.cache != nil {
-		c.cache.set(text, *result)
+		c.cache.set(key, result.clone())
 	}
 	return result, nil
+}
+
+// memoryKey is the memory cache's key: one model's result for a text is never another's, nor
+// no model's. The model's length comes first so that no text can be mistaken for a model and
+// a text.
+func memoryKey(text, model string) string {
+	if model == "" {
+		return "-" + text
+	}
+	return strconv.Itoa(len(model)) + ":" + model + text
 }
 
 // call makes one call to the API: its attempts, the waits between them, and one change of
@@ -527,42 +618,31 @@ func unexpected(status int, retryAfter time.Duration, given bool) *Error {
 }
 
 // readResult decodes a 200's body, or returns nil if it lacks any field the contract
-// promises. Pointers tell a missing score from a score of 0; fields it does not know are
-// ignored.
+// promises. The default model must have its six scores. Any other must have toxicity. Either
+// has whichever of the rest it sent as numbers. Fields it does not know are ignored.
 func readResult(raw []byte) *AnalyzeResult {
+	// The scores are read loosely, so that one a later model sends as something other than
+	// a number is left out rather than failing the whole answer.
 	var decoded struct {
-		Model  *string `json:"model"`
-		Scores *struct {
-			Toxicity       *float64 `json:"toxicity"`
-			SevereToxicity *float64 `json:"severe_toxicity"`
-			Obscene        *float64 `json:"obscene"`
-			Threat         *float64 `json:"threat"`
-			Insult         *float64 `json:"insult"`
-			IdentityAttack *float64 `json:"identity_attack"`
-		} `json:"scores"`
+		Model  *string        `json:"model"`
+		Scores map[string]any `json:"scores"`
 	}
 	if json.Unmarshal(raw, &decoded) != nil || decoded.Model == nil || decoded.Scores == nil {
 		return nil
 	}
-	s := decoded.Scores
-	for _, score := range []*float64{
-		s.Toxicity, s.SevereToxicity, s.Obscene, s.Threat, s.Insult, s.IdentityAttack,
-	} {
-		if score == nil {
+	toxicity, given := decoded.Scores["toxicity"].(float64)
+	if !given {
+		return nil
+	}
+	result := &AnalyzeResult{Model: *decoded.Model, Scores: Scores{Toxicity: toxicity}}
+	for i, score := range result.Scores.optional() {
+		if value, given := decoded.Scores[optionalScores[i]].(float64); given {
+			*score = &value
+		} else if result.Model == originalModel && i < originalOptionalScores {
 			return nil
 		}
 	}
-	return &AnalyzeResult{
-		Model: *decoded.Model,
-		Scores: Scores{
-			Toxicity:       *s.Toxicity,
-			SevereToxicity: *s.SevereToxicity,
-			Obscene:        *s.Obscene,
-			Threat:         *s.Threat,
-			Insult:         *s.Insult,
-			IdentityAttack: *s.IdentityAttack,
-		},
-	}
+	return result
 }
 
 // readError decodes the API's error shape, { error: { code, message, details?, help_url? } },

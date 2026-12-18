@@ -19,16 +19,17 @@ public class Analyze {
     try {
       AnalyzeResult result = detoxify.analyze(text == null ? "hello" : text);
       Scores s = result.getScores();
+      // Only toxicity comes from every model; the rest are null from one that has not got them.
       System.out.printf(
-          "{\"ok\":true,\"model\":\"%s\",\"scores\":{\"toxicity\":%s,\"severe_toxicity\":%s,"
-              + "\"obscene\":%s,\"threat\":%s,\"insult\":%s,\"identity_attack\":%s}}%n",
+          "{\"ok\":true,\"model\":\"%s\",\"scores\":{\"toxicity\":%s%s%s%s%s%s%s}}%n",
           result.getModel(),
           s.getToxicity(),
-          s.getSevereToxicity(),
-          s.getObscene(),
-          s.getThreat(),
-          s.getInsult(),
-          s.getIdentityAttack());
+          score("severe_toxicity", s.getSevereToxicity()),
+          score("obscene", s.getObscene()),
+          score("threat", s.getThreat()),
+          score("insult", s.getInsult()),
+          score("identity_attack", s.getIdentityAttack()),
+          score("sexual_explicit", s.getSexualExplicit()));
     } catch (DetoxifyException e) {
       System.out.printf(
           "{\"ok\":false,\"class\":\"%s\",\"code\":%s,\"status\":%s}%n",
@@ -36,5 +37,9 @@ public class Analyze {
           e.getCode() == null ? "null" : "\"" + e.getCode() + "\"",
           e.getStatus());
     }
+  }
+
+  private static String score(String name, Double value) {
+    return value == null ? "" : ",\"" + name + "\":" + value;
   }
 }

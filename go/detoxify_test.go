@@ -2,10 +2,12 @@ package detoxify
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"regexp"
 	"strings"
 	"sync/atomic"
@@ -37,6 +39,15 @@ func failing(status int, code string) func(http.ResponseWriter, *http.Request) {
 	}
 }
 
+// allScores is the six scores, as the default model answers. The five a model may leave out
+// are behind pointers, so results are compared with reflect.DeepEqual, not ==.
+func allScores(toxicity, severeToxicity, obscene, threat, insult, identityAttack float64) Scores {
+	return Scores{
+		Toxicity: toxicity, SevereToxicity: &severeToxicity, Obscene: &obscene, Threat: &threat,
+		Insult: &insult, IdentityAttack: &identityAttack,
+	}
+}
+
 func noSleep(context.Context, time.Duration) error { return nil }
 
 func TestAnalyzeReturnsTheScores(t *testing.T) {
@@ -46,8 +57,8 @@ func TestAnalyzeReturnsTheScores(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := AnalyzeResult{Model: "original", Scores: Scores{0.9, 0.1, 0.2, 0.3, 0.4, 0.5}}
-	if *result != want {
+	want := AnalyzeResult{Model: "original", Scores: allScores(0.9, 0.1, 0.2, 0.3, 0.4, 0.5)}
+	if !reflect.DeepEqual(*result, want) {
 		t.Errorf("%+v, want %+v", *result, want)
 	}
 }
@@ -88,17 +99,19 @@ func TestResultsAreCachedAndCopied(t *testing.T) {
 
 	first, _ := client.Analyze(context.Background(), "hi")
 	first.Scores.Toxicity = 42
+	*first.Scores.Insult = 42
 	second, err := client.Analyze(context.Background(), "hi")
 
 	if err != nil || calls.Load() != 1 {
 		t.Fatalf("%d requests, error %v", calls.Load(), err)
 	}
-	if second.Scores.Toxicity != 0.9 {
+	if second.Scores.Toxicity != 0.9 || *second.Scores.Insult != 0.4 {
 		t.Error("a caller's change to a result reached the cache")
 	}
 	second.Scores.Toxicity = 7
+	*second.Scores.Insult = 7
 	third, _ := client.Analyze(context.Background(), "hi")
-	if third.Scores.Toxicity != 0.9 {
+	if third.Scores.Toxicity != 0.9 || *third.Scores.Insult != 0.4 {
 		t.Error("a cached result was handed out shared")
 	}
 	client.Analyze(context.Background(), "another text")
@@ -270,5 +283,146 @@ func TestSettingsThatCannotWorkPanic(t *testing.T) {
 			}()
 			New(option)
 		})
+	}
+}
+
+const oneScoreBody = `{"model":"textdetox","scores":{"toxicity":0.9}}`
+
+// modelServer answers a request that names a model with that model's one score, any other
+// as the default model does, and records each body as it was sent.
+func modelServer(t *testing.T) (*httptest.Server, *[]string) {
+	t.Helper()
+	bodies := &[]string{}
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		*bodies = append(*bodies, string(raw))
+		var body struct {
+			Model *string `json:"model"`
+		}
+		json.Unmarshal(raw, &body)
+		if body.Model == nil || *body.Model == "original" {
+			ok(w, r)
+			return
+		}
+		io.WriteString(w, `{"model":"`+*body.Model+`","scores":{"toxicity":0.9}}`)
+	}))
+	t.Cleanup(s.Close)
+	return s, bodies
+}
+
+func TestAModelIsNamedForEveryCallAndACallMayNameAnother(t *testing.T) {
+	s, bodies := modelServer(t)
+	ctx := context.Background()
+	client := New(WithBaseURL(s.URL), WithAPIKey(""), WithCache(nil), WithModel("textdetox"))
+
+	client.Analyze(ctx, "hi")
+	client.Analyze(ctx, "hi", Model("another"))
+	client.AnalyzeSegments(ctx, "hi", Model("original"))
+	// An empty name names no model: the client's is used, and with none the body is as it
+	// always was.
+	client.Analyze(ctx, "hi", Model(""))
+	New(WithBaseURL(s.URL), WithAPIKey(""), WithCache(nil), WithModel("")).Analyze(ctx, "hi")
+	New(WithBaseURL(s.URL), WithAPIKey(""), WithCache(nil)).Analyze(ctx, "hi")
+
+	want := []string{
+		`{"text":"hi","model":"textdetox"}`,
+		`{"text":"hi","model":"another"}`,
+		`{"text":"hi","model":"original"}`,
+		`{"text":"hi","model":"textdetox"}`,
+		`{"text":"hi"}`,
+		`{"text":"hi"}`,
+	}
+	if !reflect.DeepEqual(*bodies, want) {
+		t.Errorf("sent %q, want %q", *bodies, want)
+	}
+}
+
+func TestAModelWithOneScoreLeavesTheOthersNil(t *testing.T) {
+	s, _ := modelServer(t)
+	result, err := New(WithBaseURL(s.URL), WithAPIKey(""), WithModel("textdetox")).
+		Analyze(context.Background(), "hi")
+
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := (AnalyzeResult{Model: "textdetox", Scores: Scores{Toxicity: 0.9}}); !reflect.DeepEqual(*result, want) {
+		t.Errorf("%+v, want %+v", *result, want)
+	}
+}
+
+func TestReadingAResultDependsOnItsModel(t *testing.T) {
+	insult := 0.3
+	for body, want := range map[string]*AnalyzeResult{
+		// Any model but the default: toxicity, and whichever of the rest are numbers.
+		`{"model":"later","scores":{"toxicity":0.4,"insult":0.3,"new":0.5,"threat":"high","obscene":null}}`: {
+			Model: "later", Scores: Scores{Toxicity: 0.4, Insult: &insult},
+		},
+		`{"model":"textdetox","scores":{"toxicity":0}}`:     {Model: "textdetox"},
+		`{"model":"textdetox","scores":{"insult":0.3}}`:     nil,
+		`{"model":"textdetox","scores":{"toxicity":"0.4"}}`: nil,
+		`{"model":"textdetox","scores":{}}`:                 nil,
+		`{"model":"textdetox","scores":null}`:               nil,
+		`{"model":"textdetox","scores":[0.4]}`:              nil,
+		`{"scores":{"toxicity":0.4}}`:                       nil,
+		// The default model: all six, as it always was.
+		`{"model":"original","scores":{"toxicity":0.4}}`: nil,
+		`{"model":"original","scores":{"toxicity":0.9,"severe_toxicity":0.1,"obscene":0.2,` +
+			`"threat":0.3,"insult":"0.4","identity_attack":0.5}}`: nil,
+		okBody: {Model: "original", Scores: allScores(0.9, 0.1, 0.2, 0.3, 0.4, 0.5)},
+	} {
+		if got := readResult([]byte(body)); !reflect.DeepEqual(got, want) {
+			t.Errorf("%s read as %+v, want %+v", body, got, want)
+		}
+	}
+}
+
+func TestTheCacheKeepsEachModelsResultForATextApart(t *testing.T) {
+	s, bodies := modelServer(t)
+	ctx := context.Background()
+	client := New(WithBaseURL(s.URL), WithAPIKey(""))
+
+	for round := 0; round < 2; round++ {
+		none, err := client.Analyze(ctx, "hi")
+		if err != nil || none.Model != "original" || none.Scores.Insult == nil {
+			t.Fatalf("no model: %+v, error %v", none, err)
+		}
+		named, err := client.Analyze(ctx, "hi", Model("textdetox"))
+		if err != nil || !reflect.DeepEqual(named.Scores, Scores{Toxicity: 0.9}) {
+			t.Fatalf("textdetox: %+v, error %v", named, err)
+		}
+		original, err := client.Analyze(ctx, "hi", Model("original"))
+		if err != nil || original.Scores.Insult == nil {
+			t.Fatalf("original: %+v, error %v", original, err)
+		}
+	}
+	// A text that looks like a model and a text is still only a text.
+	client.Analyze(ctx, "9:textdetoxhi")
+	client.Analyze(ctx, "-hi")
+
+	want := []string{
+		`{"text":"hi"}`,
+		`{"text":"hi","model":"textdetox"}`,
+		`{"text":"hi","model":"original"}`,
+		`{"text":"9:textdetoxhi"}`,
+		`{"text":"-hi"}`,
+	}
+	if !reflect.DeepEqual(*bodies, want) {
+		t.Errorf("sent %q, want %q", *bodies, want)
+	}
+}
+
+func TestAModelThePlanDoesNotIncludeIsPermissionDenied(t *testing.T) {
+	s, calls := server(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(403)
+		io.WriteString(w, `{"error":{"code":"model_not_allowed","message":"No.",`+
+			`"help_url":"https://console.example.test/plan/"}}`)
+	})
+	_, err := New(WithBaseURL(s.URL), WithAPIKey(""), withSleep(noSleep)).
+		Analyze(context.Background(), "hi", Model("textdetox"))
+
+	var denied *PermissionDeniedError
+	if !errors.As(err, &denied) || denied.Code != "model_not_allowed" ||
+		denied.HelpURL != "https://console.example.test/plan/" || calls.Load() != 1 {
+		t.Errorf("error %v after %d requests", err, calls.Load())
 	}
 }

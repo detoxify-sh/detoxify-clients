@@ -22,6 +22,7 @@ struct ConformanceFile: Decodable {
     var apiKey: String
     var userAgent: String
     var maxTextLength: Int
+    var maxTextLengths: [String: Int]
     var cases: [ConformanceCase]
 }
 
@@ -35,6 +36,12 @@ struct ConformanceCase: Decodable, Sendable, CustomTestStringConvertible {
         var publishableKey: String?
         var publishableKeys: [String]?
         var deviceKey: Bool?
+        var model: String?
+    }
+
+    /// The options of the one call.
+    struct Call: Decodable, Sendable {
+        var model: String?
     }
 
     struct Params: Decodable, Sendable {
@@ -68,6 +75,7 @@ struct ConformanceCase: Decodable, Sendable, CustomTestStringConvertible {
         var authorizations: [String]?
         var deviceProofs: Int?
         var segments: [Int]?
+        var models: [String?]?
         var error: ExpectedError?
         var attempts: Int?
         var delays: [JSON]?
@@ -79,6 +87,7 @@ struct ConformanceCase: Decodable, Sendable, CustomTestStringConvertible {
     var env: [String: String]?
     var requires: [String]?
     var client: Client
+    var call: Call?
     var method: String?
     var params: Params?
     var text: String?
@@ -161,6 +170,7 @@ private func json(_ key: PublishableKey) -> JSON {
 
 @Test func carriesTheAPIsLongestText() {
     #expect(DetoxifyClient.maxTextLength == conformanceFile.maxTextLength)
+    #expect(DetoxifyClient.maxTextLengths == conformanceFile.maxTextLengths)
 }
 
 extension UsesEnvironment {
@@ -237,7 +247,8 @@ extension UsesEnvironment {
                         ? .environment : .given(entry.client.apiKey),
                     publishableKey: entry.client.publishableKey,
                     publishableKeyProvider: provider, deviceKey: deviceKey,
-                    baseURL: baseURL, timeout: timeout, maxRetries: maxRetries,
+                    model: entry.client.model, baseURL: baseURL, timeout: timeout,
+                    maxRetries: maxRetries,
                     cache: nil, splitLongTexts: split, session: .shared, sleep: sleep,
                     now: monotonicNow)
                 do {
@@ -252,10 +263,11 @@ extension UsesEnvironment {
                                     maxUnits: params?.maxUnits,
                                     label: params?.label)))
                     }
+                    let model = entry.call?.model
                     return .success(
                         bySegment
-                            ? try JSON.from(try await client.analyzeSegments(text))
-                            : try JSON.from(try await client.analyze(text)))
+                            ? try JSON.from(try await client.analyzeSegments(text, model: model))
+                            : try JSON.from(try await client.analyze(text, model: model)))
                 } catch {
                     return .failure(error)
                 }
@@ -339,6 +351,10 @@ extension UsesEnvironment {
 
             let userAgent = try Regex(conformanceFile.userAgent)
             var sent: [String] = []
+            var models: [String?] = []
+            // The model in force: the call's, else the client's, else none, and then none is
+            // sent.
+            let model = entry.call?.model ?? entry.client.model
             for request in requests {
                 #expect(request.method == "POST")
                 #expect(request.path == (minting ? "/v1/publishable-keys" : "/v1/analyze"))
@@ -355,10 +371,16 @@ extension UsesEnvironment {
                     Issue.record("the body is not {text}: \(request.body.prefix(200))")
                     continue
                 }
-                #expect(Array(fields.keys) == ["text"])
+                #expect(Set(fields.keys) == (model == nil ? ["text"] : ["text", "model"]))
                 sent.append(segment)
+                switch fields["model"] {
+                case nil: models.append(nil)
+                case .string(let named)?: models.append(named)
+                case let other?: Issue.record("the body's model is not a string: \(other)")
+                }
             }
             if minting { return }
+            #expect(models == entry.expect.models ?? requests.map { _ in model })
             // By code units, because Strings that differ only in normalization are equal.
             if let segments = entry.expect.segments {
                 #expect(sent.map(\.utf16.count) == segments)

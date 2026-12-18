@@ -20,7 +20,7 @@ export 'src/client.dart'
 export 'src/device.dart' show DeviceKey, DeviceSigner;
 export 'src/errors.dart' hide configurationException, exceptionFor;
 export 'src/result.dart' show AnalyzeResult, PublishableKey, Scores;
-export 'src/segments.dart' show maxTextLength;
+export 'src/segments.dart' show maxTextLength, maxTextLengths;
 export 'src/store.dart'
     show
         CacheErrorHandler,

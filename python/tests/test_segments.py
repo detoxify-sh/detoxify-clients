@@ -42,9 +42,9 @@ def test_never_parts_the_two_halves_of_one_character() -> None:
 
 
 def test_counts_a_character_beyond_the_bmp_as_two() -> None:
-    # 15,000 characters, but 30,000 as the API counts them.
-    segments = segments_of("😀" * 15_000)
-    assert [units(segment) for segment in segments] == [MAX_TEXT_LENGTH, 10_000]
+    # 9,000 characters, but 18,000 as the API counts them.
+    segments = segments_of("😀" * 9_000)
+    assert [units(segment) for segment in segments] == [MAX_TEXT_LENGTH, 6_000]
     # A sentence's end is found by the same count: "😀😀. " is 6, so two of them fit in 12.
     assert segments_of("😀😀. " * 3, 12) == ["😀😀. 😀😀.", " 😀😀. "]
 
@@ -75,7 +75,7 @@ def result(toxicity: float, insult: float) -> detoxify_sh.AnalyzeResult:
     return detoxify_sh.AnalyzeResult(model="original", scores=detoxify_sh.Scores(**scores(toxicity, insult)))
 
 
-LONG = "First part. " * 1_500 + "Second part. " * 1_000
+LONG = "First part. " * 900 + "Second part. " * 600
 
 
 def answering(*answers: dict[str, float]) -> tuple[httpx.MockTransport, list[str]]:
@@ -104,6 +104,55 @@ def test_analyze_segments_gives_one_result_per_segment_and_a_list_of_one_for_a_s
     client, _ = client_with(scores(0.9, 0.2), scores(0.3, 0.7))
     assert client.analyze_segments(LONG) == [result(0.9, 0.2), result(0.3, 0.7)]
     assert len(client.analyze_segments("short")) == 1
+
+
+def test_splits_at_the_limit_of_the_model_in_force_and_at_the_default_for_one_it_does_not_know() -> None:
+    limit = detoxify_sh.MAX_TEXT_LENGTHS["textdetox"]
+    text = "Aaaa bbbb. " * 300
+    assert limit < units(text) < MAX_TEXT_LENGTH
+    client, sent = client_with(scores(0.1, 0.1), cache=False)
+    client.analyze(text)
+    client.analyze(text, model="original")
+    client.analyze(text, model="a-later-model")
+    assert sent == [text] * 3
+    del sent[:]
+    client.analyze_segments(text, model="textdetox")
+    assert len(sent) > 1 and "".join(sent) == text
+    assert all(units(segment) <= limit for segment in sent)
+
+
+def test_analyze_returns_the_highest_of_each_score_the_first_segment_has() -> None:
+    answers = [{"toxicity": 0.2}, {"toxicity": 0.8, "insult": 0.7}, {"toxicity": 0.5}]
+    sent: list[str] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(request.content)["text"])
+        return httpx.Response(200, json={"model": "textdetox", "scores": answers[len(sent) - 1]})
+
+    client = detoxify_sh.Detoxify(None, http_client=httpx.Client(transport=httpx.MockTransport(handle)))
+    text = "Aaaa bbbb. " * 300
+    assert client.analyze(text, model="textdetox") == detoxify_sh.AnalyzeResult(
+        model="textdetox", scores=detoxify_sh.Scores(toxicity=0.8)
+    )
+    assert len(sent) == 3
+
+
+def test_returns_a_seventh_score_from_a_model_that_has_one_the_highest_among_segments() -> None:
+    answers = [{**scores(0.1, 0.1), "sexual_explicit": each} for each in (0.2, 0.7)]
+    sent: list[str] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(request.content)["text"])
+        return httpx.Response(200, json={"model": "unbiased", "scores": answers[len(sent) - 1]})
+
+    client = detoxify_sh.Detoxify(
+        None, http_client=httpx.Client(transport=httpx.MockTransport(handle)), cache=False, model="unbiased"
+    )
+    # Longer than the model takes at once, so it is sent as two segments.
+    text = "a" * 1_500 + " " + "b" * 1_500
+    assert detoxify_sh.MAX_TEXT_LENGTHS["unbiased"] == 2_000
+    assert client.analyze(text).scores.sexual_explicit == 0.7
+    assert len(sent) == 2
 
 
 def test_caches_each_segment_so_a_repeat_sends_nothing() -> None:

@@ -35,7 +35,8 @@ pub enum Error {
     #[error(transparent)]
     Authentication(ApiError),
     /// The key is genuine and may not be used this way (`key_not_allowed`): a publishable key
-    /// from an origin or device it is not locked to, or used for anything but analyzing.
+    /// from an origin or device it is not locked to, or used for anything but analyzing. Or
+    /// the account's plan does not include the model named (`model_not_allowed`).
     #[error(transparent)]
     PermissionDenied(ApiError),
     /// The allowance is used up: the free plan's month (`quota_exceeded`), the day's calls
@@ -73,7 +74,7 @@ impl Error {
         match error.code.as_str() {
             "invalid_request" | "payload_too_large" => Self::InvalidRequest(error),
             "unauthorized" | "publishable_key_expired" => Self::Authentication(error),
-            "key_not_allowed" => Self::PermissionDenied(error),
+            "key_not_allowed" | "model_not_allowed" => Self::PermissionDenied(error),
             "quota_exceeded" | "anonymous_quota_exceeded" | "publishable_key_exhausted" => {
                 Self::QuotaExceeded(error)
             }

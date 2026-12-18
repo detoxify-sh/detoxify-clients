@@ -61,6 +61,7 @@ void main() {
   group('conformance', () {
     test("carries the API's longest text", () {
       expect(maxTextLength, suite['maxTextLength']);
+      expect(maxTextLengths, suite['maxTextLengths']);
     });
 
     for (final entry in cases) {
@@ -72,6 +73,10 @@ void main() {
         final env = ((entry['env'] as Map<String, Object?>?) ?? const {})
             .cast<String, String>();
         final timeoutMs = options['timeoutMs'] as int?;
+        final callModel =
+            (entry['call'] as Map<String, Object?>?)?['model'] as String?;
+        // The model in force: the call's, else the client's, else none, and then none is sent.
+        final model = callModel ?? options['model'] as String?;
         // A case's text: its `text`, then each of its `repeat` runs.
         final text = (entry['text'] as String? ?? '') +
             ((entry['repeat'] as List<Object?>?) ?? const [])
@@ -110,6 +115,7 @@ void main() {
                 ? null
                 : () async => keys[min(keyFetches++, keys.length - 1)],
             deviceKey: deviceKey,
+            model: options['model'] as String?,
             baseUrl: baseUrl,
             maxRetries: options['maxRetries'] as int? ?? 2,
             timeout: timeoutMs == null
@@ -145,11 +151,12 @@ void main() {
               };
             case 'analyzeSegments':
               outcome = [
-                for (final result in await client.analyzeSegments(text))
+                for (final result
+                    in await client.analyzeSegments(text, model: callModel))
                   result.toJson()
               ];
             default:
-              outcome = (await client.analyze(text)).toJson();
+              outcome = (await client.analyze(text, model: callModel)).toJson();
           }
         } on DetoxifyException catch (error) {
           outcome = error;
@@ -283,6 +290,8 @@ void main() {
         // With segments listed, each request carries one of them, checked below; otherwise
         // every request carries the case's text.
         final segments = (expected['segments'] as List<Object?>?)?.cast<int>();
+        expect([for (final body in sent) body['model']],
+            equals(expected['models'] ?? [for (final _ in sent) model]));
         for (final (index, recorded) in requests.indexed) {
           final headers = headersOf[index];
           expect(
@@ -299,7 +308,10 @@ void main() {
                 'path': '/v1/analyze',
                 'json': true,
                 'userAgent': true,
-                'body': {'text': segments == null ? text : sent[index]['text']},
+                'body': {
+                  'text': segments == null ? text : sent[index]['text'],
+                  if (model != null) 'model': model,
+                },
               }));
         }
         if (segments != null) {

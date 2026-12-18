@@ -47,12 +47,15 @@ public final class DetoxifyClient: Sendable {
 
     /// Where the client runs: `.server` with an API key, `.client` with a publishable key.
     public let mode: Mode
+    /// The model calls are scored with unless they name one; nil for the API's default.
+    public let model: String?
     public let baseURL: URL
     /// How long one attempt may take.
     public let timeout: Duration
     /// How many times a call that may succeed if repeated is retried.
     public let maxRetries: Int
-    /// Whether a text longer than `maxTextLength` is sent as several requests.
+    /// Whether a text longer than its model takes (`maxTextLengths`) is sent as several
+    /// requests.
     public let splitLongTexts: Bool
     /// How long one read or write of a cache store may take. Only a client given a store
     /// uses it.
@@ -81,14 +84,18 @@ public final class DetoxifyClient: Sendable {
     ///     visionOS, `.server` on macOS and Linux. In server mode `DETOXIFY_API_KEY` is the
     ///     key (calls without one get the small anonymous allowance). In client mode the
     ///     environment is never read and calls are anonymous.
+    ///   - model: The model to score with, for every call that does not name one itself:
+    ///     `"textdetox"`, say, which reads many languages, returns only `toxicity`, needs a
+    ///     paid plan and costs more units. Default: none, which is the API's default model
+    ///     (`original`).
     ///   - baseURL: Defaults to `https://api.detoxify.sh`.
     ///   - timeout: How long one attempt may take. Default 30 seconds.
     ///   - maxRetries: How many times to retry a call that may succeed if retried. Default 2.
     ///   - cache: Keeps recent results in memory. Default 1,000 results for six hours; `nil`
     ///     turns it off. A `CacheStore` here keeps them there instead (the initializers in
     ///     `CacheStore.swift`).
-    ///   - splitLongTexts: Sends a text longer than the API takes in one request
-    ///     (`maxTextLength`) as several, cut between sentences where it can be. Default true.
+    ///   - splitLongTexts: Sends a text longer than the model takes in one request
+    ///     (`maxTextLengths`) as several, cut between sentences where it can be. Default true.
     ///     Each segment is a request of its own, and is charged as one. With `false` a long
     ///     text is sent whole and the API refuses it (`.invalidRequest`).
     ///   - session: The `URLSession` to send requests with. Default `URLSession.shared`.
@@ -98,6 +105,7 @@ public final class DetoxifyClient: Sendable {
     // key) stay different things with no double optional.
     public convenience init(
         mode: Mode = .platformDefault,
+        model: String? = nil,
         baseURL: URL = DetoxifyClient.defaultBaseURL,
         timeout: Duration = .seconds(30),
         maxRetries: Int = 2,
@@ -108,6 +116,7 @@ public final class DetoxifyClient: Sendable {
         self.init(
             mode: mode,
             apiKey: .environment,
+            model: model,
             baseURL: baseURL,
             timeout: timeout,
             maxRetries: maxRetries,
@@ -132,6 +141,7 @@ public final class DetoxifyClient: Sendable {
     public convenience init(
         mode: Mode = .platformDefault,
         apiKey: String?,
+        model: String? = nil,
         baseURL: URL = DetoxifyClient.defaultBaseURL,
         timeout: Duration = .seconds(30),
         maxRetries: Int = 2,
@@ -142,6 +152,7 @@ public final class DetoxifyClient: Sendable {
         self.init(
             mode: mode,
             apiKey: .given(apiKey),
+            model: model,
             baseURL: baseURL,
             timeout: timeout,
             maxRetries: maxRetries,
@@ -172,6 +183,7 @@ public final class DetoxifyClient: Sendable {
         mode: Mode = .client,
         publishableKey: String,
         deviceKey: DeviceKey? = nil,
+        model: String? = nil,
         baseURL: URL = DetoxifyClient.defaultBaseURL,
         timeout: Duration = .seconds(30),
         maxRetries: Int = 2,
@@ -184,6 +196,7 @@ public final class DetoxifyClient: Sendable {
             apiKey: .environment,
             publishableKey: publishableKey,
             deviceKey: deviceKey,
+            model: model,
             baseURL: baseURL,
             timeout: timeout,
             maxRetries: maxRetries,
@@ -219,6 +232,7 @@ public final class DetoxifyClient: Sendable {
         mode: Mode = .client,
         publishableKey: @escaping PublishableKeyProvider,
         deviceKey: DeviceKey? = nil,
+        model: String? = nil,
         baseURL: URL = DetoxifyClient.defaultBaseURL,
         timeout: Duration = .seconds(30),
         maxRetries: Int = 2,
@@ -231,6 +245,7 @@ public final class DetoxifyClient: Sendable {
             apiKey: .environment,
             publishableKeyProvider: publishableKey,
             deviceKey: deviceKey,
+            model: model,
             baseURL: baseURL,
             timeout: timeout,
             maxRetries: maxRetries,
@@ -275,6 +290,7 @@ public final class DetoxifyClient: Sendable {
             mode: Mode = .client,
             publishableKey: @escaping DevicePublishableKeyProvider,
             deviceKey: DeviceKey? = nil,
+            model: String? = nil,
             baseURL: URL = DetoxifyClient.defaultBaseURL,
             timeout: Duration = .seconds(30),
             maxRetries: Int = 2,
@@ -288,6 +304,7 @@ public final class DetoxifyClient: Sendable {
                 apiKey: .environment,
                 publishableKeyProvider: { try await publishableKey(device) },
                 deviceKey: device,
+                model: model,
                 baseURL: baseURL,
                 timeout: timeout,
                 maxRetries: maxRetries,
@@ -323,6 +340,7 @@ public final class DetoxifyClient: Sendable {
         publishableKey: String? = nil,
         publishableKeyProvider: PublishableKeyProvider? = nil,
         deviceKey: DeviceKey? = nil,
+        model: String? = nil,
         baseURL: URL,
         timeout: Duration,
         maxRetries: Int,
@@ -375,6 +393,7 @@ public final class DetoxifyClient: Sendable {
                     "publishableKey and deviceKey are for client mode, not mode: .server.")
             }
         }
+        if problem == nil, model?.isEmpty == true { problem = Self.emptyModel }
         // A refused client holds no key at all, so nothing can send one by mistake.
         let usable = problem == nil
         self.mode = mode
@@ -384,6 +403,7 @@ public final class DetoxifyClient: Sendable {
             usable && mode == .client
             ? PublishableKeys(key: fixedKey, provider: publishableKeyProvider) : nil
         self.deviceKey = usable && mode == .client ? deviceKey : nil
+        self.model = model
         self.baseURL = baseURL
         self.timeout = timeout
         self.maxRetries = maxRetries
@@ -417,7 +437,7 @@ public final class DetoxifyClient: Sendable {
     ///   - maxUnits: The most units the key may use in its life.
     ///   - label: Your own name for whoever the key is for, shown beside its usage. No
     ///     personal data.
-    /// - Throws: As `analyze(_:)` does; with code `invalid_configuration` in client mode or
+    /// - Throws: As `analyze(_:model:)` does; with code `invalid_configuration` in client mode or
     ///   without an API key.
     public func createPublishableKey(
         expiresIn: Duration? = nil,
@@ -452,12 +472,13 @@ public final class DetoxifyClient: Sendable {
     ///
     /// A text too long for one request is sent in segments (see `splitLongTexts`), and each
     /// score is the highest among them: a text is as toxic as its worst part. Use
-    /// `analyzeSegments(_:)` for each segment's own scores.
+    /// `analyzeSegments(_:model:)` for each segment's own scores.
     ///
+    /// - Parameter model: The model to score this text with, in place of the client's.
     /// - Throws: `DetoxifyError`, or `CancellationError` if the calling task is cancelled
     ///   (which also cancels any wait before a retry).
-    public func analyze(_ text: String) async throws -> AnalyzeResult {
-        let results = try await analyzeSegments(text)
+    public func analyze(_ text: String, model: String? = nil) async throws -> AnalyzeResult {
+        let results = try await analyzeSegments(text, model: model)
         var result = results[0]
         for other in results.dropFirst() { result.scores.raise(to: other.scores) }
         return result
@@ -468,31 +489,41 @@ public final class DetoxifyClient: Sendable {
     /// `splitLongTexts` is off). Segments are sent one after another; the first error is
     /// thrown and nothing more is sent.
     ///
-    /// - Throws: As `analyze(_:)` does.
-    public func analyzeSegments(_ text: String) async throws -> [AnalyzeResult] {
+    /// - Parameter model: The model to score this text with, in place of the client's.
+    /// - Throws: As `analyze(_:model:)` does.
+    public func analyzeSegments(_ text: String, model: String? = nil) async throws
+        -> [AnalyzeResult]
+    {
+        if model?.isEmpty == true { throw misconfiguration ?? Self.emptyModel }
+        let model = model ?? self.model
+        let limit = Self.maxTextLength(for: model)
         var results: [AnalyzeResult] = []
-        for segment in splitLongTexts ? segments(of: text) : [text] {
-            results.append(try await analyzeOne(segment))
+        for segment in splitLongTexts ? segments(of: text, limit: limit) : [text] {
+            results.append(try await analyzeOne(segment, model: model))
         }
         return results
     }
 
+    /// A model is named or left out; a name that is empty is a mistake in the setup.
+    private static let emptyModel = DetoxifyError.configuration(
+        "model must be the name of a model, such as \"textdetox\", or nil for the default.")
+
     /// One request's worth of text: from the cache, or from the API with retries.
-    private func analyzeOne(_ text: String) async throws -> AnalyzeResult {
+    private func analyzeOne(_ text: String, model: String?) async throws -> AnalyzeResult {
         guard let store else {
-            if let cached = await cache?.result(for: text) { return cached }
-            let result = try await fetch(text)
-            await cache?.store(result, for: text)
+            if let cached = await cache?.result(for: text, model: model) { return cached }
+            let result = try await fetch(text, model: model)
+            await cache?.store(result, for: text, model: model)
             return result
         }
         // A store is shared, so it may hold what another client fetched: a client set up in
         // a way it refuses must refuse before reading it, not only before sending.
         if let misconfiguration { throw misconfiguration }
-        let key = Self.cacheKey(baseURL: baseURL, text: text)
+        let key = Self.cacheKey(baseURL: baseURL, text: text, model: model)
         let kept = await storeCall(.get) { try await store.get(key) }
         // Anything that is not a result is a miss, and is replaced below.
         if let value = kept ?? nil, let cached = Self.decodeCached(value) { return cached }
-        let result = try await fetch(text)
+        let result = try await fetch(text, model: model)
         if let value = try? Self.encodeCached(result) {
             // Waited for, up to the limit, so the result is kept by the time the caller has it.
             _ = await storeCall(.set) {
@@ -502,8 +533,10 @@ public final class DetoxifyClient: Sendable {
         return result
     }
 
-    private func fetch(_ text: String) async throws -> AnalyzeResult {
-        try await call(endpoint, try JSONEncoder().encode(["text": text])) {
+    private func fetch(_ text: String, model: String?) async throws -> AnalyzeResult {
+        // No model named is no `model` sent: the request it always was.
+        let body = model.map { ["text": text, "model": $0] } ?? ["text": text]
+        return try await call(endpoint, try JSONEncoder().encode(body)) {
             try? JSONDecoder().decode(AnalyzeResult.self, from: $0)
         }
     }

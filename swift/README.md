@@ -9,7 +9,7 @@ Add it to your `Package.swift`:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/detoxify-sh/detoxify-clients", from: "1.2.0"),
+    .package(url: "https://github.com/detoxify-sh/detoxify-clients", from: "2.0.0"),
 ],
 targets: [
     .target(name: "App", dependencies: [
@@ -45,7 +45,8 @@ if result.scores.toxicity > 0.8 {
 ```
 
 `result.scores` has six probabilities from 0 to 1: `toxicity`, `severeToxicity`, `obscene`,
-`threat`, `insult` and `identityAttack`. Your application chooses the thresholds.
+`threat`, `insult` and `identityAttack`. Your application chooses the thresholds. (Another
+[model](#models) may return only `toxicity`; the other five are then `nil`.)
 
 Given a function, the client fetches a key when it first needs one and again when the API says the
 key has expired, then repeats the request. Calls made together share one fetch, and what the
@@ -193,6 +194,7 @@ Hummingbird is the same: make the client once and call `analyze` from your handl
 ```swift
 DetoxifyClient(
     apiKey: "dtx_…", // left out: DETOXIFY_API_KEY, in server mode; nil calls without a key
+    model: "textdetox", // left out: the API's default model; see Models
     baseURL: URL(string: "https://api.detoxify.sh")!, // the default
     timeout: .seconds(30), // per attempt
     maxRetries: 2,
@@ -223,9 +225,56 @@ people's devices, use a publishable key instead: see [In an app](#in-an-app).
 Cancelling the task that calls `analyze` cancels the call, including any wait before a retry; it
 then throws `CancellationError`.
 
+## Models
+
+The API has more than one model. Left to itself the client names none and the API uses its
+default, `original`, which returns all six scores. Name another for every call
+the client makes, or for one call, which wins over the client's:
+
+```swift
+let detoxify = DetoxifyClient(model: "textdetox")
+let result = try await detoxify.analyze("Ты замечательный человек")
+
+// Or for this call only, with any client:
+let other = try await detoxify.analyze(comment, model: "original")
+```
+
+`textdetox` reads many languages and returns only `toxicity`. In `Scores`, `toxicity` is a
+`Double` and the other five are optional, `nil` when the model does not return them:
+
+```swift
+if result.scores.toxicity > 0.8 || (result.scores.insult ?? 0) > 0.8 {
+    // hold the comment for review
+}
+```
+
+- `textdetox` needs a paid plan. Without one the call throws a `.permissionDenied` error with the
+  code `model_not_allowed`, and its `helpURL` says where to get a plan.
+- It costs more units for the same text than the default model.
+- Its longest text is 1,500 characters in one request, not 12,000
+  (`DetoxifyClient.maxTextLengths`). The client splits a longer one as it does any
+  [long text](#long-texts), and `analyze` returns the highest `toxicity` among the segments.
+
+`unbiased` is English, like the default, and fairer to text that names an identity (a religion, a
+race, a sexuality). It returns the six scores and a seventh, `scores.sexualExplicit`, which no
+other model has: it is `nil` from any other. It needs no paid plan and costs the same units, and
+takes up to 2,000 characters in one request.
+
+`multilingual` returns the same seven scores for text in English, French, Spanish, Italian,
+Portuguese, Turkish or Russian. It needs no paid plan and costs the same units, and takes up
+to 12,000 characters in one request.
+
+`granite` is English and returns one score, `toxicity`, like `textdetox`. It is a small model
+and the quickest to answer. It needs no paid plan and costs the same units, and takes up to
+12,000 characters in one request.
+
+A model's name is sent as you give it, so a model newer than this client works too; its texts are
+split at the default model's limit. Results are cached for each model apart.
+
 ## Long texts
 
-The API takes up to 20,000 characters in one request (`DetoxifyClient.maxTextLength`). They are
+The API takes up to 12,000 characters in one request (`DetoxifyClient.maxTextLength`; a
+[model](#models) you name may take fewer). They are
 counted in UTF-16 code units, `text.utf16.count`, not `text.count`: an emoji is one `Character`
 and two or more code units. A longer text is sent as several requests, one after another, each
 cut after a sentence where one ends in reach, otherwise after a word.
@@ -267,7 +316,7 @@ Branch on `kind` to handle one kind of problem:
 | --------------------- | ----------------------------------------------------------------------- |
 | `.invalidRequest`     | The text is empty or too long (`invalid_request`, `payload_too_large`). |
 | `.authentication`     | The key was not accepted, or a publishable key has expired.             |
-| `.permissionDenied`   | A publishable key used from an origin or device it is not locked to.    |
+| `.permissionDenied`   | A publishable key off its origin or device; a model not in your plan.   |
 | `.quotaExceeded`      | The month, the anonymous day or a publishable key's units are used up.  |
 | `.accountSuspended`   | Unpaid usage must be paid first. See `helpURL`.                         |
 | `.rateLimit`          | Too many requests in a short time.                                      |
@@ -309,7 +358,7 @@ keeps results until they are pushed out. Errors are never kept, and two calls fo
 the same moment each call the API.
 
 The cache belongs to the client (an actor inside it), so keep one client and share it. A request's
-text can be up to 20,000 characters, so at the default size the cache holds a few tens of megabytes
+text can be up to 12,000 characters, so at the default size the cache holds a few tens of megabytes
 at most. Turn it off with `cache: nil` (or `maxSize: 0`).
 
 ### A cache of your own: files, Redis and others
@@ -356,7 +405,7 @@ struct FileCacheStore: CacheStore {
     }
 
     private func file(_ key: String) -> URL {
-        // A key is "detoxify:v1:" and a hash; a colon is not welcome in every file name.
+        // A key is "detoxify:v1:" (or "v3:") and a hash; a colon is not welcome in every file name.
         directory.appendingPathComponent(key.replacingOccurrences(of: ":", with: "-"))
     }
 }
@@ -402,8 +451,9 @@ time has not come.
 What a store holds:
 
 - **The key is a hash, never the text**: `detoxify:v1:` and the SHA-256 of the API's address and
-  the text (`DetoxifyClient.cacheKey(baseURL:text:)`). The value is the scores as JSON. A
-  publishable key or an API key is never kept.
+  the text (`DetoxifyClient.cacheKey(baseURL:text:model:)`); for a call that names a model,
+  `detoxify:v3:` and a hash that takes in the model's name too. The value is the scores as JSON.
+  A publishable key or an API key is never kept.
 - **Every Detoxify client uses the same keys and values**, so services in different languages
   share one store.
 - **A result is kept six hours** from when it was fetched: the client passes `ttlSeconds: 21600`.

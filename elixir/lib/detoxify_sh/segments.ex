@@ -6,10 +6,26 @@ defmodule DetoxifySh.Segments do
   # lengths here are in those units and not in bytes, code points or graphemes: a code point
   # above U+FFFF counts 2. Cuts are byte offsets between code points, so none is ever parted.
 
-  @max_text_length 20_000
+  @max_text_length 12_000
 
-  @doc "The longest text the API takes in one request, in UTF-16 code units."
+  # A model that costs more to run takes less at once.
+  @max_text_lengths %{
+    "original" => @max_text_length,
+    "unbiased" => 2_000,
+    "multilingual" => 12_000,
+    "textdetox" => 1_500,
+    "granite" => 12_000
+  }
+
+  @doc "The longest text the API takes in one request, in UTF-16 code units, when no model is named."
   def max_text_length, do: @max_text_length
+
+  @doc "The longest text each model takes."
+  def max_text_lengths, do: @max_text_lengths
+
+  @doc "Where a text for this model is split: its own limit, or the default's for one unknown here."
+  @spec max_text_length_of(String.t() | nil) :: pos_integer()
+  def max_text_length_of(model), do: Map.get(@max_text_lengths, model, @max_text_length)
 
   @doc """
   A text as the segments it is sent in: itself when it is no longer than `limit`, otherwise

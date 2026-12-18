@@ -11,6 +11,7 @@ import Testing
 private func client(
     host: String,
     apiKey: String? = "dtx_test",
+    model: String? = nil,
     maxRetries: Int = 2,
     cache: CacheOptions? = .default,
     clock: Locked<Duration> = Locked(.zero),
@@ -18,6 +19,7 @@ private func client(
 ) -> DetoxifyClient {
     DetoxifyClient(
         apiKey: .given(apiKey),
+        model: model,
         baseURL: URL(string: "https://\(host)")!,
         timeout: .seconds(5),
         maxRetries: maxRetries,
@@ -118,9 +120,84 @@ private func ok(_: StubProtocol.Seen) -> (status: Int, headers: [String: String]
 
     @Test func mapsEveryCodeToItsKind() {
         #expect(DetoxifyError.kind(for: "payload_too_large") == .invalidRequest)
+        #expect(DetoxifyError.kind(for: "key_not_allowed") == .permissionDenied)
+        #expect(DetoxifyError.kind(for: "model_not_allowed") == .permissionDenied)
         #expect(DetoxifyError.kind(for: "anonymous_quota_exceeded") == .quotaExceeded)
         #expect(DetoxifyError.kind(for: "internal_error") == .serviceUnavailable)
         #expect(DetoxifyError.kind(for: "brand_new_code") == .other)
+    }
+
+    @Test func namesTheModelOnlyWhenOneIsInForce() async throws {
+        let host = "model-body.test"
+        let client = client(host: host, model: "textdetox", cache: nil) { _ in
+            (200, [:], Data(#"{"model":"textdetox","scores":{"toxicity":0.2}}"#.utf8))
+        }
+        let result = try await client.analyze("hi")
+        #expect(result == AnalyzeResult(model: "textdetox", scores: Scores(toxicity: 0.2)))
+        #expect(result.scores.insult == nil)
+        _ = try await client.analyzeSegments("hi", model: "a-later-model")
+        _ = try await DetoxifyClient(
+            apiKey: nil, baseURL: client.baseURL, cache: nil,
+            session: StubProtocol.session(host: host) { _ in (200, [:], scoresBody()) }
+        ).analyze("hi")
+        let bodies = try StubProtocol.requests(host: host).map {
+            try JSONDecoder().decode([String: String].self, from: $0.body)
+        }
+        #expect(
+            bodies == [
+                ["text": "hi", "model": "textdetox"], ["text": "hi", "model": "a-later-model"],
+                ["text": "hi"],
+            ])
+    }
+
+    @Test func refusesAnEmptyModelBeforeAnythingIsSent() async throws {
+        let host = "model-empty.test"
+        let named = client(host: host, model: "", ok)
+        let unnamed = client(host: host, ok)
+        for call in [
+            { try await named.analyze("hi") }, { try await unnamed.analyze("hi", model: "") },
+            { try await unnamed.analyzeSegments("hi", model: "").first! },
+        ] as [@Sendable () async throws -> AnalyzeResult] {
+            let error = await #expect(throws: DetoxifyError.self) { _ = try await call() }
+            #expect(error?.code == "invalid_configuration")
+        }
+        #expect(StubProtocol.requests(host: host).isEmpty)
+    }
+
+    @Test func splitsAtTheLimitOfTheModelInForce() {
+        #expect(DetoxifyClient.maxTextLength(for: nil) == DetoxifyClient.maxTextLength)
+        #expect(DetoxifyClient.maxTextLength(for: "original") == DetoxifyClient.maxTextLength)
+        #expect(DetoxifyClient.maxTextLength(for: "unbiased") == 2_000)
+        #expect(DetoxifyClient.maxTextLength(for: "textdetox") == 1_500)
+        #expect(DetoxifyClient.maxTextLength(for: "a-later-model") == DetoxifyClient.maxTextLength)
+    }
+
+    @Test func returnsTheHighestOfEachScoreTheFirstSegmentHas() {
+        var scores = Scores(toxicity: 0.2, insult: 0.6)
+        scores.raise(to: Scores(toxicity: 0.9, threat: 0.8))
+        scores.raise(to: Scores(toxicity: 0.1, insult: 0.7))
+        #expect(scores == Scores(toxicity: 0.9, insult: 0.7))
+    }
+
+    @Test func returnsASeventhScoreFromAModelThatHasOneTheHighestAmongSegments() async throws {
+        let host = "seven-scores.test"
+        let client = client(host: host, model: "unbiased", cache: nil) { request in
+            // The first segment is all "a" and the second all "b".
+            let sexualExplicit =
+                String(decoding: request.body, as: UTF8.self).contains("b") ? 0.7 : 0.2
+            let body =
+                #"{"model":"unbiased","scores":{"toxicity":0.1,"severe_toxicity":0.1,"obscene":0.1,"#
+                + #""threat":0.1,"insult":0.1,"identity_attack":0.1,"sexual_explicit":\#(sexualExplicit)}}"#
+            return (200, [:], Data(body.utf8))
+        }
+        // Longer than the model takes at once, so it is sent as two segments.
+        let text = String(repeating: "a", count: 1_500) + " " + String(repeating: "b", count: 1_500)
+        let result = try await client.analyze(text)
+        #expect(StubProtocol.requests(host: host).count == 2)
+        #expect(result.scores.sexualExplicit == 0.7)
+        // Written last, where every client writes it, and never asked of the default model.
+        #expect(try DetoxifyClient.encodeCached(result).hasSuffix(#","sexual_explicit":0.7}}"#))
+        #expect(DetoxifyClient.decodeCached(String(decoding: scoresBody(), as: UTF8.self)) != nil)
     }
 
     @Test func sendsAUserAgentNamingThisClient() {
@@ -182,6 +259,34 @@ private func ok(_: StubProtocol.Seen) -> (status: Int, headers: [String: String]
         _ = try await client.analyze("text")
         _ = try await client.analyze("text")
         #expect(calls.current == 2)
+    }
+
+    @Test func keepsAModelsResultApartFromAnothersAndFromNoModels() async throws {
+        let calls = Locked(0)
+        let client = client(host: "cache-models.test", Self.counting(calls))
+        _ = try await client.analyze("same")
+        _ = try await client.analyze("same", model: "textdetox")
+        _ = try await client.analyze("same", model: "original")
+        #expect(calls.current == 3)
+        _ = try await client.analyze("same")
+        _ = try await client.analyze("same", model: "textdetox")
+        _ = try await client.analyze("same", model: "original")
+        #expect(calls.current == 3)
+        // The client's own model and a call's are one model to the cache.
+        let named = DetoxifyClient(
+            apiKey: nil, model: "textdetox", baseURL: URL(string: "https://cache-named.test")!,
+            session: StubProtocol.session(host: "cache-named.test", Self.counting(calls)))
+        _ = try await named.analyze("same")
+        _ = try await named.analyze("same", model: "textdetox")
+        #expect(calls.current == 4)
+    }
+
+    @Test func neverTakesATextForAModelAndAText() {
+        // "ab" + "c" and "a" + "bc" are the same bytes unless the key says where the model ends.
+        #expect(ResultCache.key("c", "ab") != ResultCache.key("bc", "a"))
+        #expect(ResultCache.key("1:ab", nil) != ResultCache.key("b", "a"))
+        #expect(ResultCache.key("-a", nil) != ResultCache.key("a", nil))
+        #expect(ResultCache.key("a", "-") != ResultCache.key("-a", nil))
     }
 
     @Test func tellsApartTextsSwiftConsidersEqual() async throws {

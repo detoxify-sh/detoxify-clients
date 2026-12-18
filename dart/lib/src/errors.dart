@@ -84,7 +84,8 @@ class AuthenticationException extends DetoxifyException {
 }
 
 /// The key is genuine and may not be used this way (`key_not_allowed`): a publishable key from
-/// an origin or device it is not locked to, or used for anything but analyzing.
+/// an origin or device it is not locked to, or used for anything but analyzing. Or the plan
+/// does not include the model named (`model_not_allowed`).
 class PermissionDeniedException extends DetoxifyException {
   PermissionDeniedException(super.message,
       {required super.code,
@@ -156,6 +157,7 @@ const Map<String, _Make> _classes = {
   'unauthorized': AuthenticationException.new,
   'publishable_key_expired': AuthenticationException.new,
   'key_not_allowed': PermissionDeniedException.new,
+  'model_not_allowed': PermissionDeniedException.new,
   'publishable_key_exhausted': QuotaExceededException.new,
   'quota_exceeded': QuotaExceededException.new,
   'anonymous_quota_exceeded': QuotaExceededException.new,

@@ -39,6 +39,9 @@ const (
 // CacheKeyPrefix starts every key a client keeps a result under.
 const CacheKeyPrefix = "detoxify:v1:"
 
+// ModelCacheKeyPrefix starts the key of a result of a call that named a model.
+const ModelCacheKeyPrefix = "detoxify:v3:"
+
 // DefaultCacheTimeout is how long one Get or Set of a store may take.
 const DefaultCacheTimeout = 250 * time.Millisecond
 
@@ -71,7 +74,20 @@ func CacheKey(baseURL, text string) string {
 	return CacheKeyPrefix + hex.EncodeToString(sum[:])
 }
 
-// encodeResult is a result as a store keeps it: the API's own JSON, and nothing else.
+// ModelCacheKey is the key a result of a call that named a model is kept under, the same in
+// every Detoxify client as CacheKey is. With no model ("") it is CacheKey, which is what the
+// key was before there were models to name, so results kept then are still found. A named
+// model has a prefix and a hash of its own, so its results are never read as another's.
+func ModelCacheKey(baseURL, model, text string) string {
+	if model == "" {
+		return CacheKey(baseURL, text)
+	}
+	sum := sha256.Sum256([]byte(strings.TrimRight(baseURL, "/") + "\n" + model + "\n" + text))
+	return ModelCacheKeyPrefix + hex.EncodeToString(sum[:])
+}
+
+// encodeResult is a result as a store keeps it: the API's own JSON, with the scores the
+// result has in the API's order, and nothing else.
 func encodeResult(result *AnalyzeResult) (string, error) {
 	raw, err := json.Marshal(result)
 	return string(raw), err

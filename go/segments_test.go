@@ -93,11 +93,10 @@ func TestNothingIsLostButBlankSegments(t *testing.T) {
 	}
 }
 
-var longText = strings.Repeat("First part. ", 1500) + strings.Repeat("Second part. ", 1000)
+var longText = strings.Repeat("First part. ", 900) + strings.Repeat("Second part. ", 600)
 
 func scoresOf(toxicity, insult float64) Scores {
-	return Scores{Toxicity: toxicity, SevereToxicity: 0.1, Obscene: 0.1, Threat: 0.1,
-		Insult: insult, IdentityAttack: 0.1}
+	return allScores(toxicity, 0.1, 0.1, 0.1, insult, 0.1)
 }
 
 // segmentServer answers each request with the next of answers (the last repeating) and
@@ -137,7 +136,7 @@ func TestALongTextIsSentInSegmentsAndAnalyzeReturnsEachScoresHighest(t *testing.
 			len(*sent), strings.Join(*sent, "") == longText)
 	}
 	// The model is the first segment's.
-	if want := (AnalyzeResult{Model: "model-1", Scores: scoresOf(0.9, 0.7)}); *result != want {
+	if want := (AnalyzeResult{Model: "model-1", Scores: scoresOf(0.9, 0.7)}); !reflect.DeepEqual(*result, want) {
 		t.Errorf("%+v, want %+v", *result, want)
 	}
 }
@@ -166,18 +165,19 @@ func TestEachSegmentIsCachedAndTheCacheKeepsItsOwnCopies(t *testing.T) {
 
 	first, _ := client.Analyze(context.Background(), longText)
 	first.Scores.Toxicity = 0
+	*first.Scores.Insult = 0
 	again, _ := client.Analyze(context.Background(), longText)
-	if again.Scores != scoresOf(0.9, 0.7) {
+	if !reflect.DeepEqual(again.Scores, scoresOf(0.9, 0.7)) {
 		t.Errorf("%+v: a caller's change to a result reached the cache", again.Scores)
 	}
 	// Taking the highest of each score for Analyze must not have raised the cached first
 	// segment's own.
 	segments, _ := client.AnalyzeSegments(context.Background(), longText)
-	if segments[0].Scores != scoresOf(0.9, 0.2) {
+	if !reflect.DeepEqual(segments[0].Scores, scoresOf(0.9, 0.2)) {
 		t.Errorf("%+v: the first segment's cached result was changed", segments[0].Scores)
 	}
-	segments[1].Scores.Insult = 0
-	if segments, _ := client.AnalyzeSegments(context.Background(), longText); segments[1].Scores != scoresOf(0.3, 0.7) {
+	*segments[1].Scores.Insult = 0
+	if segments, _ := client.AnalyzeSegments(context.Background(), longText); !reflect.DeepEqual(segments[1].Scores, scoresOf(0.3, 0.7)) {
 		t.Errorf("%+v: a caller's change to a segment's result reached the cache", segments[1].Scores)
 	}
 	if len(*sent) != 2 {
@@ -211,5 +211,99 @@ func TestTheFirstSegmentsErrorEndsTheCall(t *testing.T) {
 	}
 	if len(*sent) != 2 {
 		t.Errorf("%d requests, want 2: nothing is sent after an error", len(*sent))
+	}
+}
+
+func TestATextIsSplitAtTheLimitOfTheModelInForce(t *testing.T) {
+	if MaxTextLengthOf("") != MaxTextLength || MaxTextLengthOf("a-later-model") != MaxTextLength {
+		t.Errorf("no model splits at %d and one unknown here at %d, want %d for both",
+			MaxTextLengthOf(""), MaxTextLengthOf("a-later-model"), MaxTextLength)
+	}
+	limit := MaxTextLengthOf("textdetox")
+	if limit >= MaxTextLength {
+		t.Fatalf("textdetox takes %d, which is no less than the default", limit)
+	}
+	s, bodies := modelServer(t)
+	ctx := context.Background()
+	client := New(WithBaseURL(s.URL), WithAPIKey(""), WithCache(nil))
+	// Too long for textdetox, and short enough for the default model.
+	text := strings.Repeat("Aaaa bbbb cccc. ", limit/16+10)
+
+	for model, want := range map[string]int{"": 1, "original": 1, "a-later-model": 1, "textdetox": 2} {
+		*bodies = nil
+		results, err := client.AnalyzeSegments(ctx, text, Model(model))
+		if err != nil || len(results) != want || len(*bodies) != want {
+			t.Errorf("model %q: %d results from %d requests, error %v; want %d",
+				model, len(results), len(*bodies), err, want)
+		}
+		joined := ""
+		for _, raw := range *bodies {
+			var body struct {
+				Text  string `json:"text"`
+				Model string `json:"model"`
+			}
+			json.Unmarshal([]byte(raw), &body)
+			if body.Model != model || len(utf16.Encode([]rune(body.Text))) > MaxTextLengthOf(model) {
+				t.Errorf("model %q: a segment of %d for the model %q", model, len(body.Text), body.Model)
+			}
+			joined += body.Text
+		}
+		if joined != text {
+			t.Errorf("model %q: the segments joined are not the text", model)
+		}
+	}
+}
+
+func TestAnalyzeTakesTheHighestOfASeventhScoreFromAModelThatHasOne(t *testing.T) {
+	seven := func(sexualExplicit string) string {
+		return `{"model":"unbiased","scores":{"toxicity":0.1,"severe_toxicity":0.1,"obscene":0.1,` +
+			`"threat":0.1,"insult":0.1,"identity_attack":0.1,"sexual_explicit":` + sexualExplicit + `}}`
+	}
+	answers := []string{seven("0.2"), seven("0.7")}
+	sent := 0
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		io.WriteString(w, answers[sent])
+		sent++
+	}))
+	t.Cleanup(s.Close)
+	// Longer than the model takes at once, so it is sent as two segments.
+	text := strings.Repeat("a", 1_500) + " " + strings.Repeat("b", 1_500)
+
+	result, err := New(WithBaseURL(s.URL), WithAPIKey(""), WithCache(nil), WithModel("unbiased")).
+		Analyze(context.Background(), text)
+	if err != nil || sent != 2 {
+		t.Fatalf("%d requests, error %v", sent, err)
+	}
+	if got := result.Scores.SexualExplicit; got == nil || *got != 0.7 {
+		raw, _ := json.Marshal(result)
+		t.Errorf("%s, want sexual_explicit 0.7", raw)
+	}
+}
+
+func TestAnalyzeTakesTheHighestOfTheScoresTheFirstSegmentHas(t *testing.T) {
+	answers := []string{
+		`{"model":"first","scores":{"toxicity":0.2,"insult":0.5,"threat":0.6}}`,
+		`{"model":"second","scores":{"toxicity":0.9,"insult":0.1,"obscene":0.8}}`,
+		`{"model":"third","scores":{"toxicity":0.3,"insult":0.7}}`,
+	}
+	sent := 0
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		io.WriteString(w, answers[sent])
+		sent++
+	}))
+	t.Cleanup(s.Close)
+	text := strings.Repeat("Aaaa bbbb cccc. ", 200)
+
+	result, err := New(WithBaseURL(s.URL), WithAPIKey(""), WithModel("textdetox")).
+		Analyze(context.Background(), text)
+	if err != nil || sent != 3 {
+		t.Fatalf("%d requests, error %v", sent, err)
+	}
+	// Threat is only the first segment's, and obscene, which the first has not, stays nil.
+	insult, threat := 0.7, 0.6
+	want := AnalyzeResult{Model: "first", Scores: Scores{Toxicity: 0.9, Insult: &insult, Threat: &threat}}
+	if !reflect.DeepEqual(*result, want) {
+		raw, _ := json.Marshal(result)
+		t.Errorf("%s, want toxicity 0.9, insult 0.7, threat 0.6 from the model first", raw)
 	}
 }

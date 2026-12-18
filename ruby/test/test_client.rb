@@ -52,9 +52,11 @@ class TestClient < Minitest::Test
     assert_empty spec.runtime_dependencies
   end
 
+  # The six "original" answers with; the seventh score is another model's.
+  SIX = DetoxifySh::SCORE_FIELDS.first(6)
   RESULT = DetoxifySh::AnalyzeResult.new(
     model: "original",
-    scores: DetoxifySh::Scores.new(**DetoxifySh::SCORE_FIELDS.to_h { |field| [field, 0.1] })
+    scores: DetoxifySh::Scores.new(**SIX.to_h { |field| [field, 0.1] })
   )
 
   # A client whose attempts answer with the given outcomes in turn (the last repeating), and the
@@ -84,6 +86,72 @@ class TestClient < Minitest::Test
     client, texts = recording(RESULT)
     ["hi", "hi ", "Hi"].each { |text| client.analyze(text) }
     assert_equal ["hi", "hi ", "Hi"], texts
+  end
+
+  ONE_SCORE = DetoxifySh::AnalyzeResult.new(model: "textdetox", scores: DetoxifySh::Scores.new(toxicity: 0.9))
+
+  # A client that answers by the model it is asked for, and the bodies it was asked to send.
+  def recording_bodies(**options)
+    client = DetoxifySh::Client.new(api_key: nil, **options)
+    bodies = []
+    client.define_singleton_method(:attempt) do |_path, body, _key, _read|
+      bodies << JSON.parse(body)
+      bodies.last["model"] == "textdetox" ? ONE_SCORE : RESULT
+    end
+    [client, bodies]
+  end
+
+  def test_keeps_each_models_answer_for_a_text_apart_and_no_models_apart_from_them
+    client, bodies = recording_bodies
+    2.times do
+      assert_equal "original", client.analyze("hi").model
+      assert_equal({ toxicity: 0.9 }, client.analyze("hi", model: "textdetox").scores.to_h)
+      assert_equal 6, client.analyze("hi", model: "original").scores.to_h.size
+    end
+    # A text that looks like a model and a text is still only a text.
+    client.analyze("9:textdetoxhi")
+    client.analyze("textdetoxhi")
+
+    assert_equal [
+      { "text" => "hi" }, { "text" => "hi", "model" => "textdetox" }, { "text" => "hi", "model" => "original" },
+      { "text" => "9:textdetoxhi" }, { "text" => "textdetoxhi" }
+    ], bodies
+  end
+
+  def test_a_text_changed_after_a_call_that_names_a_model_does_not_change_the_cache
+    client, bodies = recording_bodies(model: "textdetox")
+    text = +"hi"
+    client.analyze(text)
+    text << "!"
+    client.analyze("hi")
+    assert_equal 1, bodies.size
+  end
+
+  def test_takes_a_model_for_every_call_which_a_call_may_replace_and_refuses_one_that_is_not_a_name
+    client, bodies = recording_bodies(cache: false, model: "textdetox")
+    assert_equal "textdetox", client.model
+    assert_nil DetoxifySh::Client.new(api_key: nil).model
+    client.analyze("hi")
+    client.analyze("hi", model: "another")
+    client.analyze_segments("hi", model: "a-third")
+    client.analyze("hi", model: nil)
+    assert_equal %w[textdetox another a-third textdetox], bodies.map { |body| body["model"] }
+
+    ["", 7, :textdetox].each do |model|
+      assert_equal "invalid_configuration", configuration { DetoxifySh::Client.new(api_key: nil, model: model) }
+      assert_equal "invalid_configuration", configuration { client.analyze("hi", model: model) }
+    end
+    assert_equal 4, bodies.size
+  end
+
+  def test_a_score_the_model_does_not_return_is_nil_and_left_out_of_to_h
+    scores = ONE_SCORE.scores
+    assert_in_delta 0.9, scores.toxicity
+    DetoxifySh::SCORE_FIELDS.drop(1).each { |field| assert_nil scores.public_send(field) }
+    assert_equal({ toxicity: 0.9 }, scores.to_h)
+    assert_equal({ "toxicity" => 0.9 }, scores.to_h { |field, score| [field.to_s, score] })
+    assert_equal SIX, RESULT.scores.to_h.keys
+    assert_raises(ArgumentError) { DetoxifySh::Scores.new(insult: 0.1) }
   end
 
   def test_does_not_keep_an_error
@@ -133,7 +201,7 @@ class TestClient < Minitest::Test
 
   def test_a_result_read_from_the_api_is_frozen_all_the_way_down
     result = DetoxifySh::Client.new(api_key: nil).send(:read_result, JSON.parse(
-      JSON.generate({ model: "original", scores: DetoxifySh::SCORE_FIELDS.to_h { |field| [field, 0.1] } })
+      JSON.generate({ model: "original", scores: SIX.to_h { |field| [field, 0.1] } })
     ))
     assert_predicate result.model, :frozen?
     assert_predicate result.scores, :frozen?

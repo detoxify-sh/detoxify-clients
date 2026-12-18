@@ -5,10 +5,29 @@ import (
 	"unicode/utf8"
 )
 
-// MaxTextLength is the longest text the API takes in one request. It is counted in UTF-16
-// code units, as the API counts: a character above U+FFFF (most emoji) counts 2, and every
-// other character 1, however many bytes it takes in a Go string.
-const MaxTextLength = 20_000
+// MaxTextLength is the longest text the API takes in one request when no model is named. It
+// is counted in UTF-16 code units, as the API counts: a character above U+FFFF (most emoji)
+// counts 2, and every other character 1, however many bytes it takes in a Go string.
+const MaxTextLength = 12_000
+
+// The longest text each model takes. A model that costs more to run takes less at once.
+var maxTextLengths = map[string]int{
+	originalModel:  MaxTextLength,
+	"unbiased":     2_000,
+	"multilingual": 12_000,
+	"textdetox":    1_500,
+	"granite":      12_000,
+}
+
+// MaxTextLengthOf is the longest text a model takes in one request, counted as MaxTextLength
+// is, and so where a text for it is split: the model's own limit, or MaxTextLength for no
+// model ("") and for one this client does not know.
+func MaxTextLengthOf(model string) int {
+	if limit, known := maxTextLengths[model]; known {
+		return limit
+	}
+	return MaxTextLength
+}
 
 // The characters a segment may be cut after, and that a segment made only of is not sent.
 const spaces = " \t\n\r"

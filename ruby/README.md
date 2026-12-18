@@ -19,7 +19,8 @@ hold_for_review(comment) if result.scores.toxicity > 0.8
 ```
 
 `result.scores` has six probabilities from 0 to 1: `toxicity`, `severe_toxicity`, `obscene`,
-`threat`, `insult` and `identity_attack`. Your application chooses the thresholds.
+`threat`, `insult` and `identity_attack`. Your application chooses the thresholds. Another model
+may return only `toxicity`: see Choosing a model.
 
 ## Configuration
 
@@ -33,7 +34,8 @@ DetoxifySh::Client.new(
   cache: { max_size: 1000, max_age: 6 * 60 * 60 }, # the default; false turns it off; or a store
   cache_timeout: 0.25, # seconds, for each read or write of a store; see A shared cache
   on_cache_error: nil, # called with the error and :get or :set when a store fails
-  split_long_texts: true # the default; see Long texts
+  split_long_texts: true, # the default; see Long texts
+  model: nil # the default, the API's own; see Choosing a model
 )
 ```
 
@@ -109,16 +111,64 @@ otherwise. In client mode the client protects you from the mistake that matters.
 code `invalid_configuration`, before anything is sent), and it cannot mint. In server mode it
 refuses a publishable key the same way.
 
+## Choosing a model
+
+With no model named, the API scores with its default model, `original`. Name another for every
+call of a client, or for one call, which wins over the client's:
+
+```ruby
+detoxify = DetoxifySh::Client.new(model: "textdetox")
+
+detoxify.analyze("Ты замечательный человек") # scored by textdetox
+detoxify.analyze(comment, model: "original") # this call only; analyze_segments takes it too
+```
+
+`textdetox` reads many languages and returns only `toxicity`. The other five scores are then
+`nil`, and `result.scores.to_h` leaves them out:
+
+```ruby
+result = detoxify.analyze(comment)
+
+result.model # "textdetox"
+result.scores.toxicity # 0.0012
+result.scores.insult # nil
+result.scores.to_h # { toxicity: 0.0012 }
+```
+
+- **It needs a paid plan.** Without one the call raises a `PermissionDeniedError` with the code
+  `model_not_allowed`; its `help_url` is where to subscribe.
+- **It costs more units** for each request than the default model.
+- **Its longest text is 1,500 characters** (`DetoxifySh::MAX_TEXT_LENGTHS`). The client splits a
+  longer one as it does for the default model: see Long texts.
+
+`unbiased` is English, like the default, and fairer to text that names an identity (a
+religion, a race, a sexuality). It returns the six scores and a seventh,
+`result.scores.sexual_explicit`, which no other model has (so it is `nil` from them). It needs
+no paid plan and costs the same units, and takes up to 2,000 characters in one request.
+
+`multilingual` returns the same seven scores for text in English, French, Spanish, Italian,
+Portuguese, Turkish or Russian. It needs no paid plan and costs the same units, and takes up
+to 12,000 characters in one request.
+
+`granite` is English and returns one score, `toxicity`, like `textdetox`. It is a small model
+and the quickest to answer. It needs no paid plan and costs the same units, and takes up to
+12,000 characters in one request.
+
+A name is sent as it is given, so a model newer than this gem works too. Its texts are split at
+the default model's limit, and its scores are `toxicity` and whichever of the others it returns.
+Results are cached for each model apart.
+
 ## Long texts
 
-The API takes up to 20,000 characters in one request (`DetoxifySh::MAX_TEXT_LENGTH`). It counts
+The API takes up to 12,000 characters in one request (`DetoxifySh::MAX_TEXT_LENGTH`), or fewer
+for another model (`DetoxifySh::MAX_TEXT_LENGTHS`). It counts
 them as UTF-16 code units, so a character outside the Basic Multilingual Plane, such as most
 emoji, counts as two, where Ruby's `String#length` counts it as one. A longer text is sent as
 several requests, one after another, each cut after a sentence where one ends in reach, otherwise
 after a word.
 
-- `analyze(text)` returns one result: for each score, the highest among the segments. A text is as
-  toxic as its worst part.
+- `analyze(text)` returns one result: for each score the model returns, the highest among the
+  segments. A text is as toxic as its worst part.
 - `analyze_segments(text)` returns an Array with one result for each segment, in order. It is
   always an Array, of one result for a text that fits in one request.
 
@@ -145,16 +195,16 @@ Everything the client raises is a `DetoxifySh::DetoxifyError` (also `DetoxifySh:
 
 Rescue a subclass to handle one kind of problem:
 
-| Class                     | When                                                                    |
-| ------------------------- | ----------------------------------------------------------------------- |
-| `InvalidRequestError`     | The text is empty or too long (`invalid_request`, `payload_too_large`). |
-| `AuthenticationError`     | The key was not accepted, or a publishable key has expired.             |
-| `PermissionDeniedError`   | A publishable key used from an origin or device it is not locked to.    |
-| `QuotaExceededError`      | The month, the anonymous day or a publishable key's units are used up.  |
-| `AccountSuspendedError`   | Unpaid usage must be paid first. See `help_url`.                        |
-| `RateLimitError`          | Too many requests in a short time.                                      |
-| `ServiceUnavailableError` | The service could not answer right now.                                 |
-| `NetworkError`            | The API could not be reached, or did not answer in time.                |
+| Class                     | When                                                                          |
+| ------------------------- | ----------------------------------------------------------------------------- |
+| `InvalidRequestError`     | The text is empty or too long (`invalid_request`, `payload_too_large`).       |
+| `AuthenticationError`     | The key was not accepted, or a publishable key has expired.                   |
+| `PermissionDeniedError`   | A publishable key used where it is not locked to, or a model not in the plan. |
+| `QuotaExceededError`      | The month, the anonymous day or a publishable key's units are used up.        |
+| `AccountSuspendedError`   | Unpaid usage must be paid first. See `help_url`.                              |
+| `RateLimitError`          | Too many requests in a short time.                                            |
+| `ServiceUnavailableError` | The service could not answer right now.                                       |
+| `NetworkError`            | The API could not be reached, or did not answer in time.                      |
 
 ```ruby
 begin
@@ -187,7 +237,7 @@ used go first), each for `max_age` seconds after it was fetched, however often i
 `max_age: nil` keeps results until they are pushed out. Errors are never kept.
 
 The cache belongs to the client and is safe to share between threads, so keep one client and
-reuse it. A request's text can be up to 20,000 characters, so at the default size the cache holds a few tens of megabytes at most. Turn it off with `cache: false` (or `nil`, or `max_size: 0`).
+reuse it. A request's text can be up to 12,000 characters, so at the default size the cache holds a few tens of megabytes at most. Turn it off with `cache: false` (or `nil`, or `max_size: 0`).
 
 ### A shared cache: Redis, PostgreSQL, MariaDB and others
 
@@ -238,7 +288,8 @@ cache = DetoxifySh::SqlStore.new(lend, dialect: :postgres)
 What a store holds:
 
 - **The key is a hash, never the text**: `detoxify:v1:` and the SHA-256 of the API's address
-  and the text. The value is the scores as JSON.
+  and the text; for a call that names a model, `detoxify:v3:` and the SHA-256 of the address,
+  the model and the text. The value is the scores as JSON.
 - **Every Detoxify client uses the same keys and values**, so services in different languages
   share one store.
 - **A result is kept six hours** from when it was fetched. `ttl_seconds:` on either store

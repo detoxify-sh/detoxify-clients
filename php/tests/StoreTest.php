@@ -108,6 +108,7 @@ final class StoreTest extends TestCase
     {
         $spec = self::spec();
         self::assertSame($spec['keyPrefix'], Client::CACHE_KEY_PREFIX);
+        self::assertSame($spec['modelKeyPrefix'], Client::MODEL_CACHE_KEY_PREFIX);
         self::assertSame($spec['ttlSeconds'], Client::CACHE_TTL_SECONDS);
         self::assertSame($spec['timeoutMs'], (int) round(Client::DEFAULT_CACHE_TIMEOUT * 1000));
         self::assertSame(Client::DEFAULT_CACHE_TIMEOUT, (new Client(null))->cacheTimeout);
@@ -121,6 +122,93 @@ final class StoreTest extends TestCase
             self::assertSame($example['key'], Client::cacheKey($example['baseUrl'], $example['text']));
             self::assertSame($example['key'], Client::cacheKey($example['baseUrl'] . '//', $example['text']));
         }
+    }
+
+    public function testMakesTheSharedKeysOfARequestThatNamesAModel(): void
+    {
+        $keys = self::spec()['modelKeys'];
+        self::assertNotEmpty($keys);
+        foreach ($keys as $example) {
+            self::assertSame($example['key'], Client::cacheKey($example['baseUrl'], $example['text'], $example['model']));
+            self::assertSame($example['key'], Client::cacheKey($example['baseUrl'] . '//', $example['text'], $example['model']));
+        }
+    }
+
+    /** @return list<array<string, mixed>> The bodies the server was sent for the case. */
+    private static function bodiesSent(string $case): array
+    {
+        $requests = json_decode(self::control('GET', $case), true);
+
+        return array_map(
+            static fn (array $request): array => json_decode($request['body'], true),
+            is_array($requests) ? $requests : [],
+        );
+    }
+
+    public function testKeepsANamedModelsResultsUnderKeysOfTheirOwnAndNoModelsWhereTheyWere(): void
+    {
+        $store = new ArrayStore();
+        $client = self::clientFor('success', $store);
+        $base = self::baseUrl('success');
+
+        // Each twice: the second is answered by the store, from an entry of its own.
+        foreach ([1, 2] as $_) {
+            $client->analyze('hello');
+            $client->analyze('hello', model: 'textdetox');
+            $client->analyze('hello', 'original');
+        }
+
+        self::assertEquals(
+            [['text' => 'hello'], ['text' => 'hello', 'model' => 'textdetox'], ['text' => 'hello', 'model' => 'original']],
+            self::bodiesSent('success'),
+        );
+        self::assertSame(
+            [
+                Client::cacheKey($base, 'hello'),
+                Client::cacheKey($base, 'hello', 'textdetox'),
+                Client::cacheKey($base, 'hello', 'original'),
+            ],
+            array_column($store->sets, 0),
+        );
+        $spec = self::spec();
+        self::assertSame(
+            [$spec['keyPrefix'], $spec['modelKeyPrefix'], $spec['modelKeyPrefix']],
+            array_map(static fn (string $key): string => substr($key, 0, 12), array_keys($store->values)),
+        );
+        self::assertCount(3, array_unique(array_keys($store->values)));
+    }
+
+    public function testTheClientsOwnModelIsInTheKeyToo(): void
+    {
+        $store = new ArrayStore();
+        self::control('DELETE', 'model_of_client');
+        $client = new Client(null, self::baseUrl('model_of_client'), cache: $store, model: 'textdetox');
+        $client->analyze('hello');
+
+        self::assertSame([Client::cacheKey($client->baseUrl, 'hello', 'textdetox')], array_keys($store->values));
+    }
+
+    /** @return array<string, array{string, string}> A case, and what its answer is kept as. */
+    public static function modelAnswers(): array
+    {
+        return [
+            'one score' => ['model_of_client', '{"model":"textdetox","scores":{"toxicity":0.0012}}'],
+            // In the API's order, without what the client does not know or cannot read.
+            'some scores' => ['model_unknown_to_client', '{"model":"a-later-model","scores":{"toxicity":0.4,"insult":0.3}}'],
+        ];
+    }
+
+    #[DataProvider('modelAnswers')]
+    public function testKeepsOnlyTheScoresAResultHas(string $case, string $kept): void
+    {
+        $store = new ArrayStore();
+        $client = self::clientFor($case, $store);
+        $fetched = $client->analyze('hello', 'textdetox');
+
+        self::assertSame([$kept], array_values($store->values));
+        // And reads it back as the same result, without calling again.
+        self::assertEquals($fetched, $client->analyze('hello', 'textdetox'));
+        self::assertCount(1, self::bodiesSent($case));
     }
 
     public function testReadsTheSharedValuesWithoutCallingTheApi(): void
@@ -349,7 +437,7 @@ final class StoreTest extends TestCase
     {
         $store = new ArrayStore();
         $client = self::clientFor('success', $store);
-        $text = str_repeat('One sentence of a long text. ', 1000);
+        $text = str_repeat('One sentence of a long text. ', 600);
         $client->analyzeSegments($text);
         $sent = self::textsSent('success');
 

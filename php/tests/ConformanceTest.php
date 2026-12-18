@@ -72,6 +72,7 @@ final class ConformanceTest extends TestCase
     public function testCarriesTheApisLongestText(): void
     {
         self::assertSame(self::cases()['maxTextLength'], Client::MAX_TEXT_LENGTH);
+        self::assertEquals(self::cases()['maxTextLengths'], Client::MAX_TEXT_LENGTHS);
     }
 
     private static function control(string $method, string $path): string
@@ -136,6 +137,11 @@ final class ConformanceTest extends TestCase
         if (array_key_exists('mode', $options)) {
             $arguments['mode'] = $options['mode'];
         }
+        if (array_key_exists('model', $options)) {
+            $arguments['model'] = $options['model'];
+        }
+        // What one call is given: its model, when the case names one.
+        $call = array_key_exists('model', $case['call'] ?? []) ? ['model' => $case['call']['model']] : [];
         $keys = $options['publishableKeys'] ?? null;
         $keyFetches = 0;
         if ($keys !== null) {
@@ -159,7 +165,9 @@ final class ConformanceTest extends TestCase
             if ($minting) {
                 $minted = $client->createPublishableKey(...$case['params']);
             } else {
-                $result = $segmented ? $client->analyzeSegments($text) : [$client->analyze($text)];
+                $result = $segmented
+                    ? $client->analyzeSegments($text, ...$call)
+                    : [$client->analyze($text, ...$call)];
             }
         } catch (DetoxifyException $caught) {
             $error = $caught;
@@ -241,6 +249,9 @@ final class ConformanceTest extends TestCase
             self::assertCount($expect['attempts'], $requests);
         }
         $sent = [];
+        $models = [];
+        // The model in force: the call's, else the client's, else none, and then none is sent.
+        $model = $call['model'] ?? $options['model'] ?? null;
         foreach ($requests as $request) {
             self::assertSame('POST', $request['method']);
             self::assertSame($minting ? '/v1/publishable-keys' : '/v1/analyze', $request['path']);
@@ -255,8 +266,12 @@ final class ConformanceTest extends TestCase
                 self::assertSame($expect['request']['body'] ?? [], $body);
                 continue;
             }
-            self::assertSame(['text'], array_keys($body));
+            $wanted = $model === null ? ['text'] : ['model', 'text'];
+            $found = array_keys($body);
+            sort($found);
+            self::assertSame($wanted, $found);
             $sent[] = $body['text'];
+            $models[] = $body['model'] ?? null;
         }
         if (array_key_exists('keyFetches', $expect)) {
             self::assertSame($expect['keyFetches'], $keyFetches);
@@ -273,6 +288,7 @@ final class ConformanceTest extends TestCase
         if ($minting) {
             return;
         }
+        self::assertSame($expect['models'] ?? array_fill(0, count($requests), $model), $models);
         if (array_key_exists('segments', $expect)) {
             self::assertSame($expect['segments'], array_map(self::utf16Length(...), $sent));
             self::assertStringStartsWith(implode('', $sent), $text);

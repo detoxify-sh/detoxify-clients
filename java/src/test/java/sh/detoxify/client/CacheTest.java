@@ -1,8 +1,10 @@
 package sh.detoxify.client;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.sun.net.httpserver.HttpServer;
 import java.io.IOException;
@@ -26,11 +28,14 @@ class CacheTest {
   private static final String OK =
       "{\"model\":\"original\",\"scores\":{\"toxicity\":0.1,\"severe_toxicity\":0.1,"
           + "\"obscene\":0.1,\"threat\":0.1,\"insult\":0.1,\"identity_attack\":0.1}}";
+  private static final String ONE_SCORE = "{\"model\":\"textdetox\",\"scores\":{\"toxicity\":0.9}}";
   private static final String INVALID =
       "{\"error\":{\"code\":\"invalid_request\",\"message\":\"No.\"}}";
 
   private HttpServer server;
   private final List<String> texts = Collections.synchronizedList(new ArrayList<>());
+  /** Each request's body, as it was sent. */
+  private final List<String> bodies = Collections.synchronizedList(new ArrayList<>());
   /** The statuses to answer with in turn; the last repeats. */
   private volatile List<Integer> statuses = Arrays.asList(200);
 
@@ -41,9 +46,12 @@ class CacheTest {
         "/v1/analyze",
         exchange -> {
           String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
-          texts.add((String) ((Map<?, ?>) Json.parse(body)).get("text"));
+          Map<?, ?> sent = (Map<?, ?>) Json.parse(body);
+          bodies.add(body);
+          texts.add((String) sent.get("text"));
           int status = statuses.get(Math.min(texts.size(), statuses.size()) - 1);
-          byte[] answer = (status == 200 ? OK : INVALID).getBytes(StandardCharsets.UTF_8);
+          String ok = "textdetox".equals(sent.get("model")) ? ONE_SCORE : OK;
+          byte[] answer = (status == 200 ? ok : INVALID).getBytes(StandardCharsets.UTF_8);
           exchange.sendResponseHeaders(status, answer.length);
           try (OutputStream out = exchange.getResponseBody()) {
             out.write(answer);
@@ -77,6 +85,64 @@ class CacheTest {
     Detoxify detoxify = client().build();
     for (String text : Arrays.asList("hi", "hi ", "Hi")) detoxify.analyze(text);
     assertEquals(Arrays.asList("hi", "hi ", "Hi"), texts);
+  }
+
+  @Test
+  void keepsEachModelsAnswerForATextApartAndNoModelsApartFromThem() {
+    Detoxify detoxify = client().build();
+
+    for (int round = 0; round < 2; round++) {
+      assertEquals("original", detoxify.analyze("hi").getModel());
+      assertEquals(
+          new AnalyzeResult("textdetox", Scores.of(0.9, null, null, null, null, null)),
+          detoxify.analyze("hi", AnalyzeOptions.model("textdetox")));
+      assertEquals(0.1, detoxify.analyze("hi", AnalyzeOptions.model("original")).getScores().getInsult());
+    }
+    // A text that looks like a model and a text is still only a text.
+    detoxify.analyze("9:textdetoxhi");
+    detoxify.analyzeAsync("-hi").join();
+
+    assertEquals(
+        Arrays.asList(
+            "{\"text\":\"hi\"}",
+            "{\"text\":\"hi\",\"model\":\"textdetox\"}",
+            "{\"text\":\"hi\",\"model\":\"original\"}",
+            "{\"text\":\"9:textdetoxhi\"}",
+            "{\"text\":\"-hi\"}"),
+        bodies);
+  }
+
+  @Test
+  void takesAModelForEveryCallWhichACallMayReplaceAndRefusesOneWithNoName() {
+    Detoxify detoxify = client().cache(CacheOptions.disabled()).model("textdetox").build();
+
+    assertEquals("textdetox", detoxify.getModel());
+    assertNull(client().build().getModel());
+    assertNull(detoxify.analyze("hi").getScores().getInsult());
+    detoxify.analyze("hi", AnalyzeOptions.model("another"));
+    // No model of the call's own is the client's.
+    detoxify.analyze("hi", AnalyzeOptions.defaults());
+    detoxify.analyzeSegments("hi", AnalyzeOptions.model(null));
+    detoxify.analyze("hi", null);
+    assertEquals(
+        Arrays.asList(
+            "{\"text\":\"hi\",\"model\":\"textdetox\"}",
+            "{\"text\":\"hi\",\"model\":\"another\"}",
+            "{\"text\":\"hi\",\"model\":\"textdetox\"}",
+            "{\"text\":\"hi\",\"model\":\"textdetox\"}",
+            "{\"text\":\"hi\",\"model\":\"textdetox\"}"),
+        bodies);
+
+    DetoxifyException atBuild =
+        assertThrows(DetoxifyException.class, () -> client().model("").build());
+    DetoxifyException atCall =
+        assertThrows(
+            DetoxifyException.class, () -> detoxify.analyze("hi", AnalyzeOptions.model("")));
+
+    assertEquals("invalid_configuration", atBuild.getCode());
+    assertEquals("invalid_configuration", atCall.getCode());
+    assertTrue(detoxify.analyzeAsync("hi", AnalyzeOptions.model("")).isCompletedExceptionally());
+    assertEquals(5, bodies.size());
   }
 
   @Test

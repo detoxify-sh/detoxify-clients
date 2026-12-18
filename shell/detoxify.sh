@@ -9,12 +9,14 @@
 
 set -u
 
-VERSION="1.2.0"
+VERSION="2.0.0"
 PROGRAM="detoxify.sh"
 
 DEFAULT_BASE_URL="https://api.detoxify.sh"
-# The longest text the API takes in one request, in UTF-16 code units.
-MAX_TEXT_LENGTH=20000
+# The longest text the API takes in one request, in UTF-16 code units, when no model is named.
+MAX_TEXT_LENGTH=12000
+# The longest text each model takes. A model that costs more to run takes less at once.
+MAX_TEXT_LENGTHS="original=12000 unbiased=2000 multilingual=12000 textdetox=1500 granite=12000"
 # No wait between tries is longer than this, whatever Retry-After says.
 MAX_RETRY_AFTER=60
 CACHE_MAX_AGE=21600
@@ -36,6 +38,8 @@ Usage:
 
 Prints the scores as JSON:
   {"model":"original","scores":{"toxicity":0.0007,"severe_toxicity":0.0001,...}}
+Which scores there are depends on the model: another than the default may have
+only toxicity, or a seventh, sexual_explicit.
 
 Options (each one overrides its environment variable):
   -k, --api-key KEY     Your API key. Empty means no key.        DETOXIFY_API_KEY
@@ -52,6 +56,9 @@ Options (each one overrides its environment variable):
                         publishable key. It is run when a key is
                         first needed, and again when the key has
                         expired.
+  -m, --model NAME      The model to score with, such as         DETOXIFY_MODEL
+                        textdetox. Empty, or unsaid, is the
+                        API's default model.
   -u, --base-url URL    The API's address.                       DETOXIFY_BASE_URL
       --json            Print JSON (the default).                DETOXIFY_FORMAT=json
       --table           Print a table for reading.               DETOXIFY_FORMAT=table
@@ -115,7 +122,7 @@ kind_of_code() {
   case $1 in
     invalid_request | payload_too_large) e_kind=InvalidRequest e_exit=11 ;;
     unauthorized | publishable_key_expired) e_kind=Authentication e_exit=12 ;;
-    key_not_allowed) e_kind=PermissionDenied e_exit=18 ;;
+    key_not_allowed | model_not_allowed) e_kind=PermissionDenied e_exit=18 ;;
     quota_exceeded | anonymous_quota_exceeded | publishable_key_exhausted)
       e_kind=QuotaExceeded e_exit=13
       ;;
@@ -215,6 +222,7 @@ while [ $# -gt 0 ]; do
   esac
   case $1 in
     -k | --api-key) need "$1" $# && o_api_key=$2 && shift ;;
+    -m | --model) need "$1" $# && o_model=$2 && shift ;;
     -u | --base-url) need "$1" $# && o_base_url=$2 && shift ;;
     -t | --threshold) need "$1" $# && o_threshold=$2 && shift ;;
     -f | --file) need "$1" $# && from_file=$2 && shift ;;
@@ -350,6 +358,20 @@ else
   api_key=${DETOXIFY_API_KEY-}
 fi
 
+# A model's name is sent as given, known here or not. An empty --model names none, whatever
+# the variable says.
+pick --model "${o_model-$UNSET}" DETOXIFY_MODEL "${DETOXIFY_MODEL-}" ""
+model=$picked
+case $model in
+  *"
+"* | *"$(printf '\r')"*) misuse "$source: a model's name cannot contain a line break" ;;
+esac
+# Where a text for the model is split: its own limit, or the default's for one unknown here.
+text_limit=$MAX_TEXT_LENGTH
+for known in $MAX_TEXT_LENGTHS; do
+  [ "${known%%=*}" != "$model" ] || text_limit=${known#*=}
+done
+
 pick --base-url "${o_base_url-$UNSET}" DETOXIFY_BASE_URL "${DETOXIFY_BASE_URL-}" "$DEFAULT_BASE_URL"
 base_url=$picked
 while :; do
@@ -412,10 +434,13 @@ pick --cache-dir "${o_cache_dir-$UNSET}" DETOXIFY_CACHE_DIR "${DETOXIFY_CACHE_DI
 cache_dir=$picked
 [ -n "$cache_dir" ] || cache=0
 
-# Entries are named by 64 hexadecimal digits, and nothing else in the directory is touched.
+# Entries are named by 64 hexadecimal digits, after "v3-" for a result of a model that was
+# named, and nothing else in the directory is touched. "v2-" was that prefix while a result
+# had at most six scores: such an entry is never read, since it may lack a seventh score its
+# model has, but it is still counted and cleared here, or it would stay for good.
 cache_entries() {
   ls -t "$cache_dir" 2>/dev/null |
-    awk 'length($0) == 64 && $0 !~ /[^0-9a-f]/'
+    awk '{ name = $0; sub(/^v[23]-/, "", name) } length(name) == 64 && name !~ /[^0-9a-f]/'
 }
 
 if [ -n "$clear_cache" ]; then
@@ -559,16 +584,16 @@ END {
   if (!kept) print 0, n
 }'
 
-# A text as a JSON request body. Backslashes and quotes were escaped by sed before this;
-# here the lines are joined with \n and control characters escaped. The input ends with a
-# marker character and a newline, so that whether the text itself ended with a newline
-# survives awk reading it as lines. With bare set it prints the JSON string alone.
-AWK_BODY='
+# A text as a JSON string. Backslashes and quotes were escaped by sed before this; here the
+# lines are joined with \n and control characters escaped. The input ends with a marker
+# character and a newline, so that whether the text itself ended with a newline survives
+# awk reading it as lines.
+AWK_STRING='
 BEGIN {
   ORS = ""
   for (i = 1; i < 32; i++) escape[sprintf("%c", i)] = sprintf("\\u%04x", i)
   escape["\t"] = "\\t"; escape["\r"] = "\\r"; escape["\b"] = "\\b"; escape["\f"] = "\\f"
-  print (bare ? "\"" : "{\"text\":\"")
+  print "\""
 }
 function emit(line,   i, c, out) {
   if (line !~ /[\001-\037]/) { print line; return }
@@ -581,7 +606,7 @@ function emit(line,   i, c, out) {
 }
 NR > 1 { emit(previous); print "\\n" }
 { previous = $0 }
-END { emit(substr(previous, 1, length(previous) - 1)); print (bare ? "\"" : "\"}") }'
+END { emit(substr(previous, 1, length(previous) - 1)); print "\"" }'
 
 # Reads a response body (JSON) given its HTTP status, and prints what it holds as
 # name=value lines: a result (with mint set, a new publishable key), the API error, or
@@ -723,7 +748,7 @@ END {
   skip_space()
   if (pos <= n) bad = 1
 
-  names = "toxicity severe_toxicity obscene threat insult identity_attack"
+  names = "toxicity severe_toxicity obscene threat insult identity_attack sexual_explicit"
   count = split(names, name, " ")
 
   if (status == 200 && mint) {
@@ -761,13 +786,19 @@ END {
   }
 
   if (status == 200) {
-    ok = !bad && kind_of[".model"] == "string" && kind_of[".scores"] == "object"
-    for (i = 1; i <= count; i++) if (kind_of[".scores." name[i]] != "number") ok = 0
-    if (!ok) { unexpected(); exit }
+    if (bad || kind_of[".model"] != "string" || kind_of[".scores"] != "object") {
+      unexpected(); exit
+    }
+    # The default model has its six scores. Any other must have toxicity. Either has
+    # whichever of the rest it sent as numbers: one it has not is "-" among the scores.
+    # The seventh, sexual_explicit, belongs to another model and is never required.
+    original = (plain(value_of[".model"]) == "original")
     scores = ""; json = ""
     for (i = 1; i <= count; i++) {
-      scores = scores (i > 1 ? " " : "") value_of[".scores." name[i]]
-      json = json (i > 1 ? "," : "") "\"" name[i] "\":" value_of[".scores." name[i]]
+      has = (kind_of[".scores." name[i]] == "number")
+      if (!has && (i == 1 || (original && i <= 6))) { unexpected(); exit }
+      scores = scores (i > 1 ? " " : "") (has ? value_of[".scores." name[i]] : "-")
+      if (has) json = json (json == "" ? "" : ",") "\"" name[i] "\":" value_of[".scores." name[i]]
     }
     print "kind=result"
     print "model_json=" value_of[".model"]
@@ -840,18 +871,31 @@ END {
   printf "%.0f\n", (at > now ? at - now : 0)
 }'
 
-# Each score as the highest among the segments, keeping the number as the API wrote it.
+# Each score the first segment has, as the highest among the segments that have it, keeping
+# the number as the API wrote it. A score a model does not return is "-" throughout.
 AWK_HIGHEST='
 {
-  for (i = 1; i <= 6; i++) if (NR == 1 || $i + 0 > top[i] + 0) top[i] = $i
+  for (i = 1; i <= 7; i++) {
+    if (NR == 1) top[i] = $i
+    else if (top[i] != "-" && $i != "-" && $i + 0 > top[i] + 0) top[i] = $i
+  }
 }
-END { print top[1], top[2], top[3], top[4], top[5], top[6] }'
+END { print top[1], top[2], top[3], top[4], top[5], top[6], top[7] }'
+
+# A line of scores as the inside of a JSON object, with only the scores there are.
+AWK_SCORES='
+BEGIN { split("toxicity severe_toxicity obscene threat insult identity_attack sexual_explicit", name, " ") }
+{
+  json = ""
+  for (i = 1; i <= 7; i++) if ($i != "-") json = json (json == "" ? "" : ",") "\"" name[i] "\":" $i
+  print json
+}'
 
 AWK_TABLE='
-BEGIN { split("toxicity severe_toxicity obscene threat insult identity_attack", name, " ") }
+BEGIN { split("toxicity severe_toxicity obscene threat insult identity_attack sexual_explicit", name, " ") }
 {
   if (many) printf "%ssegment %d of %d\n", (NR > 1 ? "\n" : ""), NR, many
-  for (i = 1; i <= 6; i++) printf "%-16s %s\n", name[i], $i
+  for (i = 1; i <= 7; i++) if ($i != "-") printf "%-16s %s\n", name[i], $i
 }'
 
 # --- one request ---------------------------------------------------------------------------
@@ -891,7 +935,7 @@ json_string() {
   {
     printf '%s' "$1"
     printf 'X\n'
-  } | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' | awk -v bare=1 "$AWK_BODY"
+  } | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' | awk "$AWK_STRING"
 }
 
 # fetch_key: runs the key command and makes what it prints the key to send. The command
@@ -1062,8 +1106,8 @@ wait_for() {
 }
 
 # --- the cache -----------------------------------------------------------------------------
-# One file per result, named by a hash of the address and the text, holding when it was
-# fetched and the result: never the text. A result is used for six hours from when it was
+# One file per result, named by a hash of the address, the model if one was named, and the
+# text, holding when it was fetched and the result: never the text. A result is used for six hours from when it was
 # fetched; reading it does not extend that, but does mark it recently used, and the least
 # recently used go once there are more than the size allows.
 
@@ -1081,12 +1125,29 @@ if [ "$cache" = 1 ]; then
   fi
 fi
 
-# cache_key FILE: prints the name of that text's entry.
-cache_key() {
-  { printf '%s\n' "$base_url" && cat "$1"; } | case $hasher in
+# sha256: prints the SHA-256 of its standard input, in hexadecimal.
+sha256() {
+  case $hasher in
     sha256sum) sha256sum | cut -d ' ' -f 1 ;;
     shasum) shasum -a 256 | cut -d ' ' -f 1 ;;
     openssl) openssl dgst -sha256 | sed 's/^.*= *//' ;;
+  esac
+}
+
+# cache_key FILE: prints the name of that text's entry, or nothing if it could not be made.
+# With no model named it is what it was before there were models to name, so results kept
+# then are still found. A named model's has a hash and a prefix of its own, so that no text
+# can be taken for a model and a text. The prefix says how many scores a result may hold:
+# an entry written under "v2-", when that was six, is not found.
+cache_key() {
+  hash=$({
+    printf '%s\n' "$base_url"
+    [ -z "$model" ] || printf '%s\n' "$model"
+    cat "$1"
+  } | sha256)
+  case $hash in
+    *[!0-9a-f]* | '') ;;
+    *) printf '%s%s\n' "${model:+v3-}" "$hash" ;;
   esac
 }
 
@@ -1094,18 +1155,15 @@ cache_key() {
 cache_read() {
   entry=$cache_dir/$1
   [ -f "$entry" ] || return 1
-  fetched="" kept=""
-  {
-    IFS= read -r fetched
-    IFS= read -r kept
-  } <"$entry" 2>/dev/null
+  fetched=""
+  IFS= read -r fetched <"$entry" 2>/dev/null
   now=$(date +%s)
   case $fetched in
     '' | *[!0-9]*) age=-1 ;;
     *) age=$((now - fetched)) ;;
   esac
   if [ "$age" -ge 0 ] && [ "$age" -lt "$CACHE_MAX_AGE" ]; then
-    printf '%s\n' "$kept" >"$work/kept"
+    sed 1d "$entry" >"$work/kept" 2>/dev/null
     read_answer "$work/kept" 200
     if [ "$p_kind" = result ]; then
       touch "$entry" 2>/dev/null
@@ -1136,16 +1194,18 @@ analyze_one() {
   key=""
   if [ "$cache" = 1 ]; then
     key=$(cache_key "$work/segment")
-    case $key in
-      *[!0-9a-f]* | '') key="" ;;
-      *) if cache_read "$key"; then return 0; fi ;;
-    esac
+    if [ -n "$key" ] && cache_read "$key"; then return 0; fi
   fi
 
+  # No model named is no "model" sent: the request it always was.
   {
-    cat "$work/segment"
-    printf 'X\n'
-  } | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' | awk "$AWK_BODY" >"$work/request"
+    printf '{"text":'
+    {
+      cat "$work/segment"
+      printf 'X\n'
+    } | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' | awk "$AWK_STRING"
+    printf '%s}' "${model:+,\"model\":$model_json}"
+  } >"$work/request"
 
   send
   [ -z "$key" ] || cache_write "$key"
@@ -1189,11 +1249,13 @@ fi
 # --- the whole text ------------------------------------------------------------------------
 
 bytes=$(wc -c <"$work/text" | tr -d ' ')
+model_json=""
+[ -z "$model" ] || model_json=$(json_string "$model")
 
 # A character takes at least as many bytes as UTF-16 code units, so a text this short in
 # bytes needs no counting.
-if [ "$split" = 1 ] && [ "$bytes" -gt "$MAX_TEXT_LENGTH" ]; then
-  od -An -v -tu1 "$work/text" | awk -v limit="$MAX_TEXT_LENGTH" "$AWK_SEGMENTS" >"$work/segments"
+if [ "$split" = 1 ] && [ "$bytes" -gt "$text_limit" ]; then
+  od -An -v -tu1 "$work/text" | awk -v limit="$text_limit" "$AWK_SEGMENTS" >"$work/segments"
 else
   printf '0 %s\n' "$bytes" >"$work/segments"
 fi
@@ -1231,17 +1293,15 @@ if [ -z "$quiet" ]; then
     awk 'BEGIN { ORS = ""; print "[" } { print (NR > 1 ? "," : "") $0 } END { print "]\n" }' \
       "$work/results"
   else
-    # shellcheck disable=SC2086
-    set -- $highest
-    printf '{"model":%s,"scores":{"toxicity":%s,"severe_toxicity":%s,"obscene":%s,"threat":%s,"insult":%s,"identity_attack":%s}}\n' \
-      "$first_model" "$1" "$2" "$3" "$4" "$5" "$6"
+    printf '{"model":%s,"scores":{%s}}\n' \
+      "$first_model" "$(printf '%s\n' "$highest" | awk "$AWK_SCORES")"
   fi
 fi
 
 if [ -n "$threshold" ]; then
-  # shellcheck disable=SC2086
-  set -- $highest
-  awk -v t="$threshold" -v a="$1" -v b="$2" -v c="$3" -v d="$4" -v e="$5" -v f="$6" \
-    'BEGIN { exit !(a >= t || b >= t || c >= t || d >= t || e >= t || f >= t) }' && exit 1
+  # Any score there is: one the model does not return reaches nothing.
+  printf '%s\n' "$highest" | awk -v t="$threshold" \
+    '{ for (i = 1; i <= NF; i++) if ($i != "-" && $i + 0 >= t + 0) hit = 1 } END { exit !hit }' &&
+    exit 1
 fi
 exit 0

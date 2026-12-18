@@ -18,7 +18,7 @@ import httpx
 
 from ._errors import DetoxifyError, ErrorDetail, NetworkError, configuration_error, error_class_for
 from ._lru import CacheOptions, LRUCache
-from ._segments import segments_of
+from ._segments import max_text_length_of, segments_of
 from ._store import (
     DEFAULT_CACHE_TIMEOUT,
     DEFAULT_CACHE_TTL_SECONDS,
@@ -33,7 +33,20 @@ from ._version import __version__
 
 DEFAULT_BASE_URL = "https://api.detoxify.sh"
 
-SCORE_FIELDS = ("toxicity", "severe_toxicity", "obscene", "threat", "insult", "identity_attack")
+SCORE_FIELDS = (
+    "toxicity",
+    "severe_toxicity",
+    "obscene",
+    "threat",
+    "insult",
+    "identity_attack",
+    "sexual_explicit",
+)
+
+# The model whose answer always has its six scores.
+_ORIGINAL_MODEL = "original"
+# The six ``original`` always answers with; ``sexual_explicit`` is another model's.
+_ORIGINAL_FIELDS = frozenset(SCORE_FIELDS[:6])
 
 #: Where the client runs. ``"server"``: on your server, with your API key. ``"client"``: in an
 #: app on someone else's machine, where an API key must never be, with a publishable key your
@@ -61,14 +74,20 @@ _MAX_RETRY_AFTER_SECONDS = 60
 
 @dataclass(frozen=True)
 class Scores:
-    """Probabilities from 0 to 1 that the text is each of these."""
+    """Probabilities from 0 to 1 that the text is each of these.
+
+    Which there are depends on the model: the default model (``original``) has the first six,
+    ``unbiased`` has all seven, and another may have only ``toxicity``. A score the model does
+    not return is None.
+    """
 
     toxicity: float
-    severe_toxicity: float
-    obscene: float
-    threat: float
-    insult: float
-    identity_attack: float
+    severe_toxicity: float | None = None
+    obscene: float | None = None
+    threat: float | None = None
+    insult: float | None = None
+    identity_attack: float | None = None
+    sexual_explicit: float | None = None
 
 
 @dataclass(frozen=True)
@@ -119,6 +138,7 @@ class _Base:
         api_key: str | None,
         mode: str | None,
         publishable_key: object,
+        model: str | None,
         base_url: str,
         timeout: float,
         max_retries: int,
@@ -161,6 +181,8 @@ class _Base:
                 )
             if publishable_key is not None:
                 raise configuration_error('publishable_key is for client mode, not mode="server".')
+        #: The model calls are scored with unless they name one; None for the API's default.
+        self.model: str | None = _checked_model(model)
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
         self.max_retries = max_retries
@@ -180,12 +202,15 @@ class _Base:
     def __repr__(self) -> str:
         return f"{type(self).__name__}(base_url={self.base_url!r})"
 
-    def _segments(self, text: str) -> list[str]:
-        """The texts to send for this one, in order: one request's worth each."""
+    def _segments(self, text: str, model: str | None) -> tuple[list[str], str | None]:
+        """The texts to send for this one, in order, one request's worth each; and the model
+        in force for them: the call's, else the client's, else none."""
         if not isinstance(text, str):
             raise TypeError("analyze() takes the text to analyze, as a str.")
+        model = _checked_model(model) or self.model
+        segments = segments_of(text, max_text_length_of(model)) if self.split_long_texts else [text]
 
-        return segments_of(text) if self.split_long_texts else [text]
+        return segments, model
 
     def _headers(self, credential: str | None) -> dict[str, str]:
         headers = {
@@ -302,7 +327,11 @@ class Detoxify(_Base):
     cannot abandon a call it is waiting for, so give the same limit to your driver (its
     socket or statement timeout); a store call that outlasts it is reported, no more.
 
-    A text longer than the API takes in one request (``MAX_TEXT_LENGTH``) is sent as several,
+    ``model`` names the model to score with, for every call that does not name one itself:
+    ``"textdetox"``, say, which reads many languages, returns only ``toxicity``, needs a paid
+    plan and costs more units. Default: none, which is the API's default model (``original``).
+
+    A text longer than the model takes in one request (``MAX_TEXT_LENGTHS``) is sent as several,
     cut between sentences where it can be. Each segment is a request of its own, and is
     charged as one. With ``split_long_texts=False`` a long text is sent whole and the API
     refuses it (``InvalidRequestError``).
@@ -322,6 +351,7 @@ class Detoxify(_Base):
         *,
         mode: Mode | None = None,
         publishable_key: str | Callable[[], str] | None = None,
+        model: str | None = None,
         base_url: str = DEFAULT_BASE_URL,
         timeout: float = 30.0,
         max_retries: int = 2,
@@ -333,8 +363,8 @@ class Detoxify(_Base):
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         super().__init__(
-            api_key, mode, publishable_key, base_url, timeout, max_retries, cache, split_long_texts,
-            cache_timeout, on_cache_error,
+            api_key, mode, publishable_key, model, base_url, timeout, max_retries, cache,
+            split_long_texts, cache_timeout, on_cache_error,
         )
         if self._store is not None and inspect.iscoroutinefunction(self._store.get):
             raise TypeError("That cache store is for AsyncDetoxify: its get is a coroutine.")
@@ -370,40 +400,45 @@ class Detoxify(_Base):
 
         return self._call("/v1/publishable-keys", body, _read_publishable_key)
 
-    def analyze(self, text: str) -> AnalyzeResult:
+    def analyze(self, text: str, *, model: str | None = None) -> AnalyzeResult:
         """Scores one piece of text. Raises ``DetoxifyError`` (or one of its subclasses).
+
+        ``model`` names the model to score this text with, in place of the client's.
 
         A text too long for one request is sent in segments (see ``split_long_texts``), and
         each score is the highest among them: a text is as toxic as its worst part. Use
         ``analyze_segments`` for each segment's own scores.
         """
-        return _worst_of(self.analyze_segments(text))
+        return _worst_of(self.analyze_segments(text, model=model))
 
-    def analyze_segments(self, text: str) -> list[AnalyzeResult]:
+    def analyze_segments(self, text: str, *, model: str | None = None) -> list[AnalyzeResult]:
         """Scores a text segment by segment.
 
         Returns one result for each segment the text was sent in, in order: always a list,
         of one result when the text fits in one request (or ``split_long_texts`` is off).
         Segments are sent one after another; the first error is raised and nothing more is
-        sent.
+        sent. ``model`` names the model to score this text with, in place of the client's.
         """
-        return [self._analyze_one(segment) for segment in self._segments(text)]
+        segments, model = self._segments(text, model)
 
-    def _analyze_one(self, text: str) -> AnalyzeResult:
+        return [self._analyze_one(segment, model) for segment in segments]
+
+    def _analyze_one(self, text: str, model: str | None) -> AnalyzeResult:
         """One request's worth of text: from the cache, or from the API with retries."""
         store = self._store
         if store is not None:
-            key = cache_key(self.base_url, text)
+            key = cache_key(self.base_url, text, model)
             cached = _decode_result(self._store_call("get", lambda: store.get(key)))
         else:
-            cached = self._cache.get(text) if self._cache is not None else None
+            key = _memory_key(text, model)
+            cached = self._cache.get(key) if self._cache is not None else None
         if cached is not None:
             return cached
-        result = self._call("/v1/analyze", _encode({"text": text}), _read_result)
+        result = self._call("/v1/analyze", _analyze_body(text, model), _read_result)
         if store is not None:
             self._store_call("set", lambda: store.set(key, _encode_result(result), DEFAULT_CACHE_TTL_SECONDS))
         elif self._cache is not None:
-            self._cache.set(text, result)
+            self._cache.set(key, result)
 
         return result
 
@@ -506,6 +541,7 @@ class AsyncDetoxify(_Base):
         *,
         mode: Mode | None = None,
         publishable_key: str | Callable[[], str | Awaitable[str]] | None = None,
+        model: str | None = None,
         base_url: str = DEFAULT_BASE_URL,
         timeout: float = 30.0,
         max_retries: int = 2,
@@ -517,8 +553,8 @@ class AsyncDetoxify(_Base):
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         super().__init__(
-            api_key, mode, publishable_key, base_url, timeout, max_retries, cache, split_long_texts,
-            cache_timeout, on_cache_error,
+            api_key, mode, publishable_key, model, base_url, timeout, max_retries, cache,
+            split_long_texts, cache_timeout, on_cache_error,
         )
         self._http = http_client or httpx.AsyncClient()
         self._owns_http = http_client is None
@@ -540,44 +576,49 @@ class AsyncDetoxify(_Base):
 
         return await self._call("/v1/publishable-keys", body, _read_publishable_key)
 
-    async def analyze(self, text: str) -> AnalyzeResult:
+    async def analyze(self, text: str, *, model: str | None = None) -> AnalyzeResult:
         """Scores one piece of text. Raises ``DetoxifyError`` (or one of its subclasses).
+
+        ``model`` names the model to score this text with, in place of the client's.
 
         A text too long for one request is sent in segments (see ``split_long_texts``), and
         each score is the highest among them: a text is as toxic as its worst part. Use
         ``analyze_segments`` for each segment's own scores.
         """
-        return _worst_of(await self.analyze_segments(text))
+        return _worst_of(await self.analyze_segments(text, model=model))
 
-    async def analyze_segments(self, text: str) -> list[AnalyzeResult]:
+    async def analyze_segments(self, text: str, *, model: str | None = None) -> list[AnalyzeResult]:
         """Scores a text segment by segment.
 
         Returns one result for each segment the text was sent in, in order: always a list,
         of one result when the text fits in one request (or ``split_long_texts`` is off).
         Segments are sent one after another; the first error is raised and nothing more is
-        sent.
+        sent. ``model`` names the model to score this text with, in place of the client's.
         """
-        # One at a time, never gathered: an error must stop the segments after it being sent.
-        return [await self._analyze_one(segment) for segment in self._segments(text)]
+        segments, model = self._segments(text, model)
 
-    async def _analyze_one(self, text: str) -> AnalyzeResult:
+        # One at a time, never gathered: an error must stop the segments after it being sent.
+        return [await self._analyze_one(segment, model) for segment in segments]
+
+    async def _analyze_one(self, text: str, model: str | None) -> AnalyzeResult:
         """One request's worth of text: from the cache, or from the API with retries."""
         store = self._store
         if store is not None:
-            key = cache_key(self.base_url, text)
+            key = cache_key(self.base_url, text, model)
             cached = _decode_result(await self._store_call("get", lambda: store.get(key)))
         else:
-            cached = self._cache.get(text) if self._cache is not None else None
+            key = _memory_key(text, model)
+            cached = self._cache.get(key) if self._cache is not None else None
         if cached is not None:
             return cached
-        result = await self._call("/v1/analyze", _encode({"text": text}), _read_result)
+        result = await self._call("/v1/analyze", _analyze_body(text, model), _read_result)
         if store is not None:
             # Waited for, up to the limit, so the result is kept by the time the caller has it.
             await self._store_call(
                 "set", lambda: store.set(key, _encode_result(result), DEFAULT_CACHE_TTL_SECONDS)
             )
         elif self._cache is not None:
-            self._cache.set(text, result)
+            self._cache.set(key, result)
 
         return result
 
@@ -678,15 +719,43 @@ def _worst_of(results: list[AnalyzeResult]) -> AnalyzeResult:
     if len(results) == 1:
         return first
 
+    highest: dict[str, float] = {}
+    for field in SCORE_FIELDS:
+        # Only the scores the model has: one the first segment lacks stays absent.
+        if getattr(first.scores, field) is not None:
+            highest[field] = max(
+                score for result in results if (score := getattr(result.scores, field)) is not None
+            )
+
     # Results are frozen, so this is a new one and the cache's own are untouched.
-    return AnalyzeResult(
-        model=first.model,
-        scores=Scores(**{field: max(getattr(result.scores, field) for result in results) for field in SCORE_FIELDS}),
-    )
+    return AnalyzeResult(model=first.model, scores=Scores(**highest))
 
 
 def _encode(body: dict[str, Any]) -> bytes:
     return json.dumps(body, ensure_ascii=False).encode("utf-8")
+
+
+def _analyze_body(text: str, model: str | None) -> bytes:
+    # No model named is no ``model`` sent: the request it always was.
+    return _encode({"text": text} if model is None else {"text": text, "model": model})
+
+
+def _checked_model(model: object) -> str | None:
+    """A model's name as given, or None for none; anything else is a mistake in the setup."""
+    if model is None:
+        return None
+    if not isinstance(model, str) or not model:
+        raise configuration_error('model must be the name of a model, such as "textdetox".')
+
+    return model
+
+
+def _memory_key(text: str, model: str | None) -> str:
+    """The memory cache's key: one model's result for a text is never another's, nor no model's.
+
+    The model's length comes first so that no text can be mistaken for a model and a text.
+    """
+    return f"-{text}" if model is None else f"{len(model)}:{model}{text}"
 
 
 def _too_slow(operation: CacheOperation) -> TimeoutError:
@@ -695,7 +764,10 @@ def _too_slow(operation: CacheOperation) -> TimeoutError:
 
 def _encode_result(result: AnalyzeResult) -> str:
     """A result as a store keeps it: the API's own JSON, and nothing else."""
-    scores = {field: getattr(result.scores, field) for field in SCORE_FIELDS}
+    # The scores the result has, in the API's order.
+    scores = {
+        field: score for field in SCORE_FIELDS if (score := getattr(result.scores, field)) is not None
+    }
 
     return json.dumps({"model": result.model, "scores": scores}, separators=(",", ":"))
 
@@ -772,17 +844,24 @@ def _interpret(
 
 
 def _read_result(data: Any) -> AnalyzeResult | None:
+    """The API's answer to analyze, checked; None when it is not one.
+
+    The default model must have its six scores. Any other must have ``toxicity``. Either has
+    whichever of the rest it sent as numbers.
+    """
     if not isinstance(data, dict) or not isinstance(data.get("model"), str):
         return None
     scores = data.get("scores")
     if not isinstance(scores, dict):
         return None
+    original = data["model"] == _ORIGINAL_MODEL
     values = {}
     for field in SCORE_FIELDS:
         value = scores.get(field)
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
+        if not isinstance(value, bool) and isinstance(value, (int, float)):
+            values[field] = float(value)
+        elif field == "toxicity" or (original and field in _ORIGINAL_FIELDS):
             return None
-        values[field] = float(value)
 
     return AnalyzeResult(model=data["model"], scores=Scores(**values))
 

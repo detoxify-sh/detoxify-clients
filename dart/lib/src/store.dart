@@ -62,6 +62,9 @@ typedef CacheErrorHandler = void Function(
 /// as this one.
 const cacheKeyPrefix = 'detoxify:v1:';
 
+/// What the key of a request that names a model starts with.
+const modelCacheKeyPrefix = 'detoxify:v3:';
+
 /// How long a result is kept in a store, counted from when it was fetched.
 const cacheTtlSeconds = 6 * 60 * 60;
 
@@ -70,17 +73,23 @@ const defaultCacheTimeout = Duration(milliseconds: 250);
 /// The key a result is kept under: a hash of the address and the text, never the text itself,
 /// so a store holds nothing a person wrote. The same in every Detoxify client, so clients in
 /// different languages share one store.
-String cacheKey(String baseUrl, String text) {
+///
+/// With no [model] named the key is what it was before there were models to name, so results
+/// kept then are still found. A named model has a prefix and a hash of its own.
+String cacheKey(String baseUrl, String text, {String? model}) {
   final address = baseUrl.replaceFirst(RegExp(r'/+$'), '');
-  final digest = sha256(utf8.encode('$address\n$text'));
-  final hex = StringBuffer(cacheKeyPrefix);
+  final digest = sha256(utf8
+      .encode(model == null ? '$address\n$text' : '$address\n$model\n$text'));
+  final hex =
+      StringBuffer(model == null ? cacheKeyPrefix : modelCacheKeyPrefix);
   for (final byte in digest) {
     hex.write(byte.toRadixString(16).padLeft(2, '0'));
   }
   return hex.toString();
 }
 
-/// A result as a store keeps it: the API's own JSON, and nothing else.
+/// A result as a store keeps it: the API's own JSON, with the scores the result has, and
+/// nothing else.
 String encodeResult(AnalyzeResult result) => jsonEncode(result.toJson());
 
 /// What a store answered, as a result; null for anything that is not one.

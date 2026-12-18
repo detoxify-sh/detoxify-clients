@@ -17,11 +17,11 @@ use crate::device::DeviceKey;
 use crate::error::{ApiError, Error, ErrorDetail, NetworkError};
 use crate::keys::Mode;
 use crate::lru::LruMap;
-use crate::segments::{MAX_TEXT_LENGTH, segments_of};
+use crate::segments::{max_text_length_of, segments_of};
 use crate::store::{
-    Cache, CacheOperation, DEFAULT_CACHE_TIMEOUT, ErrorHook, StoreCache, cache_key,
+    Cache, CacheOperation, DEFAULT_CACHE_TIMEOUT, ErrorHook, StoreCache, cache_key, model_cache_key,
 };
-use crate::{AnalyzeResult, Detoxify};
+use crate::{AnalyzeOptions, AnalyzeResult, Detoxify};
 
 /// The production API.
 pub const DEFAULT_BASE_URL: &str = "https://api.detoxify.sh";
@@ -113,6 +113,7 @@ impl From<BuildError> for Error {
     }
 }
 
+const EMPTY_MODEL: &str = "model must be the name of a model, such as \"textdetox\".";
 const API_KEY_PREFIX: &str = "dtx_";
 const PUBLISHABLE_KEY_PREFIX: &str = "dtxp_";
 
@@ -138,6 +139,7 @@ enum Key {
 ///     .max_retries(2)
 ///     .cache(CacheOptions::default()) // CacheOptions::disabled() turns it off
 ///     .split_long_texts(true) // the default
+///     .model("textdetox") // default: none, which is the API's default model
 ///     .build()?;
 /// # Ok::<(), detoxify_sh::BuildError>(())
 /// ```
@@ -147,6 +149,7 @@ pub struct Builder<C = Detoxify> {
     key: Key,
     publishable_key: Option<String>,
     device_key: Option<DeviceKey>,
+    model: Option<String>,
     pub(crate) key_fn: Option<crate::client::KeyFn>,
     #[cfg(feature = "blocking")]
     pub(crate) blocking_key_fn: Option<crate::blocking::KeyFn>,
@@ -171,6 +174,7 @@ impl<C> Builder<C> {
             key: Key::FromEnvironment,
             publishable_key: None,
             device_key: None,
+            model: None,
             key_fn: None,
             #[cfg(feature = "blocking")]
             blocking_key_fn: None,
@@ -231,6 +235,15 @@ impl<C> Builder<C> {
         self
     }
 
+    /// The model to score with, for every call that does not name one itself
+    /// ([`AnalyzeOptions`]): `textdetox`, say, which reads many languages, returns only
+    /// `toxicity`, needs a paid plan and costs more units. Default: none, which is the API's
+    /// default model (`original`). The name is sent as given.
+    pub fn model(mut self, model: impl Into<String>) -> Self {
+        self.model = Some(model.into());
+        self
+    }
+
     /// The API's address. Defaults to [`DEFAULT_BASE_URL`].
     pub fn base_url(mut self, url: impl Into<String>) -> Self {
         self.base_url = url.into();
@@ -282,8 +295,8 @@ impl<C> Builder<C> {
         self
     }
 
-    /// Whether a text longer than the API takes in one request
-    /// ([`MAX_TEXT_LENGTH`](crate::MAX_TEXT_LENGTH)) is sent as several, cut between sentences
+    /// Whether a text longer than the model takes in one request
+    /// ([`MAX_TEXT_LENGTHS`](crate::MAX_TEXT_LENGTHS)) is sent as several, cut between sentences
     /// where it can be. Default true. Each segment is a request of its own, and is charged as
     /// one. With `false` a long text is sent whole and the API refuses it
     /// ([`Error::InvalidRequest`](crate::Error::InvalidRequest)).
@@ -307,6 +320,10 @@ impl<C> Builder<C> {
             .filter(|url| matches!(url.scheme(), "http" | "https") && url.has_host())
             .ok_or_else(|| BuildError::InvalidBaseUrl(self.base_url.clone()))?;
         let refused = |message: &str| Err(BuildError::InvalidConfiguration(message.to_string()));
+
+        if self.model.as_deref() == Some("") {
+            return refused(EMPTY_MODEL);
+        }
         #[cfg(feature = "blocking")]
         let refreshable = self.key_fn.is_some() || self.blocking_key_fn.is_some();
         #[cfg(not(feature = "blocking"))]
@@ -412,6 +429,7 @@ impl<C> Builder<C> {
             has_key: key.is_some(),
             publishable_key: Mutex::new(publishable_key),
             device_key: self.device_key.clone(),
+            model: self.model.clone(),
             timeout: self.timeout,
             max_retries: self.max_retries,
             split_long_texts: self.split_long_texts,
@@ -437,6 +455,7 @@ impl<C> fmt::Debug for Builder<C> {
             .field("mode", &self.mode)
             .field("api_key", &key)
             .field("base_url", &self.base_url)
+            .field("model", &self.model)
             .field("timeout", &self.timeout)
             .field("max_retries", &self.max_retries)
             .field("cache", &self.cache)
@@ -460,6 +479,8 @@ pub(crate) struct Settings {
     /// Client mode: the publishable key in use. Each client's own fetch replaces it.
     publishable_key: Mutex<Option<Arc<Credential>>>,
     device_key: Option<DeviceKey>,
+    /// The model calls are scored with unless they name one; `None` for the API's default.
+    model: Option<String>,
     pub(crate) timeout: Duration,
     pub(crate) max_retries: u32,
     split_long_texts: bool,
@@ -515,34 +536,51 @@ pub(crate) enum Outcome<T> {
 const DPOP: HeaderName = HeaderName::from_static("dpop");
 
 impl Settings {
-    /// The text as the requests it is sent in, in order: always at least one.
-    pub(crate) fn segments<'a>(&self, text: &'a str) -> Vec<&'a str> {
+    /// The model in force for a call: the call's own, else the client's, else none.
+    pub(crate) fn model_of<'a>(
+        &'a self,
+        options: &'a AnalyzeOptions,
+    ) -> Result<Option<&'a str>, Error> {
+        match options.model.as_deref() {
+            Some("") => Err(Error::configuration(EMPTY_MODEL)),
+            Some(model) => Ok(Some(model)),
+            None => Ok(self.model.as_deref()),
+        }
+    }
+
+    /// The text as the requests it is sent in, in order: always at least one. A text is cut
+    /// at the limit of the model it is sent to.
+    pub(crate) fn segments<'a>(&self, text: &'a str, model: Option<&str>) -> Vec<&'a str> {
         if self.split_long_texts {
-            segments_of(text, MAX_TEXT_LENGTH)
+            segments_of(text, max_text_length_of(model))
         } else {
             vec![text]
         }
     }
 
-    pub(crate) fn cached(&self, text: &str) -> Option<AnalyzeResult> {
+    pub(crate) fn cached(&self, text: &str, model: Option<&str>) -> Option<AnalyzeResult> {
+        let cache = self.cache.as_ref()?;
         let now = (self.clock)();
 
-        self.cache
-            .as_ref()
-            .and_then(|cache| lock(cache).get(text, now).cloned())
+        lock(cache)
+            .get(memory_key(text, model).as_str(), now)
+            .cloned()
     }
 
-    pub(crate) fn store(&self, text: &str, result: &AnalyzeResult) {
+    pub(crate) fn store(&self, text: &str, model: Option<&str>, result: &AnalyzeResult) {
         if let Some(cache) = &self.cache {
             let now = (self.clock)();
 
-            lock(cache).insert(text.to_string(), result.clone(), now);
+            lock(cache).insert(memory_key(text, model), result.clone(), now);
         }
     }
 
     /// The key a store keeps this text's result under.
-    pub(crate) fn store_key(&self, text: &str) -> String {
-        cache_key(&self.base_url, text)
+    pub(crate) fn store_key(&self, text: &str, model: Option<&str>) -> String {
+        match model {
+            Some(model) => model_cache_key(&self.base_url, model, text),
+            None => cache_key(&self.base_url, text),
+        }
     }
 
     /// The publishable key in use, if there is one yet.
@@ -611,9 +649,14 @@ impl Settings {
         Ok(())
     }
 
-    pub(crate) fn body(text: &str) -> Vec<u8> {
-        serde_json::to_vec(&serde_json::json!({ "text": text }))
-            .expect("a JSON object of one string always serializes")
+    pub(crate) fn body(text: &str, model: Option<&str>) -> Vec<u8> {
+        // No model named is no `model` sent: the request it always was.
+        let body = match model {
+            Some(model) => serde_json::json!({ "text": text, "model": model }),
+            None => serde_json::json!({ "text": text }),
+        };
+
+        serde_json::to_vec(&body).expect("a JSON object of strings always serializes")
     }
 
     /// What a response means.
@@ -628,7 +671,7 @@ impl Settings {
         let json: Option<Value> = serde_json::from_slice(body).ok();
 
         if status == 200 {
-            // Fields beyond those the result has (the model and the six scores) are ignored.
+            // Fields beyond those the result has (the model and its scores) are ignored.
             return match json.and_then(|json| serde_json::from_value(json).ok()) {
                 Some(result) => Outcome::Done(result),
                 None => Outcome::Failed {
@@ -677,12 +720,22 @@ impl fmt::Debug for Settings {
         f.debug_struct("Detoxify")
             .field("mode", &self.mode)
             .field("base_url", &self.base_url)
+            .field("model", &self.model)
             .field("has_api_key", &self.has_key)
             .field("timeout", &self.timeout)
             .field("max_retries", &self.max_retries)
             .field("cache", &(self.cache.is_some() || self.shared.is_some()))
             .field("split_long_texts", &self.split_long_texts)
             .finish()
+    }
+}
+
+/// The memory cache's key: one model's result for a text is never another's, nor no model's.
+/// The model's length comes first so that no text can be mistaken for a model and a text.
+fn memory_key(text: &str, model: Option<&str>) -> String {
+    match model {
+        Some(model) => format!("{}:{model}{text}", model.len()),
+        None => format!("-{text}"),
     }
 }
 

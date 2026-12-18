@@ -14,7 +14,7 @@ or in `pubspec.yaml`:
 
 ```yaml
 dependencies:
-  detoxify_sh: ^1.2.0
+  detoxify_sh: ^2.0.0
 ```
 
 ## In an app
@@ -42,7 +42,8 @@ Future<bool> shouldHold(String comment) async {
 
 `scores` has six probabilities from 0 to 1: `toxicity`, `severeToxicity`, `obscene`, `threat`,
 `insult` and `identityAttack`. Your application chooses the thresholds. `result.toJson()` gives
-them under the API's own names (`severe_toxicity`, `identity_attack`).
+them under the API's own names (`severe_toxicity`, `identity_attack`). Another model may return
+only `toxicity`, or a seventh score: see [Choosing a model](#choosing-a-model).
 
 On your server, in a route only your signed-in users can reach:
 
@@ -226,6 +227,7 @@ Detoxify(
   publishableKey: 'dtxp_…', // client mode: a publishable key from your server
   publishableKeyProvider: fetchKey, // client mode: a function that fetches one
   deviceKey: device, // client mode: the device key the publishable key is locked to
+  model: 'textdetox', // optional: the model for every call; see Choosing a model
   baseUrl: 'https://api.detoxify.sh', // the default
   timeout: const Duration(seconds: 30), // per attempt
   maxRetries: 2,
@@ -244,14 +246,56 @@ key instead: see [In an app](#in-an-app).
 Call `close()` when you are done with the client. A command-line program that does not waits a
 few seconds for idle connections to time out before it exits.
 
+## Choosing a model
+
+The API scores with its default model, `original`, unless a call names another. Name one for
+every call the client makes, or for one call, which wins over the client's:
+
+```dart
+final detoxify = Detoxify(model: 'textdetox');
+
+final result = await detoxify.analyze('Ты замечательный человек');
+final other = await detoxify.analyze('You are a wonderful person', model: 'original');
+```
+
+`textdetox` reads many languages and returns only `toxicity`. The other five scores are then
+`null` (and have no entry in `toJson()`), so read them as nullable:
+
+```dart
+print(result.scores.toxicity); // always there
+print(result.scores.insult ?? 'not scored by this model');
+```
+
+It needs a paid plan: without one the call throws a `PermissionDeniedException` with the code
+`model_not_allowed`. A request to it costs more units than one to the default model, and its
+longest text is 1,500 characters (`maxTextLengths`); the client splits a longer one, as in
+[Long texts](#long-texts).
+
+`unbiased` is English, like the default, and fairer to text that names an identity (a
+religion, a race, a sexuality). It returns the six scores and a seventh,
+`scores.sexualExplicit` (`sexual_explicit` in `toJson()`), which no other model has and which
+is `null` from them. It needs no paid plan and costs the same units, and takes up to 2,000
+characters in one request.
+
+`multilingual` returns the same seven scores for text in English, French, Spanish, Italian,
+Portuguese, Turkish or Russian. It needs no paid plan and costs the same units, and takes up
+to 12,000 characters in one request.
+
+`granite` is English and returns one score, `toxicity`, like `textdetox`. It is a small model
+and the quickest to answer. It needs no paid plan and costs the same units, and takes up to
+12,000 characters in one request.
+
+Results are cached per model.
+
 ## Long texts
 
-The API takes up to 20,000 characters in one request (`maxTextLength`, counted as Dart counts a
-`String`'s `length`: UTF-16 code units, so an emoji is usually 2). A longer text is sent as
+The API takes up to 12,000 characters in one request (`maxTextLength`, counted as Dart counts a
+`String`'s `length`: UTF-16 code units, so an emoji is usually 2), and less for some models
+(`maxTextLengths`; see [Choosing a model](#choosing-a-model)). A longer text is sent as
 several requests, one after another, each cut after a sentence where one ends in reach,
 otherwise after a word.
 
-- `analyze(text)` returns one result: for each score, the highest among the segments. A text is as
+- `analyze(text)` returns one result: for each score the model has, the highest among the segments. A text is as
   toxic as its worst part.
 - `analyzeSegments(text)` returns a list with one result for each segment, in order. It is always a
   list, of one result for a text that fits in one request.
@@ -286,7 +330,7 @@ Catch a subclass to handle one kind of problem:
 | ----------------------------- | ----------------------------------------------------------------------- |
 | `InvalidRequestException`     | The text is empty or too long (`invalid_request`, `payload_too_large`). |
 | `AuthenticationException`     | The key was not accepted, or a publishable key has expired.             |
-| `PermissionDeniedException`   | A publishable key used from an origin or device it is not locked to.    |
+| `PermissionDeniedException`   | A publishable key away from its origin or device; a model off the plan. |
 | `QuotaExceededException`      | The month, the anonymous day or a publishable key's units are used up.  |
 | `AccountSuspendedException`   | Unpaid usage must be paid first. See `helpUrl`.                         |
 | `RateLimitException`          | Too many requests in a short time.                                      |
@@ -326,7 +370,7 @@ made at the same time both reach the API.
 
 The cache belongs to the client, so keep one client and reuse it. It lives in the client's
 isolate: each isolate that makes its own client has its own cache. A request's text can be up to
-20,000 characters, so at the default size the cache holds a few tens of megabytes at most. Turn it off
+12,000 characters, so at the default size the cache holds a few tens of megabytes at most. Turn it off
 with `cache: null` (or `maxSize: 0`).
 
 ### A cache of your own: Redis, a database, the device's storage

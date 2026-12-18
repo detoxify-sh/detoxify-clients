@@ -25,10 +25,11 @@ import (
  */
 
 type conformanceFile struct {
-	APIKey        string            `json:"apiKey"`
-	UserAgent     string            `json:"userAgent"`
-	MaxTextLength int               `json:"maxTextLength"`
-	Cases         []conformanceCase `json:"cases"`
+	APIKey         string            `json:"apiKey"`
+	UserAgent      string            `json:"userAgent"`
+	MaxTextLength  int               `json:"maxTextLength"`
+	MaxTextLengths map[string]int    `json:"maxTextLengths"`
+	Cases          []conformanceCase `json:"cases"`
 }
 
 type conformanceCase struct {
@@ -46,7 +47,12 @@ type conformanceCase struct {
 		PublishableKey  *string  `json:"publishableKey"`
 		PublishableKeys []string `json:"publishableKeys"`
 		DeviceKey       bool     `json:"deviceKey"`
+		Model           string   `json:"model"`
 	} `json:"client"`
+	// Options of the one call.
+	Call struct {
+		Model string `json:"model"`
+	} `json:"call"`
 	Method string `json:"method"`
 	Params struct {
 		ExpiresIn      int      `json:"expiresIn"`
@@ -68,6 +74,7 @@ type conformanceCase struct {
 		Authorizations []string                   `json:"authorizations"`
 		DeviceProofs   *int                       `json:"deviceProofs"`
 		Segments       []int                      `json:"segments"`
+		Models         []*string                  `json:"models"`
 		Error          *expectedError             `json:"error"`
 		Attempts       *int                       `json:"attempts"`
 		Delays         []any                      `json:"delays"`
@@ -215,6 +222,14 @@ func TestConformance(t *testing.T) {
 	if MaxTextLength != file.MaxTextLength {
 		t.Errorf("MaxTextLength is %d, and the API's longest text %d", MaxTextLength, file.MaxTextLength)
 	}
+	if !reflect.DeepEqual(maxTextLengths, file.MaxTextLengths) {
+		t.Errorf("the models' longest texts are %v, and the API's %v", maxTextLengths, file.MaxTextLengths)
+	}
+	for model, limit := range file.MaxTextLengths {
+		if got := MaxTextLengthOf(model); got != limit {
+			t.Errorf("MaxTextLengthOf(%q) is %d, want %d", model, got, limit)
+		}
+	}
 
 	for _, entry := range file.Cases {
 		t.Run(entry.Name, func(t *testing.T) {
@@ -276,6 +291,13 @@ func TestConformance(t *testing.T) {
 				}
 				options = append(options, WithDeviceKey(deviceKey))
 			}
+			if entry.Client.Model != "" {
+				options = append(options, WithModel(entry.Client.Model))
+			}
+			var callOptions []AnalyzeOption
+			if entry.Call.Model != "" {
+				callOptions = append(callOptions, Model(entry.Call.Model))
+			}
 			text := entry.text()
 
 			// New returns no error: a setup the client refuses is the error of its first call.
@@ -283,10 +305,10 @@ func TestConformance(t *testing.T) {
 			var err error
 			switch entry.Method {
 			case "", "analyze":
-				got, err = New(options...).Analyze(context.Background(), text)
+				got, err = New(options...).Analyze(context.Background(), text, callOptions...)
 				wanted = entry.Expect.Result
 			case "analyzeSegments":
-				got, err = New(options...).AnalyzeSegments(context.Background(), text)
+				got, err = New(options...).AnalyzeSegments(context.Background(), text, callOptions...)
 				wanted = entry.Expect.Results
 			case "createPublishableKey":
 				var key *PublishableKey
@@ -378,11 +400,29 @@ func TestConformance(t *testing.T) {
 				return
 			}
 
+			// The model in force: the call's, else the client's, else none, and then none is sent.
+			model := entry.Call.Model
+			if model == "" {
+				model = entry.Client.Model
+			}
 			var sent []string
 			for i, request := range requests {
 				var body any
 				if err := json.Unmarshal([]byte(request.Body), &body); err != nil {
 					t.Errorf("request %d: body is not JSON: %q", i, request.Body)
+				}
+				// Each request's model is the one listed for it, null for none; with none
+				// listed, the model in force.
+				wantModel := model
+				if entry.Expect.Models != nil {
+					wantModel = ""
+					if i < len(entry.Expect.Models) {
+						wantModel = deref(entry.Expect.Models[i])
+					}
+				}
+				wantBody := map[string]any{}
+				if wantModel != "" {
+					wantBody["model"] = wantModel
 				}
 				// With segments listed, what each request's text must be is checked below.
 				wantText := text
@@ -401,9 +441,14 @@ func TestConformance(t *testing.T) {
 					t.Errorf("request %d: content-type %q", i, contentType)
 				case !userAgent.MatchString(agent):
 					t.Errorf("request %d: user-agent %q does not match %s", i, agent, file.UserAgent)
-				case !reflect.DeepEqual(body, map[string]any{"text": wantText}):
-					t.Errorf("request %d: body is not exactly {text} with the text expected", i)
 				}
+				if wantBody["text"] = wantText; !reflect.DeepEqual(body, wantBody) {
+					t.Errorf("request %d: body is not exactly %v, the text and the model expected",
+						i, keysOf(wantBody))
+				}
+			}
+			if want := entry.Expect.Models; want != nil && len(requests) != len(want) {
+				t.Errorf("%d requests, want %d: one for each model listed", len(requests), len(want))
 			}
 			if entry.Expect.Segments != nil {
 				lengths := []int{}
@@ -419,6 +464,15 @@ func TestConformance(t *testing.T) {
 			}
 		})
 	}
+}
+
+// keysOf names a body's fields, without the text, which may be very long.
+func keysOf(body map[string]any) []string {
+	keys := []string{"text"}
+	if _, named := body["model"]; named {
+		keys = append(keys, "model")
+	}
+	return keys
 }
 
 // checkDeviceProofs checks that every request carried a valid proof of its own, signed by

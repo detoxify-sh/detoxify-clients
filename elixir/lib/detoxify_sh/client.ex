@@ -27,6 +27,7 @@ defmodule DetoxifySh.Client do
     :cache_timeout,
     :on_cache_error,
     :split_long_texts,
+    :model,
     :api_key,
     :publishable_key,
     :sleep,
@@ -44,6 +45,7 @@ defmodule DetoxifySh.Client do
           on_cache_error:
             (term(), Cache.Store.operation() -> any()) | {module(), atom(), [term()]} | nil,
           split_long_texts: boolean(),
+          model: String.t() | nil,
           api_key: String.t() | nil,
           publishable_key: String.t() | (-> term()) | nil,
           sleep: (non_neg_integer() -> any()),
@@ -71,6 +73,9 @@ defmodule DetoxifySh.Client do
   @publishable_key_prefix "dtxp_"
 
   @create_options [:expires_in, :allowed_origins, :device_key, :max_units, :label]
+
+  # The model whose answer always has every score.
+  @original_model "original"
 
   @doc false
   @spec new(keyword()) :: t()
@@ -168,6 +173,8 @@ defmodule DetoxifySh.Client do
       raise ArgumentError, ":split_long_texts must be true or false"
     end
 
+    model = checked_model(setting(options, :model, nil))
+
     cache_timeout = setting(options, :cache_timeout, Cache.Store.default_timeout())
     on_cache_error = setting(options, :on_cache_error, nil)
 
@@ -193,6 +200,7 @@ defmodule DetoxifySh.Client do
       cache_timeout: cache_timeout,
       on_cache_error: on_cache_error,
       split_long_texts: split_long_texts,
+      model: model,
       # How to wait before a retry, given milliseconds. For tests; the default waits.
       sleep: Keyword.get(options, :sleep, &Process.sleep/1),
       req_options: Keyword.get(options, :req_options, [])
@@ -222,6 +230,15 @@ defmodule DetoxifySh.Client do
     raise ArgumentError,
           ":cache must be true, false, nil, the name of a DetoxifySh.Cache or a store " <>
             "({module, options}), got: " <> inspect(other)
+  end
+
+  # A model's name as given, or nil for none; anything else is a mistake in the call.
+  defp checked_model(nil), do: nil
+  defp checked_model(model) when is_binary(model) and model != "", do: model
+
+  defp checked_model(other) do
+    raise ArgumentError,
+          ":model must be the name of a model, such as \"textdetox\", got: #{inspect(other)}"
   end
 
   # A publishable key as given or fetched, or the reason it cannot be one. The reason never
@@ -266,14 +283,16 @@ defmodule DetoxifySh.Client do
   end
 
   @doc false
-  @spec analyze(t(), String.t()) :: {:ok, Result.t()} | {:error, term()}
-  def analyze(%__MODULE__{} = client, text) do
-    with {:ok, [%Result{} = first | others]} <- analyze_segments(client, text) do
-      # A text is as toxic as its worst part.
+  @spec analyze(t(), String.t(), keyword()) :: {:ok, Result.t()} | {:error, term()}
+  def analyze(%__MODULE__{} = client, text, options \\ []) do
+    with {:ok, [%Result{} = first | others]} <- analyze_segments(client, text, options) do
+      # A text is as toxic as its worst part. Only the scores the model has: one it does not
+      # return stays absent.
       scores =
         Enum.reduce(others, first.scores, fn other, highest ->
           Map.merge(highest, other.scores, fn
             :__struct__, module, _module -> module
+            _field, one, another when is_nil(one) or is_nil(another) -> one
             _field, one, another -> max(one, another)
           end)
         end)
@@ -283,19 +302,24 @@ defmodule DetoxifySh.Client do
   end
 
   @doc false
-  @spec analyze_segments(t(), String.t()) :: {:ok, [Result.t()]} | {:error, term()}
-  def analyze_segments(%__MODULE__{} = client, text) when is_binary(text) do
+  @spec analyze_segments(t(), String.t(), keyword()) :: {:ok, [Result.t()]} | {:error, term()}
+  def analyze_segments(client, text, options \\ [])
+
+  def analyze_segments(%__MODULE__{} = client, text, options) when is_binary(text) do
     unless String.valid?(text) do
       raise ArgumentError, "the text to analyze must be a UTF-8 string"
     end
 
-    segments = if client.split_long_texts, do: Segments.segments_of(text), else: [text]
+    # The call's model wins over the client's.
+    model = checked_model(Keyword.validate!(options, [:model])[:model]) || client.model
+    limit = Segments.max_text_length_of(model)
+    segments = if client.split_long_texts, do: Segments.segments_of(text, limit), else: [text]
 
     # One after another, stopping at the first error: a segment is charged when it is
     # served, so nothing is sent that a failure has already made useless.
     segments
     |> Enum.reduce_while([], fn segment, results ->
-      case analyze_one(client, segment) do
+      case analyze_one(client, segment, model) do
         {:ok, result} -> {:cont, [result | results]}
         {:error, error} -> {:halt, {:error, error}}
       end
@@ -306,13 +330,13 @@ defmodule DetoxifySh.Client do
     end
   end
 
-  def analyze_segments(%__MODULE__{}, text) do
+  def analyze_segments(%__MODULE__{}, text, _options) do
     raise ArgumentError, "the text to analyze must be a string, got: #{inspect(text)}"
   end
 
   # One request's worth of text: from the cache, or from the API with retries.
-  defp analyze_one(%__MODULE__{cache: {store, options}} = client, text) do
-    key = Cache.Store.key(client.base_url, text)
+  defp analyze_one(%__MODULE__{cache: {store, options}} = client, text, model) do
+    key = Cache.Store.key(client.base_url, text, model)
 
     with {:ok, value} <- store_call(client, :get, store, [key, options]),
          {:ok, result} <- result(decode(value)) do
@@ -320,8 +344,7 @@ defmodule DetoxifySh.Client do
     else
       # A miss, a failure, or something kept there that is not a result.
       _ ->
-        with {:ok, result} <-
-               call(client, "/v1/analyze", Jason.encode!(%{text: text}), &result/1) do
+        with {:ok, result} <- call(client, "/v1/analyze", body(text, model), &result/1) do
           # Waited for, up to the limit, so the result is kept by the time the caller has it.
           ttl = Cache.Store.ttl_seconds()
           store_call(client, :set, store, [key, Cache.Store.encode(result), ttl, options])
@@ -330,23 +353,28 @@ defmodule DetoxifySh.Client do
     end
   end
 
-  defp analyze_one(client, text) do
+  defp analyze_one(client, text, model) do
     # The default cache is shared by every client in the node, so a result is kept per API,
-    # not only per text: a client of one address never answers from another's results.
-    key = {client.base_url, text}
+    # not only per text: a client of one address never answers from another's results. One
+    # model's result is never another's, nor no model's: a key with a model is a tuple of
+    # another size, which no text can make.
+    key = if model, do: {client.base_url, model, text}, else: {client.base_url, text}
 
     case client.cache && Cache.get(client.cache, key) do
       {:ok, result} ->
         {:ok, result}
 
       _ ->
-        with {:ok, result} <-
-               call(client, "/v1/analyze", Jason.encode!(%{text: text}), &result/1) do
+        with {:ok, result} <- call(client, "/v1/analyze", body(text, model), &result/1) do
           if client.cache, do: Cache.put(client.cache, key, result)
           {:ok, result}
         end
     end
   end
+
+  # No model named is no `model` sent: the request it always was.
+  defp body(text, nil), do: Jason.encode!(%{text: text})
+  defp body(text, model), do: Jason.encode!(%{text: text, model: model})
 
   # One read or write of the store. Whatever goes wrong is reported and answers `:miss`.
   defp store_call(client, operation, store, arguments) do
@@ -538,15 +566,19 @@ defmodule DetoxifySh.Client do
 
   defp decode(_body), do: nil
 
+  # The default model must have its six scores. Any other must have `toxicity`. Either has
+  # whichever of the rest it sent as numbers.
   defp result(%{"model" => model, "scores" => %{} = scores}) when is_binary(model) do
-    values = for field <- Scores.fields(), do: {field, scores[Atom.to_string(field)]}
+    values =
+      for field <- Scores.fields(),
+          value = scores[Atom.to_string(field)],
+          is_number(value),
+          do: {field, value / 1}
 
-    if Enum.all?(values, fn {_field, value} -> is_number(value) end) do
-      {:ok,
-       %Result{
-         model: model,
-         scores: struct!(Scores, for({field, value} <- values, do: {field, value / 1}))
-       }}
+    needed = if model == @original_model, do: Scores.original_fields(), else: [:toxicity]
+
+    if Enum.all?(needed, &Keyword.has_key?(values, &1)) do
+      {:ok, %Result{model: model, scores: struct!(Scores, values)}}
     else
       :error
     end

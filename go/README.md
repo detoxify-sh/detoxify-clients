@@ -4,7 +4,7 @@ The Go client for the [Detoxify API](https://detoxify.sh): toxicity scores for a
 call. It needs Go 1.25 or later and has no dependencies beyond the standard library.
 
 ```sh
-go get detoxify.sh/go@v1.2.0
+go get detoxify.sh/go@v2.0.0
 ```
 
 ```go
@@ -21,7 +21,9 @@ if result.Scores.Toxicity > 0.8 {
 ```
 
 `Scores` has six probabilities from 0 to 1: `Toxicity`, `SevereToxicity`, `Obscene`, `Threat`,
-`Insult` and `IdentityAttack`. Your application chooses the thresholds.
+`Insult` and `IdentityAttack`. Your application chooses the thresholds. `Toxicity` is a `float64`
+and always there. The other five are `*float64`: the default model returns all of them, and
+another model may leave them `nil` (see Models).
 
 ## Configuration
 
@@ -29,6 +31,7 @@ if result.Scores.Toxicity > 0.8 {
 client := detoxify.New(
 	detoxify.WithMode(detoxify.ModeServer),          // the default, unless given a publishable key
 	detoxify.WithAPIKey("dtx_…"),                    // default: $DETOXIFY_API_KEY; "" calls without a key
+	detoxify.WithModel("textdetox"),                 // default: none, the API's default model; see Models
 	detoxify.WithBaseURL("https://api.detoxify.sh"), // the default
 	detoxify.WithTimeout(30*time.Second),            // per attempt
 	detoxify.WithMaxRetries(2),                      // 0 makes one attempt only
@@ -47,6 +50,49 @@ someone's device, use a publishable key instead: see the next section.
 A `Client` is safe for concurrent use: make one and share it. `Analyze` stops when its context is
 done, including during a wait before a retry, and then returns `ctx.Err()`. To bound a whole call,
 retries included, give it a context with a deadline.
+
+## Models
+
+With no model named, the API's default model (`original`) scores the text and returns all six
+scores. Name another for every call of a client, or for one call, which wins over the client's:
+
+```go
+client := detoxify.New(detoxify.WithModel("textdetox"))
+
+result, err := client.Analyze(ctx, "Ты замечательный человек")
+// Or for this call only, with a client that names none:
+result, err = other.Analyze(ctx, text, detoxify.Model("textdetox"))
+if err != nil {
+	return err
+}
+fmt.Println(result.Model, result.Scores.Toxicity)
+if insult := result.Scores.Insult; insult != nil {
+	fmt.Println(*insult) // only with a model that returns it
+}
+```
+
+`AnalyzeSegments` takes `detoxify.Model` the same way. `textdetox` reads many languages and
+returns only `Toxicity`: the other five scores are `nil`. It needs a paid plan, and without one
+the call returns a `*PermissionDeniedError` with the code `model_not_allowed` and a `HelpURL`. A
+request to it costs more units than one to the default model. Its longest text is 1,500
+characters (`detoxify.MaxTextLengthOf("textdetox")`), and the client splits a longer one: see
+Long texts.
+
+`unbiased` is English, like the default, and fairer to text that names an identity (a religion,
+a race, a sexuality). It returns the six scores and a seventh, `Scores.SexualExplicit`, which no
+other model has and which is `nil` from them. It needs no paid plan and costs the same units, and
+its longest text is 2,000 characters.
+
+`multilingual` returns the same seven scores for text in English, French, Spanish, Italian,
+Portuguese, Turkish or Russian. It needs no paid plan and costs the same units, and takes up
+to 12,000 characters in one request.
+
+`granite` is English and returns one score, `toxicity`, like `textdetox`. It is a small model
+and the quickest to answer. It needs no paid plan and costs the same units, and takes up to
+12,000 characters in one request.
+
+The name is sent as given, so a model newer than this client can be named; an empty name names
+none. The client's cache keeps each model's result for a text apart.
 
 ## In a browser or an app
 
@@ -157,13 +203,14 @@ how often it was refused.
 
 ## Long texts
 
-The API takes up to 20,000 characters in one request (`detoxify.MaxTextLength`). They are counted
+The API takes up to 12,000 characters in one request (`detoxify.MaxTextLength`), and fewer for
+some models: `detoxify.MaxTextLengthOf(model)` is a model's own limit. They are counted
 in UTF-16 code units, not as `len` counts a Go string's bytes: a character above U+FFFF (most
 emoji) counts 2 and every other character 1. A longer text is sent as several requests, one after
 another, each cut after a sentence where one ends in reach, otherwise after a word.
 
-- `Analyze(ctx, text)` returns one result: for each score, the highest among the segments. A text
-  is as toxic as its worst part.
+- `Analyze(ctx, text)` returns one result: for each score the model returns, the highest among the
+  segments. A text is as toxic as its worst part.
 - `AnalyzeSegments(ctx, text)` returns a slice with one result for each segment, in order. It is
   always a slice, of one result for a text that fits in one request.
 
@@ -200,7 +247,7 @@ Each kind of problem has its own type, with the same fields, matched with `error
 | -------------------------- | ----------------------------------------------------------------------- |
 | `*InvalidRequestError`     | The text is empty or too long (`invalid_request`, `payload_too_large`). |
 | `*AuthenticationError`     | The key was not accepted, or a publishable key has expired.             |
-| `*PermissionDeniedError`   | A publishable key used from an origin or device it is not locked to.    |
+| `*PermissionDeniedError`   | A publishable key used outside its locks, or a model the plan lacks.    |
 | `*QuotaExceededError`      | The month, the anonymous day or a publishable key's units are used up.  |
 | `*AccountSuspendedError`   | Unpaid usage must be paid first. See `HelpURL`.                         |
 | `*RateLimitError`          | Too many requests in a short time.                                      |
@@ -244,7 +291,7 @@ the default, six hours; a negative one keeps results until they are pushed out. 
 kept, and every call gets its own copy of a result.
 
 The cache belongs to the client, so keep one client and reuse it. A request's text can be up to
-20,000 characters, so at the default size the cache holds a few tens of megabytes at most. Turn it
+12,000 characters, so at the default size the cache holds a few tens of megabytes at most. Turn it
 off with `WithCache(nil)` (or a `MaxSize` of 0).
 
 ### A shared cache: Redis, PostgreSQL, MariaDB and others
@@ -294,7 +341,8 @@ time are never read; call `store.PurgeExpired(ctx)` from a scheduled job to dele
 What a store holds:
 
 - **The key is a hash, never the text**: `detoxify:v1:` and the SHA-256 of the API's address and
-  the text. The value is the scores as JSON.
+  the text; for a call that names a model, `detoxify:v3:` and the SHA-256 of the address, the
+  model and the text. The value is the scores as JSON.
 - **Every Detoxify client uses the same keys and values**, so services in different languages
   share one store.
 - **A result is kept six hours** from when it was fetched. `TTL` on either store changes that.

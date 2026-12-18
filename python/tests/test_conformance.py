@@ -65,6 +65,8 @@ def options(case: dict[str, Any], server_url: str, keys: Any) -> dict[str, Any]:
         chosen["split_long_texts"] = client["splitLongTexts"]
     if "mode" in client:
         chosen["mode"] = client["mode"]
+    if "model" in client:
+        chosen["model"] = client["model"]
     if keys is not None:
         chosen["publishable_key"] = keys
     elif "publishableKey" in client:
@@ -83,6 +85,12 @@ def mint_options(case: dict[str, Any]) -> dict[str, Any]:
     return {names[name]: value for name, value in case["params"].items()}
 
 
+def call_options(case: dict[str, Any]) -> dict[str, Any]:
+    """The options of the one call: its model, when the case names one."""
+    call = case.get("call", {})
+    return {"model": call["model"]} if "model" in call else {}
+
+
 def text_of(case: dict[str, Any]) -> str:
     """A case's text: its ``text``, then each of its ``repeat`` runs."""
     return case.get("text", "") + "".join(run["unit"] * run["times"] for run in case.get("repeat", []))
@@ -91,6 +99,12 @@ def text_of(case: dict[str, Any]) -> str:
 def units(text: str) -> int:
     """A text's length in UTF-16 code units."""
     return len(text.encode("utf-16-le")) // 2
+
+
+def shown_result(result: detoxify_sh.AnalyzeResult) -> dict[str, Any]:
+    # A score the model does not return is None here and absent in the cases.
+    scores = {name: score for name, score in dataclasses.asdict(result.scores).items() if score is not None}
+    return {"model": result.model, "scores": scores}
 
 
 def shown(result: Any) -> Any:
@@ -105,7 +119,7 @@ def shown(result: Any) -> Any:
             "maxUnits": result.max_units,
             "label": result.label,
         }
-    return [dataclasses.asdict(each) for each in result] if isinstance(result, list) else dataclasses.asdict(result)
+    return [shown_result(each) for each in result] if isinstance(result, list) else shown_result(result)
 
 
 def secrets_of(case: dict[str, Any]) -> list[str]:
@@ -164,6 +178,10 @@ def check(
     text = text_of(case)
     sent = [json.loads(request["body"]) for request in requests]
     minting = case.get("method") == "createPublishableKey"
+    # The model in force: the call's, else the client's, else none, and then none is sent.
+    model = case.get("call", {}).get("model", case["client"].get("model"))
+    if not minting:
+        assert [body.get("model") for body in sent] == expected.get("models", [model] * len(sent))
     for request, body in zip(requests, sent):
         assert request["method"] == "POST"
         assert request["path"] == ("/v1/publishable-keys" if minting else "/v1/analyze")
@@ -174,7 +192,7 @@ def check(
         if minting:
             assert body == expected.get("request", {}).get("body", {})
             continue
-        assert list(body) == ["text"]
+        assert sorted(body) == (["text"] if model is None else ["model", "text"])
         assert "segments" in expected or body["text"] == text
     if "segments" in expected:
         assert [units(body["text"]) for body in sent] == expected["segments"]
@@ -209,6 +227,7 @@ ALL = [
 
 def test_carries_the_apis_longest_text() -> None:
     assert detoxify_sh.MAX_TEXT_LENGTH == CASES["maxTextLength"]
+    assert dict(detoxify_sh.MAX_TEXT_LENGTHS) == CASES["maxTextLengths"]
 
 
 @pytest.mark.parametrize("prepared", ALL, indirect=True)
@@ -223,7 +242,7 @@ def test_sync(prepared: dict[str, Any], server_url: str) -> None:
                 if prepared.get("method") == "createPublishableKey":
                     return {"result": shown(client.create_publishable_key(**mint_options(prepared)))}
                 call = client.analyze_segments if prepared.get("method") == "analyzeSegments" else client.analyze
-                return {"result": shown(call(text_of(prepared)))}
+                return {"result": shown(call(text_of(prepared), **call_options(prepared)))}
         except detoxify_sh.DetoxifyError as error:
             return {"error": error}
 
@@ -246,7 +265,7 @@ def test_async(prepared: dict[str, Any], server_url: str) -> None:
                 if prepared.get("method") == "createPublishableKey":
                     return {"result": shown(await client.create_publishable_key(**mint_options(prepared)))}
                 call = client.analyze_segments if prepared.get("method") == "analyzeSegments" else client.analyze
-                return {"result": shown(await call(text_of(prepared)))}
+                return {"result": shown(await call(text_of(prepared), **call_options(prepared)))}
         except detoxify_sh.DetoxifyError as error:
             return {"error": error}
 

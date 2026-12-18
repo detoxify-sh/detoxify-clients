@@ -42,7 +42,8 @@ module DetoxifySh
   class AuthenticationError < DetoxifyError; end
 
   # The key is genuine and may not be used this way (`key_not_allowed`): a publishable key
-  # from an origin or device it is not locked to, or used for anything but analyzing.
+  # from an origin or device it is not locked to, or used for anything but analyzing. Or the
+  # account's plan does not include the model named (`model_not_allowed`): see `help_url`.
   class PermissionDeniedError < DetoxifyError; end
 
   # The allowance is used up: the free plan's month, the day's calls without a key, or the
@@ -67,6 +68,7 @@ module DetoxifySh
     "unauthorized" => AuthenticationError,
     "publishable_key_expired" => AuthenticationError,
     "key_not_allowed" => PermissionDeniedError,
+    "model_not_allowed" => PermissionDeniedError,
     "publishable_key_exhausted" => QuotaExceededError,
     "quota_exceeded" => QuotaExceededError,
     "anonymous_quota_exceeded" => QuotaExceededError,

@@ -1,4 +1,5 @@
 using System;
+using System.Globalization;
 
 namespace DetoxifySh
 {
@@ -45,8 +46,13 @@ namespace DetoxifySh
         /// <summary>Forgets every result kept in memory. A store's are left alone.</summary>
         public void Clear() => _entries?.Clear();
 
-        internal AnalyzeResult? Get(string text) => _entries?.Get(text);
+        internal AnalyzeResult? Get(string text, string? model) => _entries?.Get(KeyOf(text, model));
 
-        internal void Set(string text, AnalyzeResult result) => _entries?.Set(text, result);
+        internal void Set(string text, string? model, AnalyzeResult result) => _entries?.Set(KeyOf(text, model), result);
+
+        // One model's result for a text is never another's, nor no model's. The model's length
+        // comes first so that no text can be mistaken for a model and a text.
+        private static string KeyOf(string text, string? model) =>
+            model is null ? "-" + text : model.Length.ToString(CultureInfo.InvariantCulture) + ":" + model + text;
     }
 }

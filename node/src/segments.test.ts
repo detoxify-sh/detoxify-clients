@@ -57,7 +57,7 @@ describe("a long text", () => {
     insult,
     identity_attack: 0.1,
   });
-  const long = `${"First part. ".repeat(1_500)}${"Second part. ".repeat(1_000)}`;
+  const long = `${"First part. ".repeat(900)}${"Second part. ".repeat(600)}`;
 
   function clientWith(answers: ReturnType<typeof scores>[], options = {}) {
     const sent: string[] = [];

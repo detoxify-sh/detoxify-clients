@@ -130,12 +130,18 @@ actor ResultCache {
     // Keyed by the text's UTF-8 bytes, not the String: Swift compares strings by canonical
     // equivalence, so "é" and "e\u{301}" are equal Strings, but they are different texts to
     // the API and may score differently.
-    func result(for text: String) -> AnalyzeResult? {
-        lru.value(for: Data(text.utf8), now: now())
+    func result(for text: String, model: String?) -> AnalyzeResult? {
+        lru.value(for: Self.key(text, model), now: now())
     }
 
-    func store(_ result: AnalyzeResult, for text: String) {
-        lru.set(result, for: Data(text.utf8), now: now())
+    func store(_ result: AnalyzeResult, for text: String, model: String?) {
+        lru.set(result, for: Self.key(text, model), now: now())
+    }
+
+    /// One model's result for a text is never another's, nor no model's. The model's length
+    /// comes first so that no text can be mistaken for a model and a text.
+    static func key(_ text: String, _ model: String?) -> Data {
+        Data((model.map { "\($0.utf8.count):\($0)" } ?? "-").utf8) + Data(text.utf8)
     }
 
     var count: Int { lru.count }

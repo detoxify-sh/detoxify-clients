@@ -56,6 +56,7 @@ class TestStore < Minitest::Test
 
   def test_the_constants_are_the_shared_ones
     assert_equal CACHE["keyPrefix"], DetoxifySh::Store::KEY_PREFIX
+    assert_equal CACHE["modelKeyPrefix"], DetoxifySh::Store::MODEL_KEY_PREFIX
     assert_equal CACHE["ttlSeconds"], DetoxifySh::Store::DEFAULT_TTL_SECONDS
     assert_equal CACHE["ttlSeconds"], DetoxifySh::LRUCache::DEFAULT_MAX_AGE
     assert_in_delta CACHE["timeoutMs"] / 1000.0, DetoxifySh::Store::DEFAULT_TIMEOUT
@@ -79,6 +80,15 @@ class TestStore < Minitest::Test
     assert_equal example["key"], DetoxifySh::Store.key(example["baseUrl"], example["text"].encode(Encoding::UTF_16LE))
   end
 
+  def test_makes_the_shared_keys_of_a_request_that_names_a_model
+    refute_empty CACHE["modelKeys"]
+    CACHE["modelKeys"].each do |example|
+      given = example.values_at("baseUrl", "text", "model")
+      assert_equal example["key"], DetoxifySh::Store.key(*given), example["text"]
+      assert_equal example["key"], DetoxifySh::Store.key("#{given[0]}/", given[1].encode(Encoding::UTF_16LE), given[2])
+    end
+  end
+
   def test_reads_the_shared_values
     CACHE["values"].each do |example|
       assert_equal result_of(example["result"]), DetoxifySh::Store.decode(example["value"])
@@ -94,6 +104,48 @@ class TestStore < Minitest::Test
     value = DetoxifySh::Store.encode(RESULT)
     assert_equal CACHE["values"].first["value"], value
     assert_equal RESULT, DetoxifySh::Store.decode(value)
+  end
+
+  def test_writes_only_the_scores_a_result_has_in_the_apis_order
+    one = DetoxifySh::AnalyzeResult.new(model: "textdetox", scores: DetoxifySh::Scores.new(toxicity: 0.9))
+    some = DetoxifySh::AnalyzeResult.new(model: "a-later-model", scores: DetoxifySh::Scores.new(insult: 0.7, toxicity: 0.9))
+
+    assert_equal '{"model":"textdetox","scores":{"toxicity":0.9}}', DetoxifySh::Store.encode(one)
+    assert_includes CACHE["values"].map { |example| example["value"] }, DetoxifySh::Store.encode(one)
+    assert_equal '{"model":"a-later-model","scores":{"toxicity":0.9,"insult":0.7}}', DetoxifySh::Store.encode(some)
+    CACHE["values"].each do |example|
+      result = result_of(example["result"])
+      assert_equal result, DetoxifySh::Store.decode(DetoxifySh::Store.encode(result))
+    end
+  end
+
+  def test_keeps_a_named_models_results_under_keys_of_their_own_and_no_models_where_they_were
+    store = MemoryStore.new
+    one = DetoxifySh::AnalyzeResult.new(model: "textdetox", scores: DetoxifySh::Scores.new(toxicity: 0.9))
+    client = DetoxifySh::Client.new(api_key: nil, cache: store, base_url: "https://api.example.test")
+    bodies = []
+    client.define_singleton_method(:attempt) do |_path, body, _key, _read|
+      bodies << JSON.parse(body)
+      bodies.last["model"] == "textdetox" ? one : RESULT
+    end
+
+    # Each twice: the second is answered by the store, one entry each.
+    2.times do
+      assert_equal RESULT, client.analyze("hello")
+      assert_equal one, client.analyze("hello", model: "textdetox")
+    end
+
+    assert_equal [{ "text" => "hello" }, { "text" => "hello", "model" => "textdetox" }], bodies
+    assert_equal(
+      {
+        DetoxifySh::Store.key("https://api.example.test", "hello") => DetoxifySh::Store.encode(RESULT),
+        DetoxifySh::Store.key("https://api.example.test", "hello", "textdetox") =>
+          '{"model":"textdetox","scores":{"toxicity":0.9}}'
+      },
+      store.entries
+    )
+    assert_equal CACHE.values_at("keyPrefix", "modelKeyPrefix"), store.entries.keys.map { |key| key[0, 12] }
+    assert_includes CACHE["modelKeys"].map { |example| example["key"] }, store.entries.keys.last
   end
 
   def test_a_client_given_a_store_keeps_results_there_and_not_in_memory

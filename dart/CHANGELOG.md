@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.1.1
+
+- Released with every other client at one version, 2.1.1.
+
 ## 2.1.0
 
 - Asynchronous calls, for a server with a paid plan: `submit` hands a text over and returns

@@ -9,7 +9,7 @@
 
 set -u
 
-VERSION="2.1.0"
+VERSION="2.1.1"
 PROGRAM="detoxify.sh"
 
 DEFAULT_BASE_URL="https://api.detoxify.sh"

@@ -9,7 +9,7 @@ Add it to your `Package.swift`:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/detoxify-sh/detoxify-clients", from: "2.1.0"),
+    .package(url: "https://github.com/detoxify-sh/detoxify-clients", from: "2.1.1"),
 ],
 targets: [
     .target(name: "App", dependencies: [

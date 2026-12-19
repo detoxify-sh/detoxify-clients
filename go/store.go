@@ -66,7 +66,7 @@ func WithCacheErrorHandler(handler func(operation CacheOperation, err error)) Op
 // CacheKey is the key a result is kept under: a hash of the address, the model and the
 // text, never the text itself, so a store holds nothing a person wrote. It is the same in
 // every Detoxify client, so clients in different languages share one store. No model ("")
-// is the default model ("original"): the two are one request to the API, and have one key.
+// is the default model ("detoxify"): the two are one request to the API, and have one key.
 func CacheKey(baseURL, model, text string) string {
 	sum := sha256.Sum256([]byte(
 		strings.TrimRight(baseURL, "/") + "\n" + modelOrDefault(model) + "\n" + text))

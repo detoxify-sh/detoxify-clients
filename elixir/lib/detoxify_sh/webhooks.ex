@@ -51,7 +51,7 @@ defmodule DetoxifySh.Webhooks do
   ]
 
   # The model that scores a request naming none.
-  @original_model "original"
+  @default_model "detoxify"
 
   @typedoc """
   A request's headers: a list of `{name, value}`, as `Plug.Conn`'s `req_headers` is, or a map
@@ -67,7 +67,7 @@ defmodule DetoxifySh.Webhooks do
   delivery is about without keeping the ids you were given.
 
   It is the SHA-256, in hex, of the model's name, a zero byte and the text as the API cleans
-  it. No model named is the default model (`"original"`).
+  it. No model named is the default model (`"detoxify"`).
   """
   @spec result_id(String.t(), String.t() | nil) :: String.t()
   def result_id(text, model \\ nil)
@@ -77,7 +77,7 @@ defmodule DetoxifySh.Webhooks do
       raise ArgumentError, "the text must be a UTF-8 string"
     end
 
-    data = [model || @original_model, 0, cleaned(text, "", false)]
+    data = [model || @default_model, 0, cleaned(text, "", false)]
     Base.encode16(:crypto.hash(:sha256, data), case: :lower)
   end
 

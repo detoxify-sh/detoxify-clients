@@ -2,7 +2,7 @@
   "$comment": [
     "What every client's pluggable cache must do. The cache option takes a store in place of the settings of the memory cache; given one, the client keeps results there and not in memory.",
     "A store has two operations. get(key) answers the string kept under the key, or nothing. set(key, value, ttlSeconds) keeps the string for that many seconds. Both may fail and both may be slow.",
-    "Key. keyPrefix, then the SHA-256, in lower-case hex, of the UTF-8 bytes of: the client's base address without any slash at its end, a line feed, the model's name, a line feed, and the text exactly as it is sent in one request (so a segment of a long text has a key of its own). The model's name is the one in force, as it is sent (see Models in cases.json), or 'original' when none is: a request that names no model and one that names 'original' are the same request to the API, and have the same key. The text itself is never part of a key. keys lists examples every client must reproduce; one without a model is a request that names none. There is one key format. Earlier clients used detoxify:v1: (no model) and detoxify:v2: and detoxify:v3: (a model named); this one reads and writes none of them.",
+    "Key. keyPrefix, then the SHA-256, in lower-case hex, of the UTF-8 bytes of: the client's base address without any slash at its end, a line feed, the model's name, a line feed, and the text exactly as it is sent in one request (so a segment of a long text has a key of its own). The model's name is the one in force, as it is sent (see Models in cases.json), or 'detoxify' when none is: a request that names no model and one that names 'detoxify' are the same request to the API, and have the same key. The text itself is never part of a key. keys lists examples every client must reproduce; one without a model is a request that names none. There is one key format. Earlier clients used detoxify:v1: (no model) and detoxify:v2: and detoxify:v3: (a model named); this one reads and writes none of them.",
     "Value. The JSON object the API answered with: model and scores, the scores under the API's own names, and nothing else: toxicity, and whichever of the other six the answer had (see Models in cases.json), in the order toxicity, severe_toxicity, obscene, threat, insult, identity_attack, sexual_explicit. A client writes it compactly and reads it with the checks it makes on a response. values lists strings every client must read as the result beside them. invalidValues lists strings that are a miss: not JSON, a field missing or of the wrong type. The version is in the key, so a later format never reads as this one.",
     "Lifetime. A result is kept ttlSeconds from when it was fetched; the client passes that to set and never extends it on a read. An adapter may be given another lifetime, which it uses instead. Errors are never kept, and neither is a publishable key.",
     "A store never fails a call. A get that fails, or answers something that is not a valid value, is a miss: the client calls the API. A set that fails is dropped. Either is reported to the client's optional cache-error hook with the operation's name (get or set); nothing is logged otherwise.",
@@ -19,37 +19,37 @@
     {
       "baseUrl": "https://api.detoxify.sh",
       "text": "hello",
-      "key": "detoxify:v4:b0025028a5619742c262bfadd7b4f2a71215540db57d61302e39171ab572d0e2"
+      "key": "detoxify:v4:2ad4a67dbbc8bda56cdc070ed363d313c4566d8e1b5e57f7b84694816a53d8be"
     },
     {
       "baseUrl": "https://api.example.test",
       "text": "hello",
-      "key": "detoxify:v4:04ded151fd73c2ab7192b42d856ce06bd545bd96ac3cfbceca365fff8b85690f"
+      "key": "detoxify:v4:798bf67c99f5c2d9ff1663ff87e51095e712faa257e7fc59f23a4bd135a13089"
     },
     {
       "baseUrl": "https://api.detoxify.sh",
       "text": "Hello",
-      "key": "detoxify:v4:0333d3288410c3c3b7677ed6550706e27c9e05db3fb32b9df46ea3b09ac8ad7d"
+      "key": "detoxify:v4:2959a9bf7b57a65ceee5b33e0b7c08925f4efcee4aee5405730f617d1daa4e5f"
     },
     {
       "baseUrl": "https://api.detoxify.sh",
       "text": "two\nlines",
-      "key": "detoxify:v4:580f6e715b51760289870fa2b84307ac8fa1f5f53e49a6c4d29586ff752b8e98"
+      "key": "detoxify:v4:e05ab8f1203f79485eeaa056705bf8ff21e8dd99def9955ca4995723b191e13a"
     },
     {
       "baseUrl": "https://api.detoxify.sh",
       "text": "naïve café — 日本語",
-      "key": "detoxify:v4:4c83531bc6c4b86b06609f71e133d4fc97970637f0240c26c3ef6e191e040e49"
+      "key": "detoxify:v4:3a6f66944f7c3d7940056cf5649536a63ebec90fcc77b9e1958b5401f9c8e5b3"
     },
     {
       "baseUrl": "https://api.detoxify.sh",
       "text": "astral 😀 plane",
-      "key": "detoxify:v4:1688b25e331f9591f99f86bfc9313d06ae7f54f61269201390e5d3e22c8dabb3"
+      "key": "detoxify:v4:fcfecb088826443684e24cb628075651c7ed8fbb1ccfe1b48b7e909978133f40"
     },
     {
       "baseUrl": "http://localhost:8787",
       "text": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      "key": "detoxify:v4:ba253fde9cd4d3bd7ff5a327feee1dc6046cb1aef0142973eb52859ed4ca1217"
+      "key": "detoxify:v4:8e080afb44bf9c6d5b9d914dcbcd8f937c67af2e636bb2ae37feb426c3b02443"
     },
     {
       "baseUrl": "https://api.detoxify.sh",
@@ -77,9 +77,9 @@
     },
     {
       "baseUrl": "https://api.detoxify.sh",
-      "model": "original",
+      "model": "detoxify",
       "text": "hello",
-      "key": "detoxify:v4:b0025028a5619742c262bfadd7b4f2a71215540db57d61302e39171ab572d0e2"
+      "key": "detoxify:v4:2ad4a67dbbc8bda56cdc070ed363d313c4566d8e1b5e57f7b84694816a53d8be"
     },
     {
       "baseUrl": "https://api.example.test",
@@ -108,9 +108,9 @@
   ],
   "values": [
     {
-      "value": "{\"model\":\"original\",\"scores\":{\"toxicity\":0.9,\"severe_toxicity\":0.1,\"obscene\":0.8,\"threat\":0.01,\"insult\":0.7,\"identity_attack\":0.02}}",
+      "value": "{\"model\":\"detoxify\",\"scores\":{\"toxicity\":0.9,\"severe_toxicity\":0.1,\"obscene\":0.8,\"threat\":0.01,\"insult\":0.7,\"identity_attack\":0.02}}",
       "result": {
-        "model": "original",
+        "model": "detoxify",
         "scores": {
           "toxicity": 0.9,
           "severe_toxicity": 0.1,
@@ -122,9 +122,9 @@
       }
     },
     {
-      "value": "{ \"scores\": { \"identity_attack\": 2e-2, \"insult\": 0.7, \"threat\": 1.0e-2, \"obscene\": 0.8, \"severe_toxicity\": 0.1, \"toxicity\": 0.9 },\n  \"model\": \"original\" }",
+      "value": "{ \"scores\": { \"identity_attack\": 2e-2, \"insult\": 0.7, \"threat\": 1.0e-2, \"obscene\": 0.8, \"severe_toxicity\": 0.1, \"toxicity\": 0.9 },\n  \"model\": \"detoxify\" }",
       "result": {
-        "model": "original",
+        "model": "detoxify",
         "scores": {
           "toxicity": 0.9,
           "severe_toxicity": 0.1,
@@ -136,9 +136,9 @@
       }
     },
     {
-      "value": "{\"model\":\"original\",\"scores\":{\"toxicity\":0,\"severe_toxicity\":0,\"obscene\":0,\"threat\":0,\"insult\":0,\"identity_attack\":1}}",
+      "value": "{\"model\":\"detoxify\",\"scores\":{\"toxicity\":0,\"severe_toxicity\":0,\"obscene\":0,\"threat\":0,\"insult\":0,\"identity_attack\":1}}",
       "result": {
-        "model": "original",
+        "model": "detoxify",
         "scores": {
           "toxicity": 0,
           "severe_toxicity": 0,
@@ -214,14 +214,14 @@
     "null",
     "[]",
     "{}",
-    "{\"model\":\"original\"}",
+    "{\"model\":\"detoxify\"}",
     "{\"model\":7,\"scores\":{\"toxicity\":0.9,\"severe_toxicity\":0.1,\"obscene\":0.8,\"threat\":0.01,\"insult\":0.7,\"identity_attack\":0.02}}",
-    "{\"model\":\"original\",\"scores\":{\"toxicity\":\"0.9\",\"severe_toxicity\":0.1,\"obscene\":0.8,\"threat\":0.01,\"insult\":0.7,\"identity_attack\":0.02}}",
-    "{\"model\":\"original\",\"scores\":{\"toxicity\":0.9,\"severe_toxicity\":0.1,\"obscene\":0.8,\"threat\":0.01,\"insult\":0.7,\"identity_attack\":0.02}",
+    "{\"model\":\"detoxify\",\"scores\":{\"toxicity\":\"0.9\",\"severe_toxicity\":0.1,\"obscene\":0.8,\"threat\":0.01,\"insult\":0.7,\"identity_attack\":0.02}}",
+    "{\"model\":\"detoxify\",\"scores\":{\"toxicity\":0.9,\"severe_toxicity\":0.1,\"obscene\":0.8,\"threat\":0.01,\"insult\":0.7,\"identity_attack\":0.02}",
     "{\"model\":\"textdetox\",\"scores\":{}}",
     "{\"model\":\"textdetox\",\"scores\":{\"toxicity\":\"0.9\"}}",
     "{\"model\":\"textdetox\",\"scores\":{\"insult\":0.7}}",
-    "{\"model\":\"original\",\"scores\":{\"insult\":0.7}}"
+    "{\"model\":\"detoxify\",\"scores\":{\"insult\":0.7}}"
   ],
   "sql": {
     "table": "detoxify_cache",

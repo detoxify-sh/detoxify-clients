@@ -10,7 +10,7 @@ import 'package:test/test.dart';
 import 'device_keys.dart';
 
 const _okBody = {
-  'model': 'original',
+  'model': 'detoxify',
   'scores': {
     'toxicity': 0.1,
     'severe_toxicity': 0.1,
@@ -441,7 +441,7 @@ void main() {
         () => (
               status: 200,
               body: {
-                'model': 'original',
+                'model': 'detoxify',
                 'scores': {
                   'toxicity': 1,
                   'severe_toxicity': 0,
@@ -465,7 +465,7 @@ void main() {
         () async {
       _Response original(Map<String, Object?> scores) => (
             status: 200,
-            body: {'model': 'original', 'scores': scores},
+            body: {'model': 'detoxify', 'scores': scores},
             headers: const {},
           );
       final api = await _Api.start([
@@ -477,7 +477,7 @@ void main() {
       expect(
           await client.analyze('hi'),
           const AnalyzeResult(
-              model: 'original', scores: Scores(toxicity: 0.4)));
+              model: 'detoxify', scores: Scores(toxicity: 0.4)));
       await expectLater(
           client.analyze('hi'),
           throwsA(isA<DetoxifyException>()
@@ -558,7 +558,7 @@ void main() {
       expect((result.toJson()['scores']! as Map).keys.last, 'sexual_explicit');
       // The default model is not asked for it.
       expect(
-          (await client.analyze('hi', model: 'original')).scores.sexualExplicit,
+          (await client.analyze('hi', model: 'detoxify')).scores.sexualExplicit,
           isNull);
     });
 
@@ -1075,10 +1075,10 @@ void main() {
       final client = _client(api);
 
       for (var round = 0; round < 2; round++) {
-        expect((await client.analyze('hi')).model, 'original');
+        expect((await client.analyze('hi')).model, 'detoxify');
         expect((await client.analyze('hi', model: 'textdetox')).scores,
             const Scores(toxicity: 0.9));
-        expect((await client.analyze('hi', model: 'original')).scores.toJson(),
+        expect((await client.analyze('hi', model: 'detoxify')).scores.toJson(),
             hasLength(6));
       }
       // A text that looks like a model and a text is still only a text.

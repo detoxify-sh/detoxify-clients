@@ -9,7 +9,7 @@ namespace DetoxifySh.Tests;
 public sealed class AsyncCallTests
 {
     private const string Ok =
-        "{\"model\":\"original\",\"scores\":{\"toxicity\":0.1,\"severe_toxicity\":0.1,\"obscene\":0.1,"
+        "{\"model\":\"detoxify\",\"scores\":{\"toxicity\":0.1,\"severe_toxicity\":0.1,\"obscene\":0.1,"
         + "\"threat\":0.1,\"insult\":0.1,\"identity_attack\":0.1}}";
 
     private const string Pending = "{\"id\":\"abc\",\"status\":\"pending\"}";

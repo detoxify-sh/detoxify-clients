@@ -131,7 +131,7 @@ class Detoxify {
   /// - [model]: the model to score with, for every call that does not name one itself:
   ///   `textdetox`, say, which reads many languages, returns only `toxicity`, needs a paid
   ///   plan and costs more units. Left out, none is named, which is the API's default model
-  ///   (`original`).
+  ///   (`detoxify`).
   /// - [baseUrl]: defaults to https://api.detoxify.sh.
   /// - [timeout]: how long one attempt may take.
   /// - [maxRetries]: how many times to retry a call that may succeed if retried.

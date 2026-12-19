@@ -33,7 +33,7 @@ class SegmentsTest {
   }
 
   private static AnalyzeResult result(double toxicity, double insult) {
-    return new AnalyzeResult("original", scores(toxicity, insult));
+    return new AnalyzeResult("detoxify", scores(toxicity, insult));
   }
 
   @BeforeEach
@@ -46,7 +46,7 @@ class SegmentsTest {
           sent.add((String) ((Map<?, ?>) Json.parse(body)).get("text"));
           Scores scores = answers.get(Math.min(sent.size(), answers.size()) - 1);
           byte[] answer =
-              ("{\"model\":\"original\",\"scores\":{\"toxicity\":"
+              ("{\"model\":\"detoxify\",\"scores\":{\"toxicity\":"
                       + scores.getToxicity()
                       + ",\"severe_toxicity\":0.1,\"obscene\":0.1,\"threat\":0.1,\"insult\":"
                       + scores.getInsult()
@@ -160,7 +160,7 @@ class SegmentsTest {
 
     assertEquals(1_500, Detoxify.maxTextLengthOf("textdetox"));
     assertEquals(2_000, Detoxify.maxTextLengthOf("unbiased"));
-    assertEquals(Detoxify.MAX_TEXT_LENGTH, Detoxify.maxTextLengthOf("original"));
+    assertEquals(Detoxify.MAX_TEXT_LENGTH, Detoxify.maxTextLengthOf("detoxify"));
     assertEquals(Detoxify.MAX_TEXT_LENGTH, Detoxify.maxTextLengthOf("a-later-model"));
     assertEquals(Detoxify.MAX_TEXT_LENGTH, Detoxify.maxTextLengthOf(null));
 

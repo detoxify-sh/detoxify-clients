@@ -10,7 +10,7 @@ defmodule DetoxifySh.Segments do
 
   # A model that costs more to run takes less at once.
   @max_text_lengths %{
-    "original" => @max_text_length,
+    "detoxify" => @max_text_length,
     "unbiased" => 2_000,
     "multilingual" => 12_000,
     "textdetox" => 1_500,

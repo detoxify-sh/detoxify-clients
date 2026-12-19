@@ -9,7 +9,7 @@ Add it to your `Package.swift`:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/detoxify-sh/detoxify-clients", from: "2.1.1"),
+    .package(url: "https://github.com/detoxify-sh/detoxify-clients", from: "2.1.2"),
 ],
 targets: [
     .target(name: "App", dependencies: [
@@ -229,7 +229,7 @@ then throws `CancellationError`.
 ## Models
 
 The API has more than one model. Left to itself the client names none and the API uses its
-default, `original`, which returns six scores. Name another for every call
+default, `detoxify`, which returns six scores. Name another for every call
 the client makes, or for one call, which wins over the client's:
 
 ```swift
@@ -237,7 +237,7 @@ let detoxify = DetoxifyClient(model: "textdetox")
 let result = try await detoxify.analyze("Ты замечательный человек")
 
 // Or for this call only, with any client:
-let other = try await detoxify.analyze(comment, model: "original")
+let other = try await detoxify.analyze(comment, model: "detoxify")
 ```
 
 `textdetox` reads many languages and returns only `toxicity`. In `Scores`, `toxicity` is a
@@ -548,7 +548,7 @@ What a store holds:
 
 - **The key is a hash, never the text**: `detoxify:v4:` and the SHA-256 of the API's address,
   the model's name and the text (`DetoxifyClient.cacheKey(baseURL:text:model:)`). A call that
-  names no model has the key of one that names `original`. The value is the scores as JSON.
+  names no model has the key of one that names `detoxify`. The value is the scores as JSON.
   A publishable key or an API key is never kept.
 - **Every Detoxify client uses the same keys and values**, so services in different languages
   share one store.

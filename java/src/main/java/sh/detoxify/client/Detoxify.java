@@ -73,7 +73,7 @@ import java.util.function.Supplier;
  */
 public final class Detoxify {
   /** This library's version, sent in its User-Agent: the one in the repository's VERSION. */
-  public static final String VERSION = "2.1.1";
+  public static final String VERSION = "2.1.2";
 
   public static final String DEFAULT_BASE_URL = "https://api.detoxify.sh";
 
@@ -89,7 +89,7 @@ public final class Detoxify {
   private static Map<String, Integer> maxTextLengths() {
     Map<String, Integer> lengths = new TreeMap<>();
 
-    lengths.put("original", MAX_TEXT_LENGTH);
+    lengths.put("detoxify", MAX_TEXT_LENGTH);
     lengths.put("unbiased", 2_000);
     lengths.put("multilingual", 12_000);
     lengths.put("textdetox", 1_500);
@@ -116,7 +116,7 @@ public final class Detoxify {
   }
 
   /** The model the API scores with when a request names none, so the two are one to a cache. */
-  static final String DEFAULT_MODEL = "original";
+  static final String DEFAULT_MODEL = "detoxify";
 
   /** Codes that may succeed if the same call is made again. */
   private static final Set<String> RETRIED_CODES =
@@ -1485,7 +1485,7 @@ public final class Detoxify {
      * The model to score with, for every call that does not name one itself ({@link
      * AnalyzeOptions#model(String)}): {@code textdetox}, say, which reads many languages,
      * returns only {@code toxicity}, needs a paid plan and costs more units. Default: none,
-     * which is the API's default model ({@code original}).
+     * which is the API's default model ({@code detoxify}).
      */
     public Builder model(String model) {
       this.model = model;

@@ -8,7 +8,7 @@ module DetoxifySh
 
   # The longest text each model takes. A model that costs more to run takes less at once.
   MAX_TEXT_LENGTHS = {
-    "original" => MAX_TEXT_LENGTH,
+    "detoxify" => MAX_TEXT_LENGTH,
     "unbiased" => 2_000,
     "multilingual" => 12_000,
     "textdetox" => 1_500,

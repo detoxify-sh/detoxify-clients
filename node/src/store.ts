@@ -21,7 +21,7 @@ export type CacheOperation = "get" | "set";
 
 export const CACHE_KEY_PREFIX = "detoxify:v4:";
 /** The model a request that names none is scored by. */
-export const DEFAULT_MODEL = "original";
+export const DEFAULT_MODEL = "detoxify";
 export const DEFAULT_CACHE_TTL_SECONDS = 6 * 60 * 60;
 export const DEFAULT_CACHE_TIMEOUT_MS = 250;
 

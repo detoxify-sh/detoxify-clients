@@ -56,14 +56,14 @@ publishable key instead: see the next section.
 
 ## Models
 
-The API scores with its default model, `original`, unless a request names another. Name one for
+The API scores with its default model, `detoxify`, unless a request names another. Name one for
 every call of a client, or for one call, which wins over the client's:
 
 ```python
 detoxify = Detoxify(model="textdetox")
 result = detoxify.analyze("Ты замечательный человек")
 
-detoxify.analyze(text, model="original")  # this call only
+detoxify.analyze(text, model="detoxify")  # this call only
 ```
 
 `analyze_segments` takes `model` too, and so do both methods of `AsyncDetoxify`.
@@ -79,12 +79,12 @@ detoxify.analyze(text, model="original")  # this call only
       ...
   ```
 
-  `original` returns all six.
+  `detoxify` returns all six.
 
 - **It needs a paid plan and costs more units for each request.** Without one
   the call raises a `PermissionDeniedError` with the code `model_not_allowed`; its
   `help_url` is where to subscribe.
-- **Its longest text is 1,500 characters**, where `original` takes 12,000. The client splits a
+- **Its longest text is 1,500 characters**, where `detoxify` takes 12,000. The client splits a
   longer one, as [Long texts](#long-texts) describes; `MAX_TEXT_LENGTHS` has each model's limit.
 
 `unbiased` is English, like the default, and fairer to text that names an identity (a
@@ -427,7 +427,7 @@ job to delete them.
 What a store holds:
 
 - **The key is a hash, never the text**: `detoxify:v4:` and the SHA-256 of the API's address,
-  the model and the text. A request that names no model and one that names `original` share
+  the model and the text. A request that names no model and one that names `detoxify` share
   a key. The value is the scores as JSON.
 - **Every Detoxify client uses the same keys and values**, so services in different languages
   share one store.

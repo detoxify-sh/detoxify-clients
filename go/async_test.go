@@ -134,7 +134,7 @@ func TestACompletedAndAFailedResultAreBothReturned(t *testing.T) {
 
 	completed, err := client.GetResult(context.Background(), "abc")
 	want := AsyncResult{ID: "abc", Status: StatusCompleted, Result: &AnalyzeResult{
-		Model: "original", Scores: allScores(0.9, 0.1, 0.2, 0.3, 0.4, 0.5),
+		Model: "detoxify", Scores: allScores(0.9, 0.1, 0.2, 0.3, 0.4, 0.5),
 	}}
 	if err != nil || !reflect.DeepEqual(completed, want) {
 		t.Errorf("%+v (error %v), want %+v", completed, err, want)

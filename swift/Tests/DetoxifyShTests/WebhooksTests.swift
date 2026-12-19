@@ -73,7 +73,7 @@ private func json(_ event: WebhookEvent) throws -> JSON {
     func namesAResultAsTheVectorsDo(_ vector: WebhooksFile.ResultID) {
         #expect(DetoxifyClient.resultID(for: vector.text, model: vector.model) == vector.id)
         // And with the hash platforms without CryptoKit use.
-        let named = "\(vector.model ?? "original")\0\(cleaned(vector.text))"
+        let named = "\(vector.model ?? "detoxify")\0\(cleaned(vector.text))"
         #expect(hex(portableSHA256(Data(named.utf8))) == vector.id)
     }
 

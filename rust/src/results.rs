@@ -250,7 +250,7 @@ mod tests {
             r#"{"id":"a"}"#,
             r#"{"id":"a","status":"archived"}"#,
             r#"{"id":"a","status":"completed"}"#,
-            r#"{"id":"a","status":"completed","result":{"model":"original","scores":{}}}"#,
+            r#"{"id":"a","status":"completed","result":{"model":"detoxify","scores":{}}}"#,
             r#"{"id":"a","status":"failed"}"#,
             r#"{"id":"a","status":"failed","error":{"code":"c"}}"#,
             r#"{"id":"a","status":"failed","error":{"code":"c","message":5}}"#,

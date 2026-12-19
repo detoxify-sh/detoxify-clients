@@ -19,7 +19,7 @@
 // (GetResult, WaitForResult) or sent to your webhook (VerifyWebhook checks a delivery).
 //
 // The API has more than one model. WithModel names one for every call and Model for one
-// call; with neither, the API's default model ("original") scores the text.
+// call; with neither, the API's default model ("detoxify") scores the text.
 //
 // In an app on someone's device, never use your API key. Your server mints a short-lived
 // publishable key (CreatePublishableKey), and the app uses that:
@@ -65,19 +65,19 @@ const maxRetryAfter = 60 * time.Second
 const maxResponseBytes = 1 << 20
 
 // The model that scores a request naming none.
-const originalModel = "original"
+const defaultModel = "detoxify"
 
 // modelOrDefault is the model a cache keeps a result under: a request that names no model
 // and one that names the default are one request to the API.
 func modelOrDefault(model string) string {
 	if model == "" {
-		return originalModel
+		return defaultModel
 	}
 	return model
 }
 
 // Scores are probabilities from 0 to 1 that the text is each of these. Which there are
-// depends on the model: the default model ("original") has the first six, "unbiased" has all
+// depends on the model: the default model ("detoxify") has the first six, "unbiased" has all
 // seven, and another may have only Toxicity. A score the answer does not have is nil.
 type Scores struct {
 	Toxicity       float64  `json:"toxicity"`
@@ -187,7 +187,7 @@ func WithAPIKey(key string) Option {
 // WithModel sets the model to score with, for every call that does not name one itself (see
 // Model): "textdetox", say, which reads many languages, returns only Toxicity, needs a paid
 // plan and costs more units. The name is sent as given, so a model newer than this client
-// can be named. The default, and "", is none: the API's default model ("original").
+// can be named. The default, and "", is none: the API's default model ("detoxify").
 func WithModel(name string) Option {
 	return func(s *settings) { s.model = name }
 }

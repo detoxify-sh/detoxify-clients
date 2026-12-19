@@ -1,6 +1,6 @@
 /// Probabilities from 0 to 1 that the text is each of these. [toxicity] is always there. Each
 /// of the others is there when the answer had it and null when it had not: today the default
-/// model (`original`) answers with the first six, `unbiased` with all seven, and another may
+/// model (`detoxify`) answers with the first six, `unbiased` with all seven, and another may
 /// answer with [toxicity] alone.
 final class Scores {
   const Scores({

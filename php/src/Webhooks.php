@@ -28,7 +28,7 @@ final class Webhooks
     ];
 
     /** The model the API scores with when a call names none. */
-    private const DEFAULT_MODEL = 'original';
+    private const DEFAULT_MODEL = 'detoxify';
 
     private function __construct()
     {
@@ -40,7 +40,7 @@ final class Webhooks
      * webhook's delivery is about without keeping the ids you were given.
      *
      * It is the SHA-256, in hex, of the model's name, a zero byte and the text as the API
-     * cleans it. No model named is the default model (`original`).
+     * cleans it. No model named is the default model (`detoxify`).
      *
      * @throws \InvalidArgumentException if the text is not valid UTF-8
      */

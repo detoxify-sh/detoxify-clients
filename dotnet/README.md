@@ -151,7 +151,7 @@ how often it was refused.
 
 ## Models
 
-With no model named, the API scores with its default model, `original`, which returns all six
+With no model named, the API scores with its default model, `detoxify`, which returns all six
 scores. Name another for every call with the `Model` option, or for one call with
 `AnalyzeOptions`, which wins over the client's:
 
@@ -414,7 +414,7 @@ builder.Services.AddDetoxify();
 What a store holds:
 
 - **The key is a hash, never the text**: `detoxify:v4:` and the SHA-256 of the API's address,
-  the model and the text. A call that names no model and one that names `original` share a
+  the model and the text. A call that names no model and one that names `detoxify` share a
   key. The value is the scores as JSON.
 - **Every Detoxify client uses the same keys and values**, so services in different languages
   share one store.

@@ -65,7 +65,7 @@ pub use webhooks::{
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// The API's default model: the one that scores a request naming none.
-pub(crate) const ORIGINAL_MODEL: &str = "original";
+pub(crate) const DEFAULT_MODEL: &str = "detoxify";
 
 /// What the API found in a text.
 ///
@@ -90,7 +90,7 @@ fn number_or_absent<'de, D: serde::Deserializer<'de>>(
 /// Probabilities from 0 to 1 that the text is each of these. Your application chooses the
 /// thresholds.
 ///
-/// Which there are depends on the model. The default model (`original`) has the first six,
+/// Which there are depends on the model. The default model (`detoxify`) has the first six,
 /// `unbiased` has all seven, and another may have only `toxicity`, and then the rest are
 /// `None`.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]

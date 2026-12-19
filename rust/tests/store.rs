@@ -19,7 +19,7 @@ use detoxify_sh::{
 };
 use serde_json::Value;
 
-const SCORES: &str = r#"{"model":"original","scores":{"toxicity":0.5,"severe_toxicity":0.1,"obscene":0.1,"threat":0.1,"insult":0.1,"identity_attack":0.1}}"#;
+const SCORES: &str = r#"{"model":"detoxify","scores":{"toxicity":0.5,"severe_toxicity":0.1,"obscene":0.1,"threat":0.1,"insult":0.1,"identity_attack":0.1}}"#;
 const MINTED: &str =
     r#"{"id":"pk_1","publishable_key":"dtxp_minted","expires_at":"2030-01-01T00:00:00.000Z"}"#;
 
@@ -236,7 +236,7 @@ fn no_model_and_the_default_model_named_have_one_key() {
 
     assert_eq!(
         cache_key(address, None, "hello"),
-        cache_key(address, Some("original"), "hello")
+        cache_key(address, Some("detoxify"), "hello")
     );
     assert_ne!(
         cache_key(address, None, "hello"),
@@ -260,12 +260,12 @@ async fn each_models_results_have_keys_of_their_own_and_no_model_is_the_default_
         let named = detoxify
             .analyze_with(
                 "hello",
-                detoxify_sh::AnalyzeOptions::new().model("original"),
+                detoxify_sh::AnalyzeOptions::new().model("detoxify"),
             )
             .await
             .unwrap();
 
-        assert_eq!(plain.model, "original");
+        assert_eq!(plain.model, "detoxify");
         assert_eq!(named, plain);
         let one = detoxify.analyze_with("hello", textdetox()).await.unwrap();
 

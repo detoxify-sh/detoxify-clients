@@ -15,7 +15,7 @@ Map<String, double> _scores(double toxicity, double insult) => {
     };
 
 Map<String, Object> _result(double toxicity, double insult) =>
-    {'model': 'original', 'scores': _scores(toxicity, insult)};
+    {'model': 'detoxify', 'scores': _scores(toxicity, insult)};
 
 /// A client of a real server on a free port that answers each request with the next scores (the
 /// last repeating), and the texts that server was sent.
@@ -31,7 +31,7 @@ Future<(Detoxify, List<String>)> _clientWith(
     sent.add(body['text'] as String);
     request.response.headers.contentType = ContentType.json;
     request.response.write(jsonEncode({
-      'model': 'original',
+      'model': 'detoxify',
       'scores': answers[
           sent.length > answers.length ? answers.length - 1 : sent.length - 1],
     }));

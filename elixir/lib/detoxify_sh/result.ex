@@ -1,7 +1,7 @@
 defmodule DetoxifySh.Scores do
   @moduledoc """
   Probabilities from 0 to 1 that the text is each of these. Which there are depends on the
-  model: the default model (`original`) has the first six, `unbiased` has all seven, and
+  model: the default model (`detoxify`) has the first six, `unbiased` has all seven, and
   another may have only `toxicity`. A score the answer does not have is `nil`.
   """
   @fields [

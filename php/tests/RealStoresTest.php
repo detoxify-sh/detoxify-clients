@@ -136,8 +136,8 @@ final class RealStoresTest extends TestCase
             $store->createTable();
 
             self::assertNull($store->get($key));
-            $store->set($key, '{"model":"original"}', 60);
-            self::assertSame('{"model":"original"}', $store->get($key));
+            $store->set($key, '{"model":"detoxify"}', 60);
+            self::assertSame('{"model":"detoxify"}', $store->get($key));
             self::assertNull($store->get($other));
 
             // A second set replaces the first, and its time.

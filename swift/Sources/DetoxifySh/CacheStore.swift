@@ -54,7 +54,7 @@ extension DetoxifyClient {
     /// reads as this one.
     public static let cacheKeyPrefix = "detoxify:v4:"
     /// The model the API scores with when a request names none.
-    static let defaultModel = "original"
+    static let defaultModel = "detoxify"
     /// How long a result is kept in a store, in seconds: six hours from when it was fetched.
     public static let cacheTTLSeconds = 6 * 60 * 60
     /// How long one read or write of a store may take, unless the client is told otherwise.

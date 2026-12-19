@@ -69,7 +69,7 @@ defmodule DetoxifySh.StoreTest do
     %{agent: agent}
   end
 
-  defp ok(scores \\ @scores), do: {200, Jason.encode!(%{model: "original", scores: scores})}
+  defp ok(scores \\ @scores), do: {200, Jason.encode!(%{model: "detoxify", scores: scores})}
 
   defp client(responses, options) do
     Process.put(FakeApi, responses)
@@ -124,7 +124,7 @@ defmodule DetoxifySh.StoreTest do
     end
 
     test "has one key for no model and the default model named" do
-      assert Store.key(@base, "hello") == Store.key(@base, "hello", "original")
+      assert Store.key(@base, "hello") == Store.key(@base, "hello", "detoxify")
       refute Store.key(@base, "hello") == Store.key(@base, "hello", "textdetox")
     end
 
@@ -230,7 +230,7 @@ defmodule DetoxifySh.StoreTest do
       store = {FakeStore, agent: agent}
       base = "https://api.example.test"
 
-      assert {:ok, %{model: "original"}} =
+      assert {:ok, %{model: "detoxify"}} =
                DetoxifySh.analyze(client([ok()], cache: store, base_url: base), "hello")
 
       client = client([one], cache: store, base_url: base)
@@ -242,8 +242,8 @@ defmodule DetoxifySh.StoreTest do
 
       # Each again: answered by the store, one entry each. The default model named is no
       # model named.
-      assert {:ok, %{model: "original"} = plain} = DetoxifySh.analyze(client, "hello")
-      assert {:ok, ^plain} = DetoxifySh.analyze(client, "hello", model: "original")
+      assert {:ok, %{model: "detoxify"} = plain} = DetoxifySh.analyze(client, "hello")
+      assert {:ok, ^plain} = DetoxifySh.analyze(client, "hello", model: "detoxify")
 
       assert {:ok, %{scores: ^scores}} =
                DetoxifySh.analyze(

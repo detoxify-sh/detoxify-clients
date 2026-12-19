@@ -15,7 +15,7 @@ import (
 	"time"
 )
 
-const okBody = `{"model":"original","scores":{"toxicity":0.9,"severe_toxicity":0.1,"obscene":0.2,` +
+const okBody = `{"model":"detoxify","scores":{"toxicity":0.9,"severe_toxicity":0.1,"obscene":0.2,` +
 	`"threat":0.3,"insult":0.4,"identity_attack":0.5}}`
 
 // server answers each request with the next of answers (the last repeating) and counts them.
@@ -57,7 +57,7 @@ func TestAnalyzeReturnsTheScores(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := AnalyzeResult{Model: "original", Scores: allScores(0.9, 0.1, 0.2, 0.3, 0.4, 0.5)}
+	want := AnalyzeResult{Model: "detoxify", Scores: allScores(0.9, 0.1, 0.2, 0.3, 0.4, 0.5)}
 	if !reflect.DeepEqual(*result, want) {
 		t.Errorf("%+v, want %+v", *result, want)
 	}
@@ -300,7 +300,7 @@ func modelServer(t *testing.T) (*httptest.Server, *[]string) {
 			Model *string `json:"model"`
 		}
 		json.Unmarshal(raw, &body)
-		if body.Model == nil || *body.Model == "original" {
+		if body.Model == nil || *body.Model == "detoxify" {
 			ok(w, r)
 			return
 		}
@@ -317,7 +317,7 @@ func TestAModelIsNamedForEveryCallAndACallMayNameAnother(t *testing.T) {
 
 	client.Analyze(ctx, "hi")
 	client.Analyze(ctx, "hi", Model("another"))
-	client.AnalyzeSegments(ctx, "hi", Model("original"))
+	client.AnalyzeSegments(ctx, "hi", Model("detoxify"))
 	// An empty name names no model: the client's is used, and with none the body is as it
 	// always was.
 	client.Analyze(ctx, "hi", Model(""))
@@ -327,7 +327,7 @@ func TestAModelIsNamedForEveryCallAndACallMayNameAnother(t *testing.T) {
 	want := []string{
 		`{"text":"hi","model":"textdetox"}`,
 		`{"text":"hi","model":"another"}`,
-		`{"text":"hi","model":"original"}`,
+		`{"text":"hi","model":"detoxify"}`,
 		`{"text":"hi","model":"textdetox"}`,
 		`{"text":"hi"}`,
 		`{"text":"hi"}`,
@@ -365,9 +365,9 @@ func TestAResultIsReadByOneRuleWhateverItsModel(t *testing.T) {
 		`{"model":"textdetox","scores":[0.4]}`:              nil,
 		`{"scores":{"toxicity":0.4}}`:                       nil,
 		// The default model is read the same way.
-		`{"model":"original","scores":{"toxicity":0.4}}`: {Model: "original", Scores: Scores{Toxicity: 0.4}},
-		`{"model":"original","scores":{"insult":0.3}}`:   nil,
-		okBody: {Model: "original", Scores: allScores(0.9, 0.1, 0.2, 0.3, 0.4, 0.5)},
+		`{"model":"detoxify","scores":{"toxicity":0.4}}`: {Model: "detoxify", Scores: Scores{Toxicity: 0.4}},
+		`{"model":"detoxify","scores":{"insult":0.3}}`:   nil,
+		okBody: {Model: "detoxify", Scores: allScores(0.9, 0.1, 0.2, 0.3, 0.4, 0.5)},
 	} {
 		if got := readResult([]byte(body)); !reflect.DeepEqual(got, want) {
 			t.Errorf("%s read as %+v, want %+v", body, got, want)
@@ -382,7 +382,7 @@ func TestTheCacheKeepsEachModelsResultForATextApart(t *testing.T) {
 
 	for round := 0; round < 2; round++ {
 		none, err := client.Analyze(ctx, "hi")
-		if err != nil || none.Model != "original" || none.Scores.Insult == nil {
+		if err != nil || none.Model != "detoxify" || none.Scores.Insult == nil {
 			t.Fatalf("no model: %+v, error %v", none, err)
 		}
 		named, err := client.Analyze(ctx, "hi", Model("textdetox"))
@@ -390,7 +390,7 @@ func TestTheCacheKeepsEachModelsResultForATextApart(t *testing.T) {
 			t.Fatalf("textdetox: %+v, error %v", named, err)
 		}
 		// The default model named is no model named: one entry, so never sent.
-		original, err := client.Analyze(ctx, "hi", Model("original"))
+		original, err := client.Analyze(ctx, "hi", Model("detoxify"))
 		if err != nil || !reflect.DeepEqual(original, none) {
 			t.Fatalf("original: %+v, error %v, want %+v", original, err, none)
 		}

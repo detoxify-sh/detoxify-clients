@@ -76,7 +76,7 @@ private func ok(_: StubProtocol.Seen) -> (status: Int, headers: [String: String]
         #expect(
             result
                 == AnalyzeResult(
-                    model: "original",
+                    model: "detoxify",
                     scores: Scores(
                         toxicity: 0.1, severeToxicity: 0.1, obscene: 0.1, threat: 0.1, insult: 0.1,
                         identityAttack: 0.1)))
@@ -154,13 +154,13 @@ private func ok(_: StubProtocol.Seen) -> (status: Int, headers: [String: String]
     @Test func readsEveryModelsAnswerByOneRule() async throws {
         // The default model's answer with one score is a result, as another model's is.
         let one = client(host: "one-score.test", maxRetries: 0, cache: nil) { _ in
-            (200, [:], Data(#"{"model":"original","scores":{"toxicity":0.4}}"#.utf8))
+            (200, [:], Data(#"{"model":"detoxify","scores":{"toxicity":0.4}}"#.utf8))
         }
         let result = try await one.analyze("hi")
-        #expect(result == AnalyzeResult(model: "original", scores: Scores(toxicity: 0.4)))
+        #expect(result == AnalyzeResult(model: "detoxify", scores: Scores(toxicity: 0.4)))
         // Without toxicity there is no result, whatever else the answer has.
         let none = client(host: "no-toxicity.test", maxRetries: 0, cache: nil) { _ in
-            (200, [:], Data(#"{"model":"original","scores":{"insult":0.7}}"#.utf8))
+            (200, [:], Data(#"{"model":"detoxify","scores":{"insult":0.7}}"#.utf8))
         }
         let error = await thrownError { try await none.analyze("hi") }
         #expect(error?.code == "unexpected_response")
@@ -204,7 +204,7 @@ private func ok(_: StubProtocol.Seen) -> (status: Int, headers: [String: String]
 
     @Test func splitsAtTheLimitOfTheModelInForce() {
         #expect(DetoxifyClient.maxTextLength(for: nil) == DetoxifyClient.maxTextLength)
-        #expect(DetoxifyClient.maxTextLength(for: "original") == DetoxifyClient.maxTextLength)
+        #expect(DetoxifyClient.maxTextLength(for: "detoxify") == DetoxifyClient.maxTextLength)
         #expect(DetoxifyClient.maxTextLength(for: "unbiased") == 2_000)
         #expect(DetoxifyClient.maxTextLength(for: "textdetox") == 1_500)
         #expect(DetoxifyClient.maxTextLength(for: "a-later-model") == DetoxifyClient.maxTextLength)
@@ -306,7 +306,7 @@ private func ok(_: StubProtocol.Seen) -> (status: Int, headers: [String: String]
         _ = try await client.analyze("same", model: "textdetox")
         #expect(calls.current == 2)
         // No model named and the default model named are one entry.
-        _ = try await client.analyze("same", model: "original")
+        _ = try await client.analyze("same", model: "detoxify")
         _ = try await client.analyze("same")
         _ = try await client.analyze("same", model: "textdetox")
         #expect(calls.current == 2)
@@ -323,7 +323,7 @@ private func ok(_: StubProtocol.Seen) -> (status: Int, headers: [String: String]
         // "ab" + "c" and "a" + "bc" are the same bytes unless the key says where the model ends.
         #expect(ResultCache.key("c", "ab") != ResultCache.key("bc", "a"))
         #expect(ResultCache.key("1:ab", nil) != ResultCache.key("b", "a"))
-        #expect(ResultCache.key("a", nil) == ResultCache.key("a", "original"))
+        #expect(ResultCache.key("a", nil) == ResultCache.key("a", "detoxify"))
         #expect(ResultCache.key("a", nil) != ResultCache.key("a", "textdetox"))
     }
 

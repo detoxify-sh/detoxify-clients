@@ -63,7 +63,7 @@ typedef CacheErrorHandler = void Function(
 const cacheKeyPrefix = 'detoxify:v4:';
 
 /// The model the API scores with when a request names none.
-const defaultModel = 'original';
+const defaultModel = 'detoxify';
 
 /// How long a result is kept in a store, counted from when it was fetched.
 const cacheTtlSeconds = 6 * 60 * 60;

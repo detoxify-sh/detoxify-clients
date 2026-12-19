@@ -20,7 +20,7 @@ import java.util.Map;
  */
 final class RecordingApi implements AutoCloseable {
   static final String OK =
-      "{\"model\":\"original\",\"scores\":{\"toxicity\":0.9,\"severe_toxicity\":0.1,"
+      "{\"model\":\"detoxify\",\"scores\":{\"toxicity\":0.9,\"severe_toxicity\":0.1,"
           + "\"obscene\":0.8,\"threat\":0.01,\"insult\":0.7,\"identity_attack\":0.02}}";
   /** What the model textdetox answers: its one score. */
   static final String ONE_SCORE = "{\"model\":\"textdetox\",\"scores\":{\"toxicity\":0.9}}";

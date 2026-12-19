@@ -24,7 +24,7 @@ const _scores = {
   'insult': 0.7,
   'identity_attack': 0.02,
 };
-const _body = {'model': 'original', 'scores': _scores};
+const _body = {'model': 'detoxify', 'scores': _scores};
 const _oneScore = {
   'model': 'textdetox',
   'scores': {'toxicity': 0.9}
@@ -150,16 +150,16 @@ void main() {
     test('has one key for no model and for the default model named', () {
       const base = 'https://api.example.test';
       expect(
-          cacheKey(base, 'hello'), cacheKey(base, 'hello', model: 'original'));
+          cacheKey(base, 'hello'), cacheKey(base, 'hello', model: 'detoxify'));
       expect(cacheKey(base, 'hello'),
           isNot(cacheKey(base, 'hello', model: 'textdetox')));
     });
 
     test("reads the default model's answer with one score, as any other's", () {
       expect(
-          decodeResult('{"model":"original","scores":{"toxicity":0.4}}'),
+          decodeResult('{"model":"detoxify","scores":{"toxicity":0.4}}'),
           const AnalyzeResult(
-              model: 'original', scores: Scores(toxicity: 0.4)));
+              model: 'detoxify', scores: Scores(toxicity: 0.4)));
     });
 
     test('reads every example value, and its own writing of it', () {
@@ -268,14 +268,14 @@ void main() {
       final client = _client(api, store);
       final base = client.baseUrl;
 
-      expect((await client.analyze('hello')).model, 'original');
+      expect((await client.analyze('hello')).model, 'detoxify');
       expect((await client.analyze('hello', model: 'textdetox')).toJson(),
           _oneScore);
       // Each again: answered by the store, one entry each. The default model named is the
       // entry of no model.
       await client.analyze('hello');
       expect(
-          await client.analyze('hello', model: 'original'), readResult(_body));
+          await client.analyze('hello', model: 'detoxify'), readResult(_body));
       expect((await client.analyze('hello', model: 'textdetox')).scores,
           const Scores(toxicity: 0.9));
 
@@ -289,7 +289,7 @@ void main() {
             '{"model":"textdetox","scores":{"toxicity":0.9}}',
       });
       expect(
-          cacheKey(base, 'hello', model: 'original'), cacheKey(base, 'hello'));
+          cacheKey(base, 'hello', model: 'detoxify'), cacheKey(base, 'hello'));
     });
 
     test('keeps each segment of a long text under its own key', () async {
@@ -385,7 +385,7 @@ void main() {
           _Store(
               onGet: (_) => throw StateError('get'),
               onSet: (_, __) => Future.error(StateError('set'))));
-      expect((await client.analyze('hello')).model, 'original');
+      expect((await client.analyze('hello')).model, 'detoxify');
     });
 
     test('that never answers is given up on after the time limit', () async {
@@ -440,7 +440,7 @@ void main() {
           throw StateError('hook');
         },
       );
-      expect((await client.analyze('hello')).model, 'original');
+      expect((await client.analyze('hello')).model, 'detoxify');
       expect(called, 2);
     });
 

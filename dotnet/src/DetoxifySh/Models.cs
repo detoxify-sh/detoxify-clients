@@ -6,7 +6,7 @@ namespace DetoxifySh
 {
     /// <summary>
     /// Probabilities from 0 to 1 that the text is each of these. Which there are depends on the
-    /// model: the default model (<c>original</c>) has the first six, <c>unbiased</c> has all seven,
+    /// model: the default model (<c>detoxify</c>) has the first six, <c>unbiased</c> has all seven,
     /// and another may have only <see cref="Toxicity"/>, the rest then being null.
     /// </summary>
     public sealed class Scores : IEquatable<Scores>

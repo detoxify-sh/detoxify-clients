@@ -88,7 +88,7 @@ public sealed class LongTextTests
             }
             var json = string.Format(
                 CultureInfo.InvariantCulture,
-                "{{\"model\":\"original\",\"scores\":{{\"toxicity\":{0},\"severe_toxicity\":{1},\"obscene\":{2},\"threat\":{3},\"insult\":{4},\"identity_attack\":{5}}}}}",
+                "{{\"model\":\"detoxify\",\"scores\":{{\"toxicity\":{0},\"severe_toxicity\":{1},\"obscene\":{2},\"threat\":{3},\"insult\":{4},\"identity_attack\":{5}}}}}",
                 scores.Toxicity, scores.SevereToxicity, scores.Obscene, scores.Threat, scores.Insult, scores.IdentityAttack);
             return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(json, Encoding.UTF8, "application/json") };
         }
@@ -114,7 +114,7 @@ public sealed class LongTextTests
         var result = await Client(handler).AnalyzeAsync(Long);
         Assert.Equal(2, handler.Texts.Count);
         Assert.Equal(Long, string.Concat(handler.Texts));
-        Assert.Equal("original", result.Model);
+        Assert.Equal("detoxify", result.Model);
         Assert.Equal(ScoresOf(0.9, 0.7), result.Scores);
     }
 
@@ -148,7 +148,7 @@ public sealed class LongTextTests
     {
         Assert.Equal(1500, Segments.LimitOf("textdetox"));
         Assert.Equal(2000, Segments.LimitOf("unbiased"));
-        Assert.Equal(DetoxifyClient.MaxTextLength, Segments.LimitOf("original"));
+        Assert.Equal(DetoxifyClient.MaxTextLength, Segments.LimitOf("detoxify"));
         Assert.Equal(DetoxifyClient.MaxTextLength, Segments.LimitOf("a-later-model"));
         Assert.Equal(DetoxifyClient.MaxTextLength, Segments.LimitOf(null));
 
@@ -200,7 +200,7 @@ public sealed class LongTextTests
         var client = Client(TwoAnswers());
         var results = await client.AnalyzeSegmentsAsync(Long);
         Assert.Equal(new[] { ScoresOf(0.9, 0.2), ScoresOf(0.3, 0.7) }, results.Select(result => result.Scores));
-        Assert.All(results, result => Assert.Equal("original", result.Model));
+        Assert.All(results, result => Assert.Equal("detoxify", result.Model));
         Assert.Single(await client.AnalyzeSegmentsAsync("short"));
     }
 

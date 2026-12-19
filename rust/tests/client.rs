@@ -12,7 +12,7 @@ use detoxify_sh::{
     Error, MAX_TEXT_LENGTH, Mode, PublishableKeyParams, ResultError, Scores, Submission,
 };
 
-const SCORES: &str = r#"{"model":"original","scores":{"toxicity":0.5,"severe_toxicity":0.1,"obscene":0.1,"threat":0.1,"insult":0.1,"identity_attack":0.1}}"#;
+const SCORES: &str = r#"{"model":"detoxify","scores":{"toxicity":0.5,"severe_toxicity":0.1,"obscene":0.1,"threat":0.1,"insult":0.1,"identity_attack":0.1}}"#;
 
 /// One recorded request: its headers, names lowercased, and its body. Its first line (the
 /// method and the path) is kept among them under `request-line`.
@@ -278,11 +278,11 @@ async fn each_models_answer_for_a_text_is_kept_apart_and_no_model_is_the_default
             .await
             .unwrap();
         let named = detoxify
-            .analyze_with("hi", with_model("original"))
+            .analyze_with("hi", with_model("detoxify"))
             .await
             .unwrap();
 
-        assert_eq!(plain.model, "original");
+        assert_eq!(plain.model, "detoxify");
         assert_eq!(one.model, "textdetox");
         assert_eq!(one.scores.toxicity, 0.9);
         // A score the model does not return is absent, not zero.
@@ -397,7 +397,7 @@ fn the_blocking_client_names_models_and_keeps_them_apart_too() {
         assert_eq!(detoxify.analyze("hi").unwrap().scores.insult, None);
         assert_eq!(
             detoxify
-                .analyze_segments_with("hi", with_model("original"))
+                .analyze_segments_with("hi", with_model("detoxify"))
                 .unwrap()[0]
                 .scores
                 .insult,
@@ -408,7 +408,7 @@ fn the_blocking_client_names_models_and_keeps_them_apart_too() {
         server.bodies(),
         [
             serde_json::json!({ "text": "hi", "model": "textdetox" }),
-            serde_json::json!({ "text": "hi", "model": "original" }),
+            serde_json::json!({ "text": "hi", "model": "detoxify" }),
         ]
     );
 }
@@ -447,7 +447,7 @@ fn scores(toxicity: f64, insult: f64) -> Scores {
 
 fn result(toxicity: f64, insult: f64) -> AnalyzeResult {
     AnalyzeResult {
-        model: "original".to_string(),
+        model: "detoxify".to_string(),
         scores: scores(toxicity, insult),
     }
 }
@@ -1018,7 +1018,7 @@ fn the_blocking_client_shares_one_fetch_between_threads_and_replaces_an_expired_
 
 const ACCEPTED: &str = r#"{"id":"abc","status":"pending","environment":"production"}"#;
 const PENDING: &str = r#"{"id":"abc","status":"pending"}"#;
-const COMPLETED: &str = r#"{"id":"abc","status":"completed","result":{"model":"original","scores":{"toxicity":0.5,"severe_toxicity":0.1,"obscene":0.1,"threat":0.1,"insult":0.1,"identity_attack":0.1}}}"#;
+const COMPLETED: &str = r#"{"id":"abc","status":"completed","result":{"model":"detoxify","scores":{"toxicity":0.5,"severe_toxicity":0.1,"obscene":0.1,"threat":0.1,"insult":0.1,"identity_attack":0.1}}}"#;
 const FAILED: &str =
     r#"{"id":"abc","status":"failed","error":{"code":"analysis_timeout","message":"Too slow."}}"#;
 
@@ -1154,7 +1154,7 @@ async fn a_result_is_asked_for_with_a_get_that_has_no_body_and_no_content_type()
     assert!(matches!(
         completed,
         AsyncResult::Completed { result, .. }
-            if result.model == "original" && result.scores.toxicity == 0.5
+            if result.model == "detoxify" && result.scores.toxicity == 0.5
     ));
     // A failed result is returned, not an error.
     assert_eq!(

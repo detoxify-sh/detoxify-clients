@@ -91,7 +91,7 @@ func cleaned(text string) string {
 // webhook's delivery is about without keeping the ids you were given.
 //
 // It is the SHA-256, in hex, of the model's name, a zero byte and the text as the API cleans
-// it. An empty model is the default model ("original"); any other name is used as given.
+// it. An empty model is the default model ("detoxify"); any other name is used as given.
 func ResultID(text, model string) string {
 	sum := sha256.Sum256([]byte(modelOrDefault(model) + "\x00" + cleaned(text)))
 	return hex.EncodeToString(sum[:])

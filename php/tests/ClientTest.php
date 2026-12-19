@@ -110,18 +110,18 @@ final class ClientTest extends TestCase
             $client->analyze('hi');
             $client->analyze('hi', model: 'textdetox');
             // The default model named is no model named: answered from memory both times.
-            $client->analyze('hi', model: 'original');
+            $client->analyze('hi', model: 'detoxify');
         }
         // A text that looks like a model and a text is still only a text.
         $client->analyze('9:textdetoxhi');
-        $client->analyze('8:originalhi');
+        $client->analyze('8:detoxifyhi');
 
         self::assertEquals(
             [
                 ['text' => 'hi'],
                 ['text' => 'hi', 'model' => 'textdetox'],
                 ['text' => '9:textdetoxhi'],
-                ['text' => '8:originalhi'],
+                ['text' => '8:detoxifyhi'],
             ],
             self::bodiesSent('success'),
         );
@@ -129,9 +129,9 @@ final class ClientTest extends TestCase
 
     public function testTheDefaultModelsAnswerWithOnlyToxicityIsAResult(): void
     {
-        $result = self::clientFor('original_with_one_score', false)->analyze('hello');
+        $result = self::clientFor('detoxify_with_one_score', false)->analyze('hello');
 
-        self::assertSame('original', $result->model);
+        self::assertSame('detoxify', $result->model);
         self::assertSame(['toxicity' => 0.4], $result->scores->toArray());
         self::assertNull($result->scores->identityAttack);
     }
@@ -182,7 +182,7 @@ final class ClientTest extends TestCase
     {
         self::assertSame(1_500, Client::maxTextLengthOf('textdetox'));
         self::assertSame(2_000, Client::maxTextLengthOf('unbiased'));
-        self::assertSame(Client::MAX_TEXT_LENGTH, Client::maxTextLengthOf('original'));
+        self::assertSame(Client::MAX_TEXT_LENGTH, Client::maxTextLengthOf('detoxify'));
         self::assertSame(Client::MAX_TEXT_LENGTH, Client::maxTextLengthOf('a-later-model'));
         self::assertSame(Client::MAX_TEXT_LENGTH, Client::maxTextLengthOf(null));
 
@@ -267,7 +267,7 @@ final class ClientTest extends TestCase
         $sent = self::textsSent('split_at_sentence');
         self::assertCount(2, $sent);
         self::assertSame(self::longText(), implode('', $sent));
-        self::assertSame('original', $result->model);
+        self::assertSame('detoxify', $result->model);
         $highest = [];
         foreach ($first as $field => $score) {
             $highest[$field] = max($score, $second[$field]);
@@ -506,7 +506,7 @@ final class ClientTest extends TestCase
             self::assertNotInstanceOf(DetoxifyException::class, $error);
         }
         $fail = false;
-        self::assertSame('original', $client->analyze('hi')->model);
+        self::assertSame('detoxify', $client->analyze('hi')->model);
     }
 
     public function testAFailedRefreshDoesNotLeaveTheExpiredKeyInUse(): void

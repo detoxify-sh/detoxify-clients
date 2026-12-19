@@ -40,7 +40,7 @@ use DetoxifySh\Exception\ServiceUnavailableException;
 final class Client
 {
     /** This library's version, sent in its User-Agent: the one in the repository's VERSION. */
-    public const VERSION = '2.1.1';
+    public const VERSION = '2.1.2';
 
     public const DEFAULT_BASE_URL = 'https://api.detoxify.sh';
 
@@ -53,7 +53,7 @@ final class Client
 
     /** The longest text each model takes. A model that costs more to run takes less at once. */
     public const MAX_TEXT_LENGTHS = [
-        'original' => self::MAX_TEXT_LENGTH,
+        'detoxify' => self::MAX_TEXT_LENGTH,
         'unbiased' => 2_000,
         'multilingual' => 12_000,
         'textdetox' => 1_500,
@@ -87,7 +87,7 @@ final class Client
     ];
 
     /** The model the API scores with when a request names none, so the two are one to a cache. */
-    private const DEFAULT_MODEL = 'original';
+    private const DEFAULT_MODEL = 'detoxify';
 
     private const ERROR_CLASSES = [
         'invalid_request' => InvalidRequestException::class,
@@ -177,7 +177,7 @@ final class Client
      * @param string|null $model The model to score with, for every call that does not name one
      *     itself: `textdetox`, say, which reads many languages, returns only `toxicity`, needs a
      *     paid plan and costs more units. Default: none, which is the API's default model
-     *     (`original`).
+     *     (`detoxify`).
      * @throws DetoxifyException with `invalid_configuration` for a key where it must not be
      */
     public function __construct(
@@ -565,7 +565,7 @@ final class Client
      * text, never the text itself, so a store holds nothing a person wrote. The same in every
      * Detoxify client, so clients in different languages share one store.
      *
-     * No model named and `original` named are the same request to the API, and have one key.
+     * No model named and `detoxify` named are the same request to the API, and have one key.
      */
     public static function cacheKey(string $baseUrl, string $text, ?string $model = null): string
     {

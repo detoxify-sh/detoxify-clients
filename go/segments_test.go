@@ -229,7 +229,7 @@ func TestATextIsSplitAtTheLimitOfTheModelInForce(t *testing.T) {
 	// Too long for textdetox, and short enough for the default model.
 	text := strings.Repeat("Aaaa bbbb cccc. ", limit/16+10)
 
-	for model, want := range map[string]int{"": 1, "original": 1, "a-later-model": 1, "textdetox": 2} {
+	for model, want := range map[string]int{"": 1, "detoxify": 1, "a-later-model": 1, "textdetox": 2} {
 		*bodies = nil
 		results, err := client.AnalyzeSegments(ctx, text, Model(model))
 		if err != nil || len(results) != want || len(*bodies) != want {

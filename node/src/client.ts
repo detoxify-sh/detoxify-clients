@@ -25,7 +25,7 @@ import { VERSION } from "./version.js";
 
 /**
  * Probabilities from 0 to 1 that the text is each of these. `toxicity` is always there. The
- * others are the ones the model's answer had: the default model (`original`) answers with
+ * others are the ones the model's answer had: the default model (`detoxify`) answers with
  * the first six, `unbiased` with all seven, and another may answer with `toxicity` alone.
  */
 export interface Scores {
@@ -116,7 +116,7 @@ export interface DetoxifyOptions {
   /**
    * The model to score with, for every call that does not name one itself: `textdetox`, say,
    * which reads many languages, returns only `toxicity`, needs a paid plan and costs more
-   * units. Default: none, which is the API's default model (`original`).
+   * units. Default: none, which is the API's default model (`detoxify`).
    */
   model?: string;
   /** Defaults to https://api.detoxify.sh. */

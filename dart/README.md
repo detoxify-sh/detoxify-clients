@@ -14,7 +14,7 @@ or in `pubspec.yaml`:
 
 ```yaml
 dependencies:
-  detoxify_sh: ^2.1.1
+  detoxify_sh: ^2.1.2
 ```
 
 ## In an app
@@ -250,14 +250,14 @@ few seconds for idle connections to time out before it exits.
 
 ## Choosing a model
 
-The API scores with its default model, `original`, unless a call names another. Name one for
+The API scores with its default model, `detoxify`, unless a call names another. Name one for
 every call the client makes, or for one call, which wins over the client's:
 
 ```dart
 final detoxify = Detoxify(model: 'textdetox');
 
 final result = await detoxify.analyze('Ты замечательный человек');
-final other = await detoxify.analyze('You are a wonderful person', model: 'original');
+final other = await detoxify.analyze('You are a wonderful person', model: 'detoxify');
 ```
 
 `textdetox` reads many languages and returns only `toxicity`. A score the answer does not have
@@ -566,7 +566,7 @@ What a store holds:
 
 - **The key is a hash, never the text**: `detoxify:v4:` and the SHA-256 of the API's address,
   the model's name and the text. A call that names no model has the key of one that names
-  `original`. The value is the scores as JSON.
+  `detoxify`. The value is the scores as JSON.
 - **Every Detoxify client uses the same keys and values**, so services in different languages
   share one store. Other clients, such as the one for Node.js, come with stores for Redis,
   PostgreSQL, MariaDB, MySQL and SQLite. To share a table with them from Dart, send the same

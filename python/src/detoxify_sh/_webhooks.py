@@ -89,7 +89,7 @@ def result_id(text: str, model: str | None = None) -> str:
 
     With it you can tell which text a webhook's delivery is about without keeping the ids you
     were given. It is the SHA-256, in hex, of the model's name, a zero byte and the text as
-    the API cleans it. No model named is the default model (``original``).
+    the API cleans it. No model named is the default model (``detoxify``).
     """
     if not isinstance(text, str):
         raise TypeError("result_id() takes the text, as a str.")

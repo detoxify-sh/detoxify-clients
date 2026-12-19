@@ -7,7 +7,7 @@ extension DetoxifyClient {
     /// The longest text each model takes, counted the same way. A model that costs more to
     /// run takes less at once.
     public static let maxTextLengths: [String: Int] = [
-        "original": maxTextLength,
+        "detoxify": maxTextLength,
         "unbiased": 2_000,
         "multilingual": 12_000,
         "textdetox": 1_500,

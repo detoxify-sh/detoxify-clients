@@ -26,7 +26,7 @@ import org.junit.jupiter.api.Test;
 /** The client's cache, against a server that records the texts it is sent. */
 class CacheTest {
   private static final String OK =
-      "{\"model\":\"original\",\"scores\":{\"toxicity\":0.1,\"severe_toxicity\":0.1,"
+      "{\"model\":\"detoxify\",\"scores\":{\"toxicity\":0.1,\"severe_toxicity\":0.1,"
           + "\"obscene\":0.1,\"threat\":0.1,\"insult\":0.1,\"identity_attack\":0.1}}";
   private static final String ONE_SCORE = "{\"model\":\"textdetox\",\"scores\":{\"toxicity\":0.9}}";
   private static final String INVALID =
@@ -92,23 +92,23 @@ class CacheTest {
     Detoxify detoxify = client().build();
 
     for (int round = 0; round < 2; round++) {
-      assertEquals("original", detoxify.analyze("hi").getModel());
+      assertEquals("detoxify", detoxify.analyze("hi").getModel());
       assertEquals(
           new AnalyzeResult("textdetox", Scores.of(0.9, null, null, null, null, null)),
           detoxify.analyze("hi", AnalyzeOptions.model("textdetox")));
       // The default model named is no model named: answered from memory both times.
-      assertEquals(0.1, detoxify.analyze("hi", AnalyzeOptions.model("original")).getScores().getInsult());
+      assertEquals(0.1, detoxify.analyze("hi", AnalyzeOptions.model("detoxify")).getScores().getInsult());
     }
     // A text that looks like a model and a text is still only a text.
     detoxify.analyze("9:textdetoxhi");
-    detoxify.analyzeAsync("8:originalhi").join();
+    detoxify.analyzeAsync("8:detoxifyhi").join();
 
     assertEquals(
         Arrays.asList(
             "{\"text\":\"hi\"}",
             "{\"text\":\"hi\",\"model\":\"textdetox\"}",
             "{\"text\":\"9:textdetoxhi\"}",
-            "{\"text\":\"8:originalhi\"}"),
+            "{\"text\":\"8:detoxifyhi\"}"),
         bodies);
   }
 

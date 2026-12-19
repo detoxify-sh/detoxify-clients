@@ -88,7 +88,7 @@ namespace DetoxifySh
         /// <summary>
         /// The model to score with, for every call that does not name one itself: <c>textdetox</c>,
         /// say, which reads many languages, returns only <see cref="Scores.Toxicity"/>, needs a paid
-        /// plan and costs more units. Default null: none, which is the API's default model (<c>original</c>).
+        /// plan and costs more units. Default null: none, which is the API's default model (<c>detoxify</c>).
         /// </summary>
         public string? Model { get; set; }
 

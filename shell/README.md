@@ -5,7 +5,7 @@ from one command. It is one POSIX shell script that needs only `curl` and the st
 utilities, and runs on macOS, Linux and Windows (Git Bash, MSYS2 or WSL).
 
 ```sh
-curl -fsSLO https://raw.githubusercontent.com/detoxify-sh/detoxify-clients/refs/tags/shell/v2.1.1/shell/detoxify.sh
+curl -fsSLO https://raw.githubusercontent.com/detoxify-sh/detoxify-clients/refs/tags/shell/v2.1.2/shell/detoxify.sh
 chmod +x detoxify.sh
 ```
 
@@ -16,7 +16,7 @@ export DETOXIFY_API_KEY=dtx_…
 
 ```json
 {
-  "model": "original",
+  "model": "detoxify",
   "scores": {
     "toxicity": 0.0007,
     "severe_toxicity": 0.0001,
@@ -88,14 +88,14 @@ identity_attack  0.00014
 
 ## Models
 
-Without a model named, the API scores with its default model, `original`, which reads English
+Without a model named, the API scores with its default model, `detoxify`, which reads English
 and returns six scores. Name another for every run with the variable, or for one run
 with the option, which wins:
 
 ```sh
 export DETOXIFY_MODEL=textdetox
 ./detoxify.sh "Ты замечательный человек"
-./detoxify.sh --model original "You are a wonderful person"
+./detoxify.sh --model detoxify "You are a wonderful person"
 ```
 
 ```json
@@ -271,7 +271,7 @@ prints one of
 
 ```json
 { "id": "46e149a6…", "status": "pending" }
-{ "id": "46e149a6…", "status": "completed", "result": { "model": "original", "scores": { "toxicity": 0.0007 } } }
+{ "id": "46e149a6…", "status": "completed", "result": { "model": "detoxify", "scores": { "toxicity": 0.0007 } } }
 { "id": "46e149a6…", "status": "failed", "error": { "code": "analysis_timeout", "message": "…" } }
 ```
 
@@ -321,7 +321,7 @@ fi
   "created": "2027-01-01T12:00:03.000Z",
   "environment": "production",
   "result_id": "46e149a6…",
-  "result": { "model": "original", "scores": { "toxicity": 0.0007 } }
+  "result": { "model": "detoxify", "scores": { "toxicity": 0.0007 } }
 }
 ```
 
@@ -420,7 +420,7 @@ read. Errors are never kept.
 
 Results are kept in `$XDG_CACHE_HOME/detoxify.sh`, or `~/.cache/detoxify.sh` without that
 variable, in a directory only you can read. Each file is named `v4-` and a SHA-256 of the
-address, the model (`original` when none is named) and the text, and holds the scores: the
+address, the model (`detoxify` when none is named) and the text, and holds the scores: the
 text itself is never written. Naming them needs
 `sha256sum`, `shasum` or `openssl`; without any of the three nothing is kept. Turn it off with
 `--no-cache` or `DETOXIFY_CACHE=0`, and empty it with `--clear-cache`.

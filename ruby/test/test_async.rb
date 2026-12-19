@@ -4,7 +4,7 @@ require_relative "test_helper"
 
 # Asynchronous calls: what the conformance cases cannot show of them.
 class TestAsync < Minitest::Test
-  RESULT = DetoxifySh::AnalyzeResult.new(model: "original", scores: DetoxifySh::Scores.new(toxicity: 0.1))
+  RESULT = DetoxifySh::AnalyzeResult.new(model: "detoxify", scores: DetoxifySh::Scores.new(toxicity: 0.1))
   PENDING = DetoxifySh::AsyncResult.new(id: "abc", status: "pending")
 
   # A client whose attempts are answered as the API would: a submission for a body with an
@@ -97,7 +97,7 @@ class TestAsync < Minitest::Test
     client.define_singleton_method(:attempt) do |_request, _key, read|
       asked += 1
       read.call({ "id" => "abc", "status" => "completed",
-                  "result" => { "model" => "original", "scores" => { "toxicity" => 0.5 } } })
+                  "result" => { "model" => "detoxify", "scores" => { "toxicity" => 0.5 } } })
     end
 
     first = client.get_result("abc")

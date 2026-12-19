@@ -21,7 +21,7 @@ use crate::segments::{max_text_length_of, segments_of};
 use crate::store::{
     Cache, CacheOperation, DEFAULT_CACHE_TIMEOUT, ErrorHook, StoreCache, cache_key,
 };
-use crate::{AnalyzeOptions, AnalyzeResult, Detoxify, ORIGINAL_MODEL};
+use crate::{AnalyzeOptions, AnalyzeResult, DEFAULT_MODEL, Detoxify};
 
 /// The production API.
 pub const DEFAULT_BASE_URL: &str = "https://api.detoxify.sh";
@@ -238,7 +238,7 @@ impl<C> Builder<C> {
     /// The model to score with, for every call that does not name one itself
     /// ([`AnalyzeOptions`]): `textdetox`, say, which reads many languages, returns only
     /// `toxicity`, needs a paid plan and costs more units. Default: none, which is the API's
-    /// default model (`original`). The name is sent as given.
+    /// default model (`detoxify`). The name is sent as given.
     pub fn model(mut self, model: impl Into<String>) -> Self {
         self.model = Some(model.into());
         self
@@ -853,7 +853,7 @@ fn path_segment(id: &str) -> String {
 /// the default model. The model's length comes first so that no text can be mistaken for a
 /// model and a text.
 fn memory_key(text: &str, model: Option<&str>) -> String {
-    let model = model.unwrap_or(ORIGINAL_MODEL);
+    let model = model.unwrap_or(DEFAULT_MODEL);
 
     format!("{}:{model}{text}", model.len())
 }
@@ -1180,7 +1180,7 @@ mod tests {
 
     #[test]
     fn interprets_responses() {
-        let fine = br#"{"model":"original","request_id":"x","scores":{"toxicity":0.1,"severe_toxicity":0,"obscene":0,"threat":0,"insult":0,"identity_attack":0,"new":1}}"#;
+        let fine = br#"{"model":"detoxify","request_id":"x","scores":{"toxicity":0.1,"severe_toxicity":0,"obscene":0,"threat":0,"insult":0,"identity_attack":0,"new":1}}"#;
 
         assert!(matches!(
             Settings::interpret::<AnalyzeResult>(200, 200, None, fine),
@@ -1192,7 +1192,7 @@ mod tests {
                 200,
                 200,
                 None,
-                br#"{"model":"original","scores":{"toxicity":0.4}}"#
+                br#"{"model":"detoxify","scores":{"toxicity":0.4}}"#
             ),
             Outcome::Done(AnalyzeResult { scores, .. })
                 if scores.toxicity == 0.4 && scores.insult.is_none()
@@ -1200,7 +1200,7 @@ mod tests {
         for (status, body, code, retried) in [
             (
                 200,
-                &b"{\"model\":\"original\"}"[..],
+                &b"{\"model\":\"detoxify\"}"[..],
                 "unexpected_response",
                 false,
             ),

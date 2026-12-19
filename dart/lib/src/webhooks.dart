@@ -111,7 +111,7 @@ String _hex(List<int> bytes) =>
 /// delivery is about without keeping the ids you were given.
 ///
 /// It is the SHA-256, in hex, of the model's name, a zero byte and the text as the API
-/// cleans it. No model named is the default model (`original`).
+/// cleans it. No model named is the default model (`detoxify`).
 String resultId(String text, {String? model}) => _hex(
       sha256(utf8.encode('${model ?? defaultModel}\u0000${_cleaned(text)}')),
     );

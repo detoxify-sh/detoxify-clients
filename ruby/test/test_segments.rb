@@ -65,7 +65,7 @@ class TestSegments < Minitest::Test
   end
 
   def result(toxicity, insult)
-    DetoxifySh::AnalyzeResult.new(model: "original", scores: scores(toxicity, insult))
+    DetoxifySh::AnalyzeResult.new(model: "detoxify", scores: scores(toxicity, insult))
   end
 
   LONG = ("First part. " * 900) + ("Second part. " * 600)
@@ -113,7 +113,7 @@ class TestSegments < Minitest::Test
 
     of_client, texts = recording(one, cache: false, model: "textdetox")
     assert_equal 3, of_client.analyze_segments(text).size
-    of_client.analyze(text, model: "original")
+    of_client.analyze(text, model: "detoxify")
     assert_equal text, texts.last
   end
 

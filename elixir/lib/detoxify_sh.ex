@@ -89,7 +89,7 @@ defmodule DetoxifySh do
     * `:model` - the model to score with, for every call that does not name one itself:
       `"textdetox"`, say, which reads many languages, returns only `toxicity`, needs a paid
       plan and costs more units. Default: none, which is the API's default model
-      (`"original"`).
+      (`"detoxify"`).
     * `:req_options` - options passed to `Req.request/1` on every attempt, such as
       `finch: MyApp.Finch` to use your own connection pool.
 

@@ -33,7 +33,7 @@ def transport(*responses: httpx.Response, seen: list[httpx.Request] | None = Non
 
 
 def ok() -> httpx.Response:
-    return httpx.Response(200, json={"model": "original", "scores": SCORES})
+    return httpx.Response(200, json={"model": "detoxify", "scores": SCORES})
 
 
 def test_calls_production_by_default_and_trims_a_trailing_slash() -> None:
@@ -156,9 +156,9 @@ def test_keeps_each_models_answer_for_a_text_apart_and_no_models_with_the_defaul
     bodies: list[dict[str, str]] = []
     client = detoxify_sh.Detoxify(http_client=httpx.Client(transport=by_model(bodies)))
     for _ in range(2):
-        assert client.analyze("hi").model == "original"
+        assert client.analyze("hi").model == "detoxify"
         assert client.analyze("hi", model="textdetox").scores == detoxify_sh.Scores(toxicity=0.9)
-        assert client.analyze("hi", model="original").scores == detoxify_sh.Scores(**SCORES)
+        assert client.analyze("hi", model="detoxify").scores == detoxify_sh.Scores(**SCORES)
     # A text that looks like a model and a text is still only a text.
     client.analyze("9:textdetoxhi")
     assert bodies == [
@@ -170,10 +170,10 @@ def test_keeps_each_models_answer_for_a_text_apart_and_no_models_with_the_defaul
 
 def test_an_answer_of_the_default_model_with_toxicity_alone_is_a_result() -> None:
     mock = httpx.MockTransport(
-        lambda request: httpx.Response(200, json={"model": "original", "scores": {"toxicity": 0.4}})
+        lambda request: httpx.Response(200, json={"model": "detoxify", "scores": {"toxicity": 0.4}})
     )
     result = detoxify_sh.Detoxify(http_client=httpx.Client(transport=mock)).analyze("hi")
-    assert result == detoxify_sh.AnalyzeResult(model="original", scores=detoxify_sh.Scores(toxicity=0.4))
+    assert result == detoxify_sh.AnalyzeResult(model="detoxify", scores=detoxify_sh.Scores(toxicity=0.4))
 
 
 def test_the_async_client_keeps_models_apart_too() -> None:
@@ -185,13 +185,13 @@ def test_the_async_client_keeps_models_apart_too() -> None:
         ) as client:
             for _ in range(2):
                 assert (await client.analyze("hi")).scores == detoxify_sh.Scores(toxicity=0.9)
-                assert (await client.analyze("hi", model="original")).scores.insult == 0.1
-                assert [each.model for each in await client.analyze_segments("hi", model="another")] == ["original"]
+                assert (await client.analyze("hi", model="detoxify")).scores.insult == 0.1
+                assert [each.model for each in await client.analyze_segments("hi", model="another")] == ["detoxify"]
 
     asyncio.run(run())
     assert bodies == [
         {"text": "hi", "model": "textdetox"},
-        {"text": "hi", "model": "original"},
+        {"text": "hi", "model": "detoxify"},
         {"text": "hi", "model": "another"},
     ]
 
@@ -203,8 +203,8 @@ def test_takes_a_model_for_every_call_which_a_call_may_replace_and_refuses_one_t
     assert detoxify_sh.Detoxify().model is None
     client.analyze("hi")
     client.analyze("hi", model="another")
-    client.analyze_segments("hi", model="original")
-    assert [body.get("model") for body in bodies] == ["textdetox", "another", "original"]
+    client.analyze_segments("hi", model="detoxify")
+    assert [body.get("model") for body in bodies] == ["textdetox", "another", "detoxify"]
     for wrong in ("", 7):
         with pytest.raises(detoxify_sh.DetoxifyError) as raised:
             detoxify_sh.Detoxify(model=wrong)  # type: ignore[arg-type]
@@ -745,14 +745,14 @@ def test_sends_a_get_with_no_body_and_no_content_type_for_a_result() -> None:
 
 def test_a_result_is_typed_and_frozen() -> None:
     answers = transport(
-        httpx.Response(200, json={"id": "abc", "status": "completed", "result": {"model": "original", "scores": SCORES}}),
+        httpx.Response(200, json={"id": "abc", "status": "completed", "result": {"model": "detoxify", "scores": SCORES}}),
         httpx.Response(200, json={"id": "abc", "status": "failed", "error": {"code": "analysis_failed", "message": "No."}}),
     )
     client = detoxify_sh.Detoxify("dtx_test", http_client=httpx.Client(transport=answers))
 
     completed = client.get_result("abc")
     assert completed.status == "completed" and completed.error is None
-    assert completed.result == detoxify_sh.AnalyzeResult(model="original", scores=detoxify_sh.Scores(**SCORES))
+    assert completed.result == detoxify_sh.AnalyzeResult(model="detoxify", scores=detoxify_sh.Scores(**SCORES))
     failed = client.get_result("abc")
     assert failed.status == "failed" and failed.result is None
     assert failed.error == detoxify_sh.ResultError(code="analysis_failed", message="No.")

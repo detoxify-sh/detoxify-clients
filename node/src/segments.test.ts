@@ -65,7 +65,7 @@ describe("a long text", () => {
       sent.push((JSON.parse(init!.body as string) as { text: string }).text);
 
       return new Response(
-        JSON.stringify({ model: "original", scores: answers[sent.length - 1] ?? answers.at(-1) }),
+        JSON.stringify({ model: "detoxify", scores: answers[sent.length - 1] ?? answers.at(-1) }),
         { status: 200 },
       );
     };
@@ -79,15 +79,15 @@ describe("a long text", () => {
 
     expect(sent).toHaveLength(2);
     expect(sent.join("")).toBe(long);
-    expect(result).toEqual({ model: "original", scores: scores(0.9, 0.7) });
+    expect(result).toEqual({ model: "detoxify", scores: scores(0.9, 0.7) });
   });
 
   it("gives analyzeSegments one result per segment, and a list of one for a short text", async () => {
     const { client } = clientWith([scores(0.9, 0.2), scores(0.3, 0.7)]);
 
     expect(await client.analyzeSegments(long)).toEqual([
-      { model: "original", scores: scores(0.9, 0.2) },
-      { model: "original", scores: scores(0.3, 0.7) },
+      { model: "detoxify", scores: scores(0.9, 0.2) },
+      { model: "detoxify", scores: scores(0.3, 0.7) },
     ]);
     expect(await client.analyzeSegments("short")).toHaveLength(1);
   });

@@ -6,7 +6,7 @@ from typing import Callable, Literal, Protocol
 #: What every key starts with. The version is here, so a later format never reads as this one.
 CACHE_KEY_PREFIX = "detoxify:v4:"
 # The model a request that names none is scored by.
-DEFAULT_MODEL = "original"
+DEFAULT_MODEL = "detoxify"
 #: How long, in seconds, a store is asked to keep a result: six hours.
 DEFAULT_CACHE_TTL_SECONDS = 6 * 60 * 60
 #: How long, in seconds, one read or write of a store may take.

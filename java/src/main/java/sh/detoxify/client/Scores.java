@@ -4,7 +4,7 @@ import java.util.Objects;
 
 /**
  * Probabilities from 0 to 1 that the text is each of these. Which there are depends on the
- * model: the default model ({@code original}) has the first six, {@code unbiased} has all
+ * model: the default model ({@code detoxify}) has the first six, {@code unbiased} has all
  * seven, and another may have only {@link #getToxicity()}. A score the model does not return is
  * null.
  */

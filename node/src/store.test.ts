@@ -44,7 +44,7 @@ const scores = {
   insult: 0.1,
   identity_attack: 0.1,
 };
-const stored = JSON.stringify({ model: "original", scores });
+const stored = JSON.stringify({ model: "detoxify", scores });
 
 /** A fetch that answers every call with the same result, and counts the texts it was sent. */
 function recording() {
@@ -94,7 +94,7 @@ describe("the shared cache format", () => {
   });
 
   it("has one key for no model and for the default model named", async () => {
-    expect(await cacheKey("https://api.example.test", "hello", "original")).toBe(
+    expect(await cacheKey("https://api.example.test", "hello", "detoxify")).toBe(
       await cacheKey("https://api.example.test", "hello"),
     );
     expect(await cacheKey("https://api.example.test", "hello", "textdetox")).not.toBe(
@@ -103,8 +103,8 @@ describe("the shared cache format", () => {
   });
 
   it("reads an answer of the default model with toxicity alone", () => {
-    expect(decodeResult('{"model":"original","scores":{"toxicity":0.4}}')).toEqual({
-      model: "original",
+    expect(decodeResult('{"model":"detoxify","scores":{"toxicity":0.4}}')).toEqual({
+      model: "detoxify",
       scores: { toxicity: 0.4 },
     });
   });
@@ -179,15 +179,15 @@ describe("a cache store", () => {
     };
     const client = new Detoxify({ baseUrl: "https://api.example.test", cache: store, fetch });
 
-    expect((await client.analyze("hello")).model).toBe("original");
+    expect((await client.analyze("hello")).model).toBe("detoxify");
     expect(await client.analyze("hello", { model: "textdetox" })).toEqual({
       model: "textdetox",
       scores: { toxicity: 0.9 },
     });
     // Each again: answered by the store, one entry each. The default named is no model named.
     await client.analyze("hello");
-    expect(await client.analyze("hello", { model: "original" })).toEqual({
-      model: "original",
+    expect(await client.analyze("hello", { model: "detoxify" })).toEqual({
+      model: "detoxify",
       scores,
     });
     expect((await client.analyze("hello", { model: "textdetox" })).scores).toEqual({
@@ -238,7 +238,7 @@ describe("a cache store", () => {
 
       entries.set(key, value);
       expect(await new Detoxify({ fetch, cache: store }).analyze("hi")).toEqual({
-        model: "original",
+        model: "detoxify",
         scores,
       });
       expect(texts, value).toEqual(["hi"]);
@@ -272,7 +272,7 @@ describe("a cache store", () => {
           reported.push(`${operation}: ${(error as Error).message}`),
       });
 
-      expect((await client.analyze("hi")).model).toBe("original");
+      expect((await client.analyze("hi")).model).toBe("detoxify");
       expect(texts).toEqual(["hi"]);
       expect(reported).toEqual(["get: down", "set: down"]);
     }
@@ -290,7 +290,7 @@ describe("a cache store", () => {
     });
     const started = performance.now();
 
-    expect((await client.analyze("hi")).model).toBe("original");
+    expect((await client.analyze("hi")).model).toBe("detoxify");
     expect(performance.now() - started).toBeLessThan(DEFAULT_CACHE_TIMEOUT_MS);
     expect(texts).toEqual(["hi"]);
     expect(reported).toEqual(["get", "set"]);
@@ -306,7 +306,7 @@ describe("a cache store", () => {
       },
     });
 
-    expect((await client.analyze("hi")).model).toBe("original");
+    expect((await client.analyze("hi")).model).toBe("detoxify");
   });
 
   it("refuses a time limit that is not more than 0", () => {

@@ -12,7 +12,7 @@ const MaxTextLength = 12_000
 
 // The longest text each model takes. A model that costs more to run takes less at once.
 var maxTextLengths = map[string]int{
-	originalModel:  MaxTextLength,
+	defaultModel:   MaxTextLength,
 	"unbiased":     2_000,
 	"multilingual": 12_000,
 	"textdetox":    1_500,

@@ -72,7 +72,7 @@ def scores(toxicity: float, insult: float) -> dict[str, float]:
 
 
 def result(toxicity: float, insult: float) -> detoxify_sh.AnalyzeResult:
-    return detoxify_sh.AnalyzeResult(model="original", scores=detoxify_sh.Scores(**scores(toxicity, insult)))
+    return detoxify_sh.AnalyzeResult(model="detoxify", scores=detoxify_sh.Scores(**scores(toxicity, insult)))
 
 
 LONG = "First part. " * 900 + "Second part. " * 600
@@ -83,7 +83,7 @@ def answering(*answers: dict[str, float]) -> tuple[httpx.MockTransport, list[str
 
     def handle(request: httpx.Request) -> httpx.Response:
         sent.append(json.loads(request.content)["text"])
-        return httpx.Response(200, json={"model": "original", "scores": answers[min(len(sent), len(answers)) - 1]})
+        return httpx.Response(200, json={"model": "detoxify", "scores": answers[min(len(sent), len(answers)) - 1]})
 
     return httpx.MockTransport(handle), sent
 
@@ -112,7 +112,7 @@ def test_splits_at_the_limit_of_the_model_in_force_and_at_the_default_for_one_it
     assert limit < units(text) < MAX_TEXT_LENGTH
     client, sent = client_with(scores(0.1, 0.1), cache=False)
     client.analyze(text)
-    client.analyze(text, model="original")
+    client.analyze(text, model="detoxify")
     client.analyze(text, model="a-later-model")
     assert sent == [text] * 3
     del sent[:]

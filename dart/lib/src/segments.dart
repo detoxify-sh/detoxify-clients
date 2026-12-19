@@ -4,7 +4,7 @@ const maxTextLength = 12000;
 
 /// The longest text each model takes. A model that costs more to run takes less at once.
 const maxTextLengths = <String, int>{
-  'original': maxTextLength,
+  'detoxify': maxTextLength,
   'unbiased': 2000,
   'multilingual': 12000,
   'textdetox': 1500,

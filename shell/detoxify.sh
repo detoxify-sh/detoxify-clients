@@ -9,14 +9,14 @@
 
 set -u
 
-VERSION="2.1.1"
+VERSION="2.1.2"
 PROGRAM="detoxify.sh"
 
 DEFAULT_BASE_URL="https://api.detoxify.sh"
 # The longest text the API takes in one request, in UTF-16 code units, when no model is named.
 MAX_TEXT_LENGTH=12000
 # The longest text each model takes. A model that costs more to run takes less at once.
-MAX_TEXT_LENGTHS="original=12000 unbiased=2000 multilingual=12000 textdetox=1500 granite=12000"
+MAX_TEXT_LENGTHS="detoxify=12000 unbiased=2000 multilingual=12000 textdetox=1500 granite=12000"
 # No wait between tries is longer than this, whatever Retry-After says.
 MAX_RETRY_AFTER=60
 CACHE_MAX_AGE=21600
@@ -41,7 +41,7 @@ Usage:
            --webhook-signature SIGNATURE < body
 
 Prints the scores as JSON:
-  {"model":"original","scores":{"toxicity":0.0007,"severe_toxicity":0.0001,...}}
+  {"model":"detoxify","scores":{"toxicity":0.0007,"severe_toxicity":0.0001,...}}
 Only toxicity is always there. The others depend on the model: another than the
 default may have only toxicity, or a seventh, sexual_explicit.
 
@@ -1343,7 +1343,7 @@ sha256() {
 # an entry of an earlier format is not found.
 cache_key() {
   hash=$({
-    printf '%s\n%s\n' "$base_url" "${model:-original}"
+    printf '%s\n%s\n' "$base_url" "${model:-detoxify}"
     cat "$1"
   } | sha256)
   case $hash in
@@ -1452,7 +1452,7 @@ needs_hasher() {
 if [ -n "$result_id_only" ]; then
   needs_hasher --result-id
   id=$({
-    printf '%s\000' "${model:-original}"
+    printf '%s\000' "${model:-detoxify}"
     clean_text "$work/text"
   } | sha256)
   if [ -z "$quiet" ]; then

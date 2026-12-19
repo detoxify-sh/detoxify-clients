@@ -77,7 +77,7 @@ defmodule DetoxifySh.Client do
   @create_options [:expires_in, :allowed_origins, :device_key, :max_units, :label]
 
   # The model that scores a request naming none.
-  @original_model "original"
+  @default_model "detoxify"
 
   # How long wait_for_result/3 waits for a result unless told otherwise, and the waits between
   # its asks: half a second, doubling, never over five. All in milliseconds.
@@ -505,7 +505,7 @@ defmodule DetoxifySh.Client do
     # not only per text: a client of one address never answers from another's results. One
     # model's result is never another's, and no model is the default model, as it is to the
     # API.
-    key = {client.base_url, model || @original_model, text}
+    key = {client.base_url, model || @default_model, text}
 
     case client.cache && Cache.get(client.cache, key) do
       {:ok, result} ->

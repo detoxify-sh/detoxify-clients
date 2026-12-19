@@ -66,7 +66,7 @@ defmodule DetoxifySh.Cache.Store do
 
   @key_prefix "detoxify:v4:"
   # The model that scores a request naming none.
-  @default_model "original"
+  @default_model "detoxify"
   @ttl_seconds 6 * 60 * 60
   @timeout 250
 
@@ -82,7 +82,7 @@ defmodule DetoxifySh.Cache.Store do
   @doc """
   The key a result is kept under: a hash of the API's address, the model and the text, never
   the text itself, so a store holds nothing a person wrote. `model` is the model the request
-  names, or `nil` when it names none, which is the default model (`"original"`): the two are
+  names, or `nil` when it names none, which is the default model (`"detoxify"`): the two are
   one request to the API, and have one key.
   """
   @spec key(String.t(), String.t(), String.t() | nil) :: String.t()

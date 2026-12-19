@@ -112,7 +112,7 @@ device-locked key.
 
 ## Models
 
-The API scores with its default model, `original`, unless you name another: for every call of a
+The API scores with its default model, `detoxify`, unless you name another: for every call of a
 client, or for one call, which wins over the client's.
 
 ```php
@@ -122,7 +122,7 @@ $result = $detoxify->analyze('Ты замечательный человек');
 $result->scores->toxicity; // 0.0012
 $result->scores->insult; // null: this model does not give it
 
-$detoxify->analyze($comment, model: 'original'); // this call only
+$detoxify->analyze($comment, model: 'detoxify'); // this call only
 ```
 
 `textdetox` reads many languages and returns only `toxicity`. The other five scores are null,
@@ -394,7 +394,7 @@ $detoxify = new Client(cache: new Psr16Store($cache));
 What a store holds:
 
 - **The key is a hash, never the text**: `detoxify:v4:` and the SHA-256 of the API's address,
-  the model and the text. A call that names no model and one that names `original` share a
+  the model and the text. A call that names no model and one that names `detoxify` share a
   key. The value is the scores as JSON.
 - **Every Detoxify client uses the same keys and values**, so services in different languages
   share one store. `Psr16Store` is the exception: PSR-16 does not allow `:` in a key, so its

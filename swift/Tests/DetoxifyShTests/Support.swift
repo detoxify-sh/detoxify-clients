@@ -173,7 +173,7 @@ final class StubProtocol: URLProtocol, @unchecked Sendable {
 func scoresBody(toxicity: Double = 0.1) -> Data {
     Data(
         """
-        {"model":"original","scores":{"toxicity":\(toxicity),"severe_toxicity":0.1,"obscene":0.1,\
+        {"model":"detoxify","scores":{"toxicity":\(toxicity),"severe_toxicity":0.1,"obscene":0.1,\
         "threat":0.1,"insult":0.1,"identity_attack":0.1}}
         """.utf8
     )

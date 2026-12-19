@@ -80,7 +80,7 @@ class Scores:
     """Probabilities from 0 to 1 that the text is each of these.
 
     ``toxicity`` is always there. The others are the ones the model's answer had: the default
-    model (``original``) answers with the first six, ``unbiased`` with all seven, and another
+    model (``detoxify``) answers with the first six, ``unbiased`` with all seven, and another
     may answer with ``toxicity`` alone. A score the answer did not have is None.
     """
 
@@ -407,7 +407,7 @@ class Detoxify(_Base):
 
     ``model`` names the model to score with, for every call that does not name one itself:
     ``"textdetox"``, say, which reads many languages, returns only ``toxicity``, needs a paid
-    plan and costs more units. Default: none, which is the API's default model (``original``).
+    plan and costs more units. Default: none, which is the API's default model (``detoxify``).
 
     A text longer than the model takes in one request (``MAX_TEXT_LENGTHS``) is sent as several,
     cut between sentences where it can be. Each segment is a request of its own, and is

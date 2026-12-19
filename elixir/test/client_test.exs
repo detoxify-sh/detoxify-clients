@@ -73,18 +73,18 @@ defmodule DetoxifySh.ClientTest do
 
       body =
         case Jason.decode!(request.body) do
-          %{"model" => model} when model != "original" ->
+          %{"model" => model} when model != "detoxify" ->
             %{model: model, scores: %{toxicity: 0.9}}
 
           _ ->
-            %{model: "original", scores: @six}
+            %{model: "detoxify", scores: @six}
         end
 
       {request, Req.Response.new(status: 200, body: Jason.encode!(body))}
     end
   end
 
-  defp ok, do: {200, [], Jason.encode!(%{model: "original", scores: @scores})}
+  defp ok, do: {200, [], Jason.encode!(%{model: "detoxify", scores: @scores})}
 
   defp error(status, code, extra \\ %{}) do
     {status, [], Jason.encode!(%{error: Map.merge(%{code: code, message: "Message."}, extra)})}
@@ -169,7 +169,7 @@ defmodule DetoxifySh.ClientTest do
 
   describe "analyze" do
     test "returns the result as structs, with every score a float" do
-      assert {:ok, %DetoxifySh.Result{model: "original", scores: scores}} =
+      assert {:ok, %DetoxifySh.Result{model: "detoxify", scores: scores}} =
                DetoxifySh.analyze(client([ok()]), "hello")
 
       assert %DetoxifySh.Scores{toxicity: 0.5, threat: +0.0} = scores
@@ -255,8 +255,8 @@ defmodule DetoxifySh.ClientTest do
       assert %DetoxifySh.Result{model: "another"} =
                DetoxifySh.analyze!(client, "hi", model: "another")
 
-      assert [%DetoxifySh.Result{model: "original", scores: %{insult: 0.3}}] =
-               DetoxifySh.analyze_segments!(client, "hi", model: "original")
+      assert [%DetoxifySh.Result{model: "detoxify", scores: %{insult: 0.3}}] =
+               DetoxifySh.analyze_segments!(client, "hi", model: "detoxify")
 
       # A call that names none, or nil, is the client's.
       DetoxifySh.analyze(client, "hi", model: nil)
@@ -264,7 +264,7 @@ defmodule DetoxifySh.ClientTest do
       assert bodies() == [
                %{"text" => "hi", "model" => "textdetox"},
                %{"text" => "hi", "model" => "another"},
-               %{"text" => "hi", "model" => "original"},
+               %{"text" => "hi", "model" => "detoxify"},
                %{"text" => "hi", "model" => "textdetox"}
              ]
     end
@@ -291,15 +291,15 @@ defmodule DetoxifySh.ClientTest do
       assert {:error, %DetoxifySh.Error{code: "unexpected_response"}} =
                DetoxifySh.analyze(client, "hi", model: "textdetox")
 
-      client = client([one.("original", %{insult: 0.3})], cache: false)
+      client = client([one.("detoxify", %{insult: 0.3})], cache: false)
 
       assert {:error, %DetoxifySh.Error{code: "unexpected_response"}} =
                DetoxifySh.analyze(client, "hi")
 
       # The default model's answer is read like any other's: toxicity alone is a result.
-      client = client([one.("original", %{toxicity: 0.3})], cache: false)
+      client = client([one.("detoxify", %{toxicity: 0.3})], cache: false)
 
-      assert {:ok, %{model: "original", scores: %DetoxifySh.Scores{toxicity: 0.3, insult: nil}}} =
+      assert {:ok, %{model: "detoxify", scores: %DetoxifySh.Scores{toxicity: 0.3, insult: nil}}} =
                DetoxifySh.analyze(client, "hi")
 
       # Whichever of the known scores a later model answers with as numbers, and nothing else.
@@ -314,7 +314,7 @@ defmodule DetoxifySh.ClientTest do
     test "has its own longest text, and one unknown here the default's" do
       assert DetoxifySh.max_text_lengths() ==
                %{
-                 "original" => 12_000,
+                 "detoxify" => 12_000,
                  "unbiased" => 2_000,
                  "multilingual" => 12_000,
                  "textdetox" => 1_500,
@@ -391,7 +391,7 @@ defmodule DetoxifySh.ClientTest do
     end
 
     defp answer(scores) do
-      {200, [], Jason.encode!(%{model: "original", scores: Map.from_struct(scores)})}
+      {200, [], Jason.encode!(%{model: "detoxify", scores: Map.from_struct(scores)})}
     end
 
     defp answers, do: [answer(scores(0.9, 0.2)), answer(scores(0.3, 0.7))]
@@ -400,7 +400,7 @@ defmodule DetoxifySh.ClientTest do
 
     test "is sent in segments, and analyze returns each score's highest" do
       assert {:ok, result} = DetoxifySh.analyze(client(answers()), @long)
-      assert result == %DetoxifySh.Result{model: "original", scores: scores(0.9, 0.7)}
+      assert result == %DetoxifySh.Result{model: "detoxify", scores: scores(0.9, 0.7)}
 
       assert [_first, _second] = sent = sent()
       assert Enum.join(sent) == @long
@@ -412,8 +412,8 @@ defmodule DetoxifySh.ClientTest do
       assert DetoxifySh.analyze_segments(client, @long) ==
                {:ok,
                 [
-                  %DetoxifySh.Result{model: "original", scores: scores(0.9, 0.2)},
-                  %DetoxifySh.Result{model: "original", scores: scores(0.3, 0.7)}
+                  %DetoxifySh.Result{model: "detoxify", scores: scores(0.9, 0.2)},
+                  %DetoxifySh.Result{model: "detoxify", scores: scores(0.3, 0.7)}
                 ]}
 
       assert {:ok, [%DetoxifySh.Result{}]} = DetoxifySh.analyze_segments(client, "short")
@@ -486,13 +486,13 @@ defmodule DetoxifySh.ClientTest do
       client = client([], req_options: [adapter: ModelApi])
 
       for _round <- 1..2 do
-        assert {:ok, %{model: "original"} = plain} = DetoxifySh.analyze(client, "hi")
+        assert {:ok, %{model: "detoxify"} = plain} = DetoxifySh.analyze(client, "hi")
 
         assert {:ok, %{scores: %DetoxifySh.Scores{toxicity: 0.9, insult: nil}}} =
                  DetoxifySh.analyze(client, "hi", model: "textdetox")
 
         # The default model named is no model named: one entry, so never sent.
-        assert {:ok, ^plain} = DetoxifySh.analyze(client, "hi", model: "original")
+        assert {:ok, ^plain} = DetoxifySh.analyze(client, "hi", model: "detoxify")
       end
 
       # The client's own model and a call's are one model, and one entry.
@@ -556,7 +556,7 @@ defmodule DetoxifySh.ClientTest do
               Req.Response.new(status: 202, body: Jason.encode!(body))
 
             _ ->
-              body = %{model: "original", scores: %{toxicity: 0.5}}
+              body = %{model: "detoxify", scores: %{toxicity: 0.5}}
               Req.Response.new(status: 200, body: Jason.encode!(body))
           end
 
@@ -750,7 +750,7 @@ defmodule DetoxifySh.ClientTest do
          Jason.encode!(%{
            id: "abc",
            status: "completed",
-           result: %{model: "original", scores: @scores}
+           result: %{model: "detoxify", scores: @scores}
          })}
 
       responses = List.duplicate(pending(), 6) ++ [completed]
@@ -846,7 +846,7 @@ defmodule DetoxifySh.ClientTest do
         {status, body} =
           if authorization == "Bearer dtxp_1",
             do: {401, %{error: %{code: "publishable_key_expired", message: "Expired."}}},
-            else: {200, %{model: "original", scores: %{}}}
+            else: {200, %{model: "detoxify", scores: %{}}}
 
         scores = for field <- DetoxifySh.Scores.fields(), into: %{}, do: {field, 0.1}
         body = if status == 200, do: %{body | scores: scores}, else: body

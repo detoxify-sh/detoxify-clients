@@ -3,7 +3,7 @@
     "What every client must do with no request at all: compute the id a text's result has, and check that a webhook delivery is genuine. Every client checks itself against this file in its own tests, and a test ties the file to the API's contract.",
     "whitespace: the code points the API treats as whitespace when it cleans a text (JavaScript's). A client lists them itself: no language's own idea of whitespace, or of trimming, is the same set.",
     "Cleaning a text: every whitespace code point is removed from both ends, and each run of them inside becomes one space (U+0020). The API cleans every text this way before it measures, scores or names it.",
-    "resultId(text, model): the SHA-256, in lower-case hex, of the UTF-8 bytes of the model's name, one zero byte (U+0000), and the cleaned text. The model is 'original' when none is given (null here), and any other name is used as given, known to the client or not. It is the id submit answers with for that text and model, and needs no client, key or mode. resultIds lists text, model and id.",
+    "resultId(text, model): the SHA-256, in lower-case hex, of the UTF-8 bytes of the model's name, one zero byte (U+0000), and the cleaned text. The model is 'detoxify' when none is given (null here), and any other name is used as given, known to the client or not. It is the id submit answers with for that text and model, and needs no client, key or mode. resultIds lists text, model and id.",
     "A delivery is a POST with a JSON body and three headers: webhook-id, webhook-timestamp (seconds since 1970, decimal digits) and webhook-signature. The signature is 'v1=' and the HMAC-SHA256, in lower-case hex, keyed by the UTF-8 bytes of the webhook's secret exactly as given (its 'whsec_' prefix included), of: the id, a full stop, the timestamp as it was sent, a full stop, and the body's bytes exactly as received. signatures lists secret, id, timestamp, body and signature.",
     "verifyWebhook(secret, headers, body), with options for the tolerance in seconds (300 when not given) and for the present time, so a test can set it (now here, seconds since 1970). It needs no client, key or mode. Header names are matched whatever their case. All three headers must be there. The timestamp must be decimal digits only, and no further than the tolerance from now, before or after (exactly the tolerance is still good). The signature header is one or more entries separated by spaces; entries that do not start 'v1=' are ignored, and the delivery is genuine when any 'v1=' entry equals the expected signature, compared in constant time.",
     "Only then is the body parsed. It must be a JSON object with strings id, type, created, environment and result_id. The answer is the event: {id, type, created, environment, resultId, result, error}. result is {model, scores}, read by the rule every result is read by (cases.json), when the body has one that passes it, and absent otherwise; error is {code, message} when the body has one with both as strings, and absent otherwise. type is returned as it was sent, known to the client or not.",
@@ -18,13 +18,13 @@
       "name": "plain",
       "text": "You are a wonderful person",
       "model": null,
-      "id": "5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570"
+      "id": "072355183c98d44a914a2e47c600f81bd1ed70fe2c3e8cb32f501b8c6ac4848e"
     },
     {
       "name": "the default model, named",
       "text": "You are a wonderful person",
-      "model": "original",
-      "id": "5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570"
+      "model": "detoxify",
+      "id": "072355183c98d44a914a2e47c600f81bd1ed70fe2c3e8cb32f501b8c6ac4848e"
     },
     {
       "name": "another model",
@@ -36,31 +36,31 @@
       "name": "padding and runs",
       "text": "  You   are a\twonderful\r\n person \n",
       "model": null,
-      "id": "5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570"
+      "id": "072355183c98d44a914a2e47c600f81bd1ed70fe2c3e8cb32f501b8c6ac4848e"
     },
     {
       "name": "every whitespace character in one run",
       "text": "a\t\n\u000b\f\r                  　﻿b",
       "model": null,
-      "id": "0426404adbdd317058c04fd90e776cb00b32a2bb40bb9dfd098060c59120a550"
+      "id": "d696da0954548578b7638e590ca8c2ac340871bcfb33b732a3443e606830cf80"
     },
     {
       "name": "each whitespace character alone",
       "text": "x\tx\nx\u000bx\fx\rx x x x x x x x x x x x x x x x x x x　x﻿y",
       "model": null,
-      "id": "a535ef41619fea02b3f2f07ab2bf5c7ffb6b0afabe6ee4e6690399781b3e8bc6"
+      "id": "325ddf0abc90943f71411d554c6f7f5c182e89e610da7e799244db270484be0c"
     },
     {
       "name": "whitespace at both ends",
       "text": "　﻿ hello   ",
       "model": null,
-      "id": "71c69a1b88eed89f6d376c7069c8e0dac2ac871ea9b7fe0075467e3a57cddef0"
+      "id": "b4e7abf42b041b1840bb6232483d3daddac3d530c4223db84ece3e435b072940"
     },
     {
       "name": "not whitespace: zero width space, next line, mongolian vowel separator",
       "text": "a​bc᠎d",
       "model": null,
-      "id": "d342eafc4327f9c25805f0b02a5f2b563f7b994353a8654ad7e8423846b8c017"
+      "id": "1563632659626f7e8fe6e3886834c4c0d0ada96a8b416b682d0ae75941be808c"
     },
     {
       "name": "accents and astral characters",
@@ -78,13 +78,13 @@
       "name": "nothing left after cleaning",
       "text": " \t\n ",
       "model": null,
-      "id": "105ae3c7f6425da7e89e74013c5fec1353270e5085621840a2f95039a5d6448b"
+      "id": "e95560f2cfbbad1d7d1051923112e475639ab098599bb61cc5c6313f339c56a6"
     },
     {
       "name": "empty",
       "text": "",
       "model": null,
-      "id": "105ae3c7f6425da7e89e74013c5fec1353270e5085621840a2f95039a5d6448b"
+      "id": "e95560f2cfbbad1d7d1051923112e475639ab098599bb61cc5c6313f339c56a6"
     }
   ],
   "signatures": [
@@ -92,15 +92,15 @@
       "secret": "whsec_conformance_0123456789abcdefghijklmnopqrstuvw",
       "id": "dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10",
       "timestamp": 1798804800,
-      "body": "{\"id\":\"dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10\",\"type\":\"analysis.completed\",\"created\":\"2027-01-01T12:00:00.000Z\",\"environment\":\"production\",\"result_id\":\"5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570\",\"result\":{\"model\":\"original\",\"scores\":{\"toxicity\":0.0007,\"severe_toxicity\":0.0001,\"obscene\":0.0002,\"threat\":0.00014,\"insult\":0.00018,\"identity_attack\":0.00014}}}",
-      "signature": "v1=b6e1c119dcc2265345634491fefc4196035850e4fffb70f299698fcd39c3bcc8"
+      "body": "{\"id\":\"dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10\",\"type\":\"analysis.completed\",\"created\":\"2027-01-01T12:00:00.000Z\",\"environment\":\"production\",\"result_id\":\"072355183c98d44a914a2e47c600f81bd1ed70fe2c3e8cb32f501b8c6ac4848e\",\"result\":{\"model\":\"detoxify\",\"scores\":{\"toxicity\":0.0007,\"severe_toxicity\":0.0001,\"obscene\":0.0002,\"threat\":0.00014,\"insult\":0.00018,\"identity_attack\":0.00014}}}",
+      "signature": "v1=da6bf023acaa80d0af69121458c9735178235d92c31d51e3385de06366752327"
     },
     {
       "secret": "whsec_conformance_0123456789abcdefghijklmnopqrstuvw",
       "id": "dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10",
       "timestamp": 1798804800,
-      "body": "{\"id\":\"dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10\",\"type\":\"analysis.failed\",\"created\":\"2027-01-01T12:00:00.000Z\",\"environment\":\"development\",\"result_id\":\"5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570\",\"error\":{\"code\":\"analysis_timeout\",\"message\":\"The analysis timed out. Retry.\"}}",
-      "signature": "v1=f67c835220286f99e7a4638173a33bed7b68f1f500e8f797f1e058a4f896f4ab"
+      "body": "{\"id\":\"dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10\",\"type\":\"analysis.failed\",\"created\":\"2027-01-01T12:00:00.000Z\",\"environment\":\"development\",\"result_id\":\"072355183c98d44a914a2e47c600f81bd1ed70fe2c3e8cb32f501b8c6ac4848e\",\"error\":{\"code\":\"analysis_timeout\",\"message\":\"The analysis timed out. Retry.\"}}",
+      "signature": "v1=7ef9f4e4c26dc31eb1d3bf50986374a658a7b920576447338a687f7ef28aa831"
     },
     {
       "secret": "whsec_other",
@@ -113,8 +113,8 @@
       "secret": "a secret of more than sixty-four bytes, which HMAC hashes before it uses it as a key: éèê",
       "id": "dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10",
       "timestamp": 1798804800,
-      "body": "{\"id\":\"dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10\",\"type\":\"analysis.failed\",\"created\":\"2027-01-01T12:00:00.000Z\",\"environment\":\"production\",\"result_id\":\"5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570\",\"error\":{\"code\":\"analysis_failed\",\"message\":\"Échec 😀 — réessayez\"}}",
-      "signature": "v1=c73f95118bee8c3a7955a5772c616d4fb5deed48473dabb1d096d65cdc79b55b"
+      "body": "{\"id\":\"dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10\",\"type\":\"analysis.failed\",\"created\":\"2027-01-01T12:00:00.000Z\",\"environment\":\"production\",\"result_id\":\"072355183c98d44a914a2e47c600f81bd1ed70fe2c3e8cb32f501b8c6ac4848e\",\"error\":{\"code\":\"analysis_failed\",\"message\":\"Échec 😀 — réessayez\"}}",
+      "signature": "v1=b852d6f00fbfed18a254a57e8b7d2648afb9498bd02baa5eff98b7b59fe506a8"
     }
   ],
   "verifications": [
@@ -124,9 +124,9 @@
       "headers": {
         "webhook-id": "dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10",
         "webhook-timestamp": "1798804800",
-        "webhook-signature": "v1=b6e1c119dcc2265345634491fefc4196035850e4fffb70f299698fcd39c3bcc8"
+        "webhook-signature": "v1=da6bf023acaa80d0af69121458c9735178235d92c31d51e3385de06366752327"
       },
-      "body": "{\"id\":\"dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10\",\"type\":\"analysis.completed\",\"created\":\"2027-01-01T12:00:00.000Z\",\"environment\":\"production\",\"result_id\":\"5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570\",\"result\":{\"model\":\"original\",\"scores\":{\"toxicity\":0.0007,\"severe_toxicity\":0.0001,\"obscene\":0.0002,\"threat\":0.00014,\"insult\":0.00018,\"identity_attack\":0.00014}}}",
+      "body": "{\"id\":\"dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10\",\"type\":\"analysis.completed\",\"created\":\"2027-01-01T12:00:00.000Z\",\"environment\":\"production\",\"result_id\":\"072355183c98d44a914a2e47c600f81bd1ed70fe2c3e8cb32f501b8c6ac4848e\",\"result\":{\"model\":\"detoxify\",\"scores\":{\"toxicity\":0.0007,\"severe_toxicity\":0.0001,\"obscene\":0.0002,\"threat\":0.00014,\"insult\":0.00018,\"identity_attack\":0.00014}}}",
       "now": 1798804802,
       "valid": true,
       "event": {
@@ -134,9 +134,9 @@
         "type": "analysis.completed",
         "created": "2027-01-01T12:00:00.000Z",
         "environment": "production",
-        "resultId": "5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570",
+        "resultId": "072355183c98d44a914a2e47c600f81bd1ed70fe2c3e8cb32f501b8c6ac4848e",
         "result": {
-          "model": "original",
+          "model": "detoxify",
           "scores": {
             "toxicity": 0.0007,
             "severe_toxicity": 0.0001,
@@ -154,9 +154,9 @@
       "headers": {
         "webhook-id": "dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10",
         "webhook-timestamp": "1798804800",
-        "webhook-signature": "v1=f67c835220286f99e7a4638173a33bed7b68f1f500e8f797f1e058a4f896f4ab"
+        "webhook-signature": "v1=7ef9f4e4c26dc31eb1d3bf50986374a658a7b920576447338a687f7ef28aa831"
       },
-      "body": "{\"id\":\"dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10\",\"type\":\"analysis.failed\",\"created\":\"2027-01-01T12:00:00.000Z\",\"environment\":\"development\",\"result_id\":\"5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570\",\"error\":{\"code\":\"analysis_timeout\",\"message\":\"The analysis timed out. Retry.\"}}",
+      "body": "{\"id\":\"dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10\",\"type\":\"analysis.failed\",\"created\":\"2027-01-01T12:00:00.000Z\",\"environment\":\"development\",\"result_id\":\"072355183c98d44a914a2e47c600f81bd1ed70fe2c3e8cb32f501b8c6ac4848e\",\"error\":{\"code\":\"analysis_timeout\",\"message\":\"The analysis timed out. Retry.\"}}",
       "now": 1798804800,
       "valid": true,
       "event": {
@@ -164,7 +164,7 @@
         "type": "analysis.failed",
         "created": "2027-01-01T12:00:00.000Z",
         "environment": "development",
-        "resultId": "5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570",
+        "resultId": "072355183c98d44a914a2e47c600f81bd1ed70fe2c3e8cb32f501b8c6ac4848e",
         "error": {
           "code": "analysis_timeout",
           "message": "The analysis timed out. Retry."
@@ -177,9 +177,9 @@
       "headers": {
         "Webhook-Id": "dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10",
         "WEBHOOK-TIMESTAMP": "1798804800",
-        "webhook-Signature": "v1=b6e1c119dcc2265345634491fefc4196035850e4fffb70f299698fcd39c3bcc8"
+        "webhook-Signature": "v1=da6bf023acaa80d0af69121458c9735178235d92c31d51e3385de06366752327"
       },
-      "body": "{\"id\":\"dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10\",\"type\":\"analysis.completed\",\"created\":\"2027-01-01T12:00:00.000Z\",\"environment\":\"production\",\"result_id\":\"5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570\",\"result\":{\"model\":\"original\",\"scores\":{\"toxicity\":0.0007,\"severe_toxicity\":0.0001,\"obscene\":0.0002,\"threat\":0.00014,\"insult\":0.00018,\"identity_attack\":0.00014}}}",
+      "body": "{\"id\":\"dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10\",\"type\":\"analysis.completed\",\"created\":\"2027-01-01T12:00:00.000Z\",\"environment\":\"production\",\"result_id\":\"072355183c98d44a914a2e47c600f81bd1ed70fe2c3e8cb32f501b8c6ac4848e\",\"result\":{\"model\":\"detoxify\",\"scores\":{\"toxicity\":0.0007,\"severe_toxicity\":0.0001,\"obscene\":0.0002,\"threat\":0.00014,\"insult\":0.00018,\"identity_attack\":0.00014}}}",
       "now": 1798804800,
       "valid": true,
       "event": {
@@ -187,9 +187,9 @@
         "type": "analysis.completed",
         "created": "2027-01-01T12:00:00.000Z",
         "environment": "production",
-        "resultId": "5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570",
+        "resultId": "072355183c98d44a914a2e47c600f81bd1ed70fe2c3e8cb32f501b8c6ac4848e",
         "result": {
-          "model": "original",
+          "model": "detoxify",
           "scores": {
             "toxicity": 0.0007,
             "severe_toxicity": 0.0001,
@@ -207,11 +207,11 @@
       "headers": {
         "webhook-id": "dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10",
         "webhook-timestamp": "1798804800",
-        "webhook-signature": "v1=b6e1c119dcc2265345634491fefc4196035850e4fffb70f299698fcd39c3bcc8",
+        "webhook-signature": "v1=da6bf023acaa80d0af69121458c9735178235d92c31d51e3385de06366752327",
         "content-type": "application/json",
         "x-forwarded-for": "203.0.113.7"
       },
-      "body": "{\"id\":\"dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10\",\"type\":\"analysis.completed\",\"created\":\"2027-01-01T12:00:00.000Z\",\"environment\":\"production\",\"result_id\":\"5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570\",\"result\":{\"model\":\"original\",\"scores\":{\"toxicity\":0.0007,\"severe_toxicity\":0.0001,\"obscene\":0.0002,\"threat\":0.00014,\"insult\":0.00018,\"identity_attack\":0.00014}}}",
+      "body": "{\"id\":\"dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10\",\"type\":\"analysis.completed\",\"created\":\"2027-01-01T12:00:00.000Z\",\"environment\":\"production\",\"result_id\":\"072355183c98d44a914a2e47c600f81bd1ed70fe2c3e8cb32f501b8c6ac4848e\",\"result\":{\"model\":\"detoxify\",\"scores\":{\"toxicity\":0.0007,\"severe_toxicity\":0.0001,\"obscene\":0.0002,\"threat\":0.00014,\"insult\":0.00018,\"identity_attack\":0.00014}}}",
       "now": 1798804800,
       "valid": true,
       "event": {
@@ -219,9 +219,9 @@
         "type": "analysis.completed",
         "created": "2027-01-01T12:00:00.000Z",
         "environment": "production",
-        "resultId": "5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570",
+        "resultId": "072355183c98d44a914a2e47c600f81bd1ed70fe2c3e8cb32f501b8c6ac4848e",
         "result": {
-          "model": "original",
+          "model": "detoxify",
           "scores": {
             "toxicity": 0.0007,
             "severe_toxicity": 0.0001,
@@ -239,9 +239,9 @@
       "headers": {
         "webhook-id": "dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10",
         "webhook-timestamp": "1798804800",
-        "webhook-signature": "v2=abcdef v1=0000000000000000000000000000000000000000000000000000000000000000 v1=b6e1c119dcc2265345634491fefc4196035850e4fffb70f299698fcd39c3bcc8"
+        "webhook-signature": "v2=abcdef v1=0000000000000000000000000000000000000000000000000000000000000000 v1=da6bf023acaa80d0af69121458c9735178235d92c31d51e3385de06366752327"
       },
-      "body": "{\"id\":\"dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10\",\"type\":\"analysis.completed\",\"created\":\"2027-01-01T12:00:00.000Z\",\"environment\":\"production\",\"result_id\":\"5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570\",\"result\":{\"model\":\"original\",\"scores\":{\"toxicity\":0.0007,\"severe_toxicity\":0.0001,\"obscene\":0.0002,\"threat\":0.00014,\"insult\":0.00018,\"identity_attack\":0.00014}}}",
+      "body": "{\"id\":\"dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10\",\"type\":\"analysis.completed\",\"created\":\"2027-01-01T12:00:00.000Z\",\"environment\":\"production\",\"result_id\":\"072355183c98d44a914a2e47c600f81bd1ed70fe2c3e8cb32f501b8c6ac4848e\",\"result\":{\"model\":\"detoxify\",\"scores\":{\"toxicity\":0.0007,\"severe_toxicity\":0.0001,\"obscene\":0.0002,\"threat\":0.00014,\"insult\":0.00018,\"identity_attack\":0.00014}}}",
       "now": 1798804800,
       "valid": true,
       "event": {
@@ -249,9 +249,9 @@
         "type": "analysis.completed",
         "created": "2027-01-01T12:00:00.000Z",
         "environment": "production",
-        "resultId": "5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570",
+        "resultId": "072355183c98d44a914a2e47c600f81bd1ed70fe2c3e8cb32f501b8c6ac4848e",
         "result": {
-          "model": "original",
+          "model": "detoxify",
           "scores": {
             "toxicity": 0.0007,
             "severe_toxicity": 0.0001,
@@ -269,9 +269,9 @@
       "headers": {
         "webhook-id": "dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10",
         "webhook-timestamp": "1798804800",
-        "webhook-signature": "v1=7007ca85c76b061158a48f6cd52c03eff817c0f88eb21235b98f41c05810a099"
+        "webhook-signature": "v1=54338f6443b3792d4e16a91578e5f41fba193b858739e949dbf1d0f5499b91de"
       },
-      "body": "{\"id\":\"dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10\",\"type\":\"analysis.failed\",\"created\":\"2027-01-01T12:00:00.000Z\",\"environment\":\"production\",\"result_id\":\"5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570\",\"error\":{\"code\":\"analysis_failed\",\"message\":\"Échec 😀 — réessayez\"}}",
+      "body": "{\"id\":\"dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10\",\"type\":\"analysis.failed\",\"created\":\"2027-01-01T12:00:00.000Z\",\"environment\":\"production\",\"result_id\":\"072355183c98d44a914a2e47c600f81bd1ed70fe2c3e8cb32f501b8c6ac4848e\",\"error\":{\"code\":\"analysis_failed\",\"message\":\"Échec 😀 — réessayez\"}}",
       "now": 1798804800,
       "valid": true,
       "event": {
@@ -279,7 +279,7 @@
         "type": "analysis.failed",
         "created": "2027-01-01T12:00:00.000Z",
         "environment": "production",
-        "resultId": "5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570",
+        "resultId": "072355183c98d44a914a2e47c600f81bd1ed70fe2c3e8cb32f501b8c6ac4848e",
         "error": {
           "code": "analysis_failed",
           "message": "Échec 😀 — réessayez"
@@ -292,9 +292,9 @@
       "headers": {
         "webhook-id": "dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10",
         "webhook-timestamp": "1798804800",
-        "webhook-signature": "v1=cf7590af6337150d8a05b346eda24491b1609ac11fcad7c378ffceb112c6cc8c"
+        "webhook-signature": "v1=5ba2194a49cd5e3acfc5530566b4176791471cdcc7b0b2c2e7b015246454bbb7"
       },
-      "body": "{\"id\":\"dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10\",\"type\":\"analysis.future\",\"created\":\"2027-01-01T12:00:00.000Z\",\"environment\":\"production\",\"result_id\":\"5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570\",\"extra\":true}",
+      "body": "{\"id\":\"dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10\",\"type\":\"analysis.future\",\"created\":\"2027-01-01T12:00:00.000Z\",\"environment\":\"production\",\"result_id\":\"072355183c98d44a914a2e47c600f81bd1ed70fe2c3e8cb32f501b8c6ac4848e\",\"extra\":true}",
       "now": 1798804800,
       "valid": true,
       "event": {
@@ -302,7 +302,7 @@
         "type": "analysis.future",
         "created": "2027-01-01T12:00:00.000Z",
         "environment": "production",
-        "resultId": "5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570"
+        "resultId": "072355183c98d44a914a2e47c600f81bd1ed70fe2c3e8cb32f501b8c6ac4848e"
       }
     },
     {
@@ -311,9 +311,9 @@
       "headers": {
         "webhook-id": "dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10",
         "webhook-timestamp": "1798804800",
-        "webhook-signature": "v1=b6e1c119dcc2265345634491fefc4196035850e4fffb70f299698fcd39c3bcc8"
+        "webhook-signature": "v1=da6bf023acaa80d0af69121458c9735178235d92c31d51e3385de06366752327"
       },
-      "body": "{\"id\":\"dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10\",\"type\":\"analysis.completed\",\"created\":\"2027-01-01T12:00:00.000Z\",\"environment\":\"production\",\"result_id\":\"5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570\",\"result\":{\"model\":\"original\",\"scores\":{\"toxicity\":0.0007,\"severe_toxicity\":0.0001,\"obscene\":0.0002,\"threat\":0.00014,\"insult\":0.00018,\"identity_attack\":0.00014}}}",
+      "body": "{\"id\":\"dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10\",\"type\":\"analysis.completed\",\"created\":\"2027-01-01T12:00:00.000Z\",\"environment\":\"production\",\"result_id\":\"072355183c98d44a914a2e47c600f81bd1ed70fe2c3e8cb32f501b8c6ac4848e\",\"result\":{\"model\":\"detoxify\",\"scores\":{\"toxicity\":0.0007,\"severe_toxicity\":0.0001,\"obscene\":0.0002,\"threat\":0.00014,\"insult\":0.00018,\"identity_attack\":0.00014}}}",
       "now": 1798805100,
       "valid": true,
       "event": {
@@ -321,9 +321,9 @@
         "type": "analysis.completed",
         "created": "2027-01-01T12:00:00.000Z",
         "environment": "production",
-        "resultId": "5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570",
+        "resultId": "072355183c98d44a914a2e47c600f81bd1ed70fe2c3e8cb32f501b8c6ac4848e",
         "result": {
-          "model": "original",
+          "model": "detoxify",
           "scores": {
             "toxicity": 0.0007,
             "severe_toxicity": 0.0001,
@@ -341,9 +341,9 @@
       "headers": {
         "webhook-id": "dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10",
         "webhook-timestamp": "1798804800",
-        "webhook-signature": "v1=b6e1c119dcc2265345634491fefc4196035850e4fffb70f299698fcd39c3bcc8"
+        "webhook-signature": "v1=da6bf023acaa80d0af69121458c9735178235d92c31d51e3385de06366752327"
       },
-      "body": "{\"id\":\"dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10\",\"type\":\"analysis.completed\",\"created\":\"2027-01-01T12:00:00.000Z\",\"environment\":\"production\",\"result_id\":\"5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570\",\"result\":{\"model\":\"original\",\"scores\":{\"toxicity\":0.0007,\"severe_toxicity\":0.0001,\"obscene\":0.0002,\"threat\":0.00014,\"insult\":0.00018,\"identity_attack\":0.00014}}}",
+      "body": "{\"id\":\"dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10\",\"type\":\"analysis.completed\",\"created\":\"2027-01-01T12:00:00.000Z\",\"environment\":\"production\",\"result_id\":\"072355183c98d44a914a2e47c600f81bd1ed70fe2c3e8cb32f501b8c6ac4848e\",\"result\":{\"model\":\"detoxify\",\"scores\":{\"toxicity\":0.0007,\"severe_toxicity\":0.0001,\"obscene\":0.0002,\"threat\":0.00014,\"insult\":0.00018,\"identity_attack\":0.00014}}}",
       "now": 1798804500,
       "valid": true,
       "event": {
@@ -351,9 +351,9 @@
         "type": "analysis.completed",
         "created": "2027-01-01T12:00:00.000Z",
         "environment": "production",
-        "resultId": "5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570",
+        "resultId": "072355183c98d44a914a2e47c600f81bd1ed70fe2c3e8cb32f501b8c6ac4848e",
         "result": {
-          "model": "original",
+          "model": "detoxify",
           "scores": {
             "toxicity": 0.0007,
             "severe_toxicity": 0.0001,
@@ -371,9 +371,9 @@
       "headers": {
         "webhook-id": "dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10",
         "webhook-timestamp": "1798804800",
-        "webhook-signature": "v1=b6e1c119dcc2265345634491fefc4196035850e4fffb70f299698fcd39c3bcc8"
+        "webhook-signature": "v1=da6bf023acaa80d0af69121458c9735178235d92c31d51e3385de06366752327"
       },
-      "body": "{\"id\":\"dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10\",\"type\":\"analysis.completed\",\"created\":\"2027-01-01T12:00:00.000Z\",\"environment\":\"production\",\"result_id\":\"5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570\",\"result\":{\"model\":\"original\",\"scores\":{\"toxicity\":0.0007,\"severe_toxicity\":0.0001,\"obscene\":0.0002,\"threat\":0.00014,\"insult\":0.00018,\"identity_attack\":0.00014}}}",
+      "body": "{\"id\":\"dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10\",\"type\":\"analysis.completed\",\"created\":\"2027-01-01T12:00:00.000Z\",\"environment\":\"production\",\"result_id\":\"072355183c98d44a914a2e47c600f81bd1ed70fe2c3e8cb32f501b8c6ac4848e\",\"result\":{\"model\":\"detoxify\",\"scores\":{\"toxicity\":0.0007,\"severe_toxicity\":0.0001,\"obscene\":0.0002,\"threat\":0.00014,\"insult\":0.00018,\"identity_attack\":0.00014}}}",
       "now": 1798807800,
       "valid": true,
       "event": {
@@ -381,9 +381,9 @@
         "type": "analysis.completed",
         "created": "2027-01-01T12:00:00.000Z",
         "environment": "production",
-        "resultId": "5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570",
+        "resultId": "072355183c98d44a914a2e47c600f81bd1ed70fe2c3e8cb32f501b8c6ac4848e",
         "result": {
-          "model": "original",
+          "model": "detoxify",
           "scores": {
             "toxicity": 0.0007,
             "severe_toxicity": 0.0001,
@@ -402,9 +402,9 @@
       "headers": {
         "webhook-id": "dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10",
         "webhook-timestamp": "1798804800",
-        "webhook-signature": "v1=b6e1c119dcc2265345634491fefc4196035850e4fffb70f299698fcd39c3bcc8"
+        "webhook-signature": "v1=da6bf023acaa80d0af69121458c9735178235d92c31d51e3385de06366752327"
       },
-      "body": "{\"id\":\"dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10\",\"type\":\"analysis.completed\",\"created\":\"2027-01-01T12:00:00.000Z\",\"environment\":\"production\",\"result_id\":\"5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570\",\"result\":{\"model\":\"original\",\"scores\":{\"toxicity\":0.0007,\"severe_toxicity\":0.0001,\"obscene\":0.0002,\"threat\":0.00014,\"insult\":0.00018,\"identity_attack\":0.00014}}}",
+      "body": "{\"id\":\"dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10\",\"type\":\"analysis.completed\",\"created\":\"2027-01-01T12:00:00.000Z\",\"environment\":\"production\",\"result_id\":\"072355183c98d44a914a2e47c600f81bd1ed70fe2c3e8cb32f501b8c6ac4848e\",\"result\":{\"model\":\"detoxify\",\"scores\":{\"toxicity\":0.0007,\"severe_toxicity\":0.0001,\"obscene\":0.0002,\"threat\":0.00014,\"insult\":0.00018,\"identity_attack\":0.00014}}}",
       "now": 1798805101,
       "valid": false,
       "problem": "the timestamp is too old"
@@ -415,9 +415,9 @@
       "headers": {
         "webhook-id": "dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10",
         "webhook-timestamp": "1798804800",
-        "webhook-signature": "v1=b6e1c119dcc2265345634491fefc4196035850e4fffb70f299698fcd39c3bcc8"
+        "webhook-signature": "v1=da6bf023acaa80d0af69121458c9735178235d92c31d51e3385de06366752327"
       },
-      "body": "{\"id\":\"dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10\",\"type\":\"analysis.completed\",\"created\":\"2027-01-01T12:00:00.000Z\",\"environment\":\"production\",\"result_id\":\"5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570\",\"result\":{\"model\":\"original\",\"scores\":{\"toxicity\":0.0007,\"severe_toxicity\":0.0001,\"obscene\":0.0002,\"threat\":0.00014,\"insult\":0.00018,\"identity_attack\":0.00014}}}",
+      "body": "{\"id\":\"dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10\",\"type\":\"analysis.completed\",\"created\":\"2027-01-01T12:00:00.000Z\",\"environment\":\"production\",\"result_id\":\"072355183c98d44a914a2e47c600f81bd1ed70fe2c3e8cb32f501b8c6ac4848e\",\"result\":{\"model\":\"detoxify\",\"scores\":{\"toxicity\":0.0007,\"severe_toxicity\":0.0001,\"obscene\":0.0002,\"threat\":0.00014,\"insult\":0.00018,\"identity_attack\":0.00014}}}",
       "now": 1798804499,
       "valid": false,
       "problem": "the timestamp is in the future"
@@ -428,9 +428,9 @@
       "headers": {
         "webhook-id": "dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10",
         "webhook-timestamp": "1798804800",
-        "webhook-signature": "v1=b6e1c119dcc2265345634491fefc4196035850e4fffb70f299698fcd39c3bcc8"
+        "webhook-signature": "v1=da6bf023acaa80d0af69121458c9735178235d92c31d51e3385de06366752327"
       },
-      "body": "{\"id\":\"dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10\",\"type\":\"analysis.completed\",\"created\":\"2027-01-01T12:00:00.000Z\",\"environment\":\"production\",\"result_id\":\"5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570\",\"result\":{\"model\":\"original\",\"scores\":{\"toxicity\":0.0007,\"severe_toxicity\":0.0001,\"obscene\":0.0002,\"threat\":0.00014,\"insult\":0.00018,\"identity_attack\":0.00014}}}",
+      "body": "{\"id\":\"dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10\",\"type\":\"analysis.completed\",\"created\":\"2027-01-01T12:00:00.000Z\",\"environment\":\"production\",\"result_id\":\"072355183c98d44a914a2e47c600f81bd1ed70fe2c3e8cb32f501b8c6ac4848e\",\"result\":{\"model\":\"detoxify\",\"scores\":{\"toxicity\":0.0007,\"severe_toxicity\":0.0001,\"obscene\":0.0002,\"threat\":0.00014,\"insult\":0.00018,\"identity_attack\":0.00014}}}",
       "now": 1798804811,
       "valid": false,
       "problem": "the timestamp is too old",
@@ -442,9 +442,9 @@
       "headers": {
         "webhook-id": "dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10",
         "webhook-timestamp": "1798804800",
-        "webhook-signature": "v1=b6e1c119dcc2265345634491fefc4196035850e4fffb70f299698fcd39c3bcc8"
+        "webhook-signature": "v1=da6bf023acaa80d0af69121458c9735178235d92c31d51e3385de06366752327"
       },
-      "body": "{\"id\":\"dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10\",\"type\":\"analysis.completed\",\"created\":\"2027-01-01T12:00:00.000Z\",\"environment\":\"production\",\"result_id\":\"5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570\",\"result\":{\"model\":\"original\",\"scores\":{\"toxicity\":0.0007,\"severe_toxicity\":0.0001,\"obscene\":0.0002,\"threat\":0.00014,\"insult\":0.00018,\"identity_attack\":0.00014}}}",
+      "body": "{\"id\":\"dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10\",\"type\":\"analysis.completed\",\"created\":\"2027-01-01T12:00:00.000Z\",\"environment\":\"production\",\"result_id\":\"072355183c98d44a914a2e47c600f81bd1ed70fe2c3e8cb32f501b8c6ac4848e\",\"result\":{\"model\":\"detoxify\",\"scores\":{\"toxicity\":0.0007,\"severe_toxicity\":0.0001,\"obscene\":0.0002,\"threat\":0.00014,\"insult\":0.00018,\"identity_attack\":0.00014}}}",
       "now": 1798804800,
       "valid": false,
       "problem": "the signature does not match"
@@ -455,9 +455,9 @@
       "headers": {
         "webhook-id": "dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10",
         "webhook-timestamp": "1798804800",
-        "webhook-signature": "v1=b6e1c119dcc2265345634491fefc4196035850e4fffb70f299698fcd39c3bcc8"
+        "webhook-signature": "v1=da6bf023acaa80d0af69121458c9735178235d92c31d51e3385de06366752327"
       },
-      "body": "{\"id\":\"dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10\",\"type\":\"analysis.completed\",\"created\":\"2027-01-01T12:00:00.000Z\",\"environment\":\"production\",\"result_id\":\"5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570\",\"result\":{\"model\":\"original\",\"scores\":{\"toxicity\":0.0007,\"severe_toxicity\":0.0001,\"obscene\":0.0002,\"threat\":0.00014,\"insult\":0.00018,\"identity_attack\":0.00014}}} ",
+      "body": "{\"id\":\"dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10\",\"type\":\"analysis.completed\",\"created\":\"2027-01-01T12:00:00.000Z\",\"environment\":\"production\",\"result_id\":\"072355183c98d44a914a2e47c600f81bd1ed70fe2c3e8cb32f501b8c6ac4848e\",\"result\":{\"model\":\"detoxify\",\"scores\":{\"toxicity\":0.0007,\"severe_toxicity\":0.0001,\"obscene\":0.0002,\"threat\":0.00014,\"insult\":0.00018,\"identity_attack\":0.00014}}} ",
       "now": 1798804800,
       "valid": false,
       "problem": "the signature does not match"
@@ -468,9 +468,9 @@
       "headers": {
         "webhook-id": "dlv_another",
         "webhook-timestamp": "1798804800",
-        "webhook-signature": "v1=b6e1c119dcc2265345634491fefc4196035850e4fffb70f299698fcd39c3bcc8"
+        "webhook-signature": "v1=da6bf023acaa80d0af69121458c9735178235d92c31d51e3385de06366752327"
       },
-      "body": "{\"id\":\"dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10\",\"type\":\"analysis.completed\",\"created\":\"2027-01-01T12:00:00.000Z\",\"environment\":\"production\",\"result_id\":\"5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570\",\"result\":{\"model\":\"original\",\"scores\":{\"toxicity\":0.0007,\"severe_toxicity\":0.0001,\"obscene\":0.0002,\"threat\":0.00014,\"insult\":0.00018,\"identity_attack\":0.00014}}}",
+      "body": "{\"id\":\"dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10\",\"type\":\"analysis.completed\",\"created\":\"2027-01-01T12:00:00.000Z\",\"environment\":\"production\",\"result_id\":\"072355183c98d44a914a2e47c600f81bd1ed70fe2c3e8cb32f501b8c6ac4848e\",\"result\":{\"model\":\"detoxify\",\"scores\":{\"toxicity\":0.0007,\"severe_toxicity\":0.0001,\"obscene\":0.0002,\"threat\":0.00014,\"insult\":0.00018,\"identity_attack\":0.00014}}}",
       "now": 1798804800,
       "valid": false,
       "problem": "the signature does not match"
@@ -481,9 +481,9 @@
       "headers": {
         "webhook-id": "dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10",
         "webhook-timestamp": "1798804801",
-        "webhook-signature": "v1=b6e1c119dcc2265345634491fefc4196035850e4fffb70f299698fcd39c3bcc8"
+        "webhook-signature": "v1=da6bf023acaa80d0af69121458c9735178235d92c31d51e3385de06366752327"
       },
-      "body": "{\"id\":\"dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10\",\"type\":\"analysis.completed\",\"created\":\"2027-01-01T12:00:00.000Z\",\"environment\":\"production\",\"result_id\":\"5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570\",\"result\":{\"model\":\"original\",\"scores\":{\"toxicity\":0.0007,\"severe_toxicity\":0.0001,\"obscene\":0.0002,\"threat\":0.00014,\"insult\":0.00018,\"identity_attack\":0.00014}}}",
+      "body": "{\"id\":\"dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10\",\"type\":\"analysis.completed\",\"created\":\"2027-01-01T12:00:00.000Z\",\"environment\":\"production\",\"result_id\":\"072355183c98d44a914a2e47c600f81bd1ed70fe2c3e8cb32f501b8c6ac4848e\",\"result\":{\"model\":\"detoxify\",\"scores\":{\"toxicity\":0.0007,\"severe_toxicity\":0.0001,\"obscene\":0.0002,\"threat\":0.00014,\"insult\":0.00018,\"identity_attack\":0.00014}}}",
       "now": 1798804800,
       "valid": false,
       "problem": "the signature does not match"
@@ -494,9 +494,9 @@
       "headers": {
         "webhook-id": "dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10",
         "webhook-timestamp": "1798804800.0",
-        "webhook-signature": "v1=12280b5078ad1ee082bc89cb449feda5a696dde0952fefa77928ec3662f3ee64"
+        "webhook-signature": "v1=241640407b848885271c18456682f13d494fe8a1a117f000a8f14dae6ac0606c"
       },
-      "body": "{\"id\":\"dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10\",\"type\":\"analysis.completed\",\"created\":\"2027-01-01T12:00:00.000Z\",\"environment\":\"production\",\"result_id\":\"5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570\",\"result\":{\"model\":\"original\",\"scores\":{\"toxicity\":0.0007,\"severe_toxicity\":0.0001,\"obscene\":0.0002,\"threat\":0.00014,\"insult\":0.00018,\"identity_attack\":0.00014}}}",
+      "body": "{\"id\":\"dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10\",\"type\":\"analysis.completed\",\"created\":\"2027-01-01T12:00:00.000Z\",\"environment\":\"production\",\"result_id\":\"072355183c98d44a914a2e47c600f81bd1ed70fe2c3e8cb32f501b8c6ac4848e\",\"result\":{\"model\":\"detoxify\",\"scores\":{\"toxicity\":0.0007,\"severe_toxicity\":0.0001,\"obscene\":0.0002,\"threat\":0.00014,\"insult\":0.00018,\"identity_attack\":0.00014}}}",
       "now": 1798804800,
       "valid": false,
       "problem": "the timestamp is not a whole number"
@@ -507,9 +507,9 @@
       "headers": {
         "webhook-id": "dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10",
         "webhook-timestamp": "+1798804800",
-        "webhook-signature": "v1=bffefe89c6eae63b87bdf10c9af25ecb39f24eabf20ff596b23bfbffd52c753e"
+        "webhook-signature": "v1=53d05779f12f7284becb1c39f7b2e0ae6ca244d97cb63683a7e81e94e514e02f"
       },
-      "body": "{\"id\":\"dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10\",\"type\":\"analysis.completed\",\"created\":\"2027-01-01T12:00:00.000Z\",\"environment\":\"production\",\"result_id\":\"5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570\",\"result\":{\"model\":\"original\",\"scores\":{\"toxicity\":0.0007,\"severe_toxicity\":0.0001,\"obscene\":0.0002,\"threat\":0.00014,\"insult\":0.00018,\"identity_attack\":0.00014}}}",
+      "body": "{\"id\":\"dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10\",\"type\":\"analysis.completed\",\"created\":\"2027-01-01T12:00:00.000Z\",\"environment\":\"production\",\"result_id\":\"072355183c98d44a914a2e47c600f81bd1ed70fe2c3e8cb32f501b8c6ac4848e\",\"result\":{\"model\":\"detoxify\",\"scores\":{\"toxicity\":0.0007,\"severe_toxicity\":0.0001,\"obscene\":0.0002,\"threat\":0.00014,\"insult\":0.00018,\"identity_attack\":0.00014}}}",
       "now": 1798804800,
       "valid": false,
       "problem": "the timestamp is not a whole number"
@@ -519,9 +519,9 @@
       "secret": "whsec_conformance_0123456789abcdefghijklmnopqrstuvw",
       "headers": {
         "webhook-timestamp": "1798804800",
-        "webhook-signature": "v1=b6e1c119dcc2265345634491fefc4196035850e4fffb70f299698fcd39c3bcc8"
+        "webhook-signature": "v1=da6bf023acaa80d0af69121458c9735178235d92c31d51e3385de06366752327"
       },
-      "body": "{\"id\":\"dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10\",\"type\":\"analysis.completed\",\"created\":\"2027-01-01T12:00:00.000Z\",\"environment\":\"production\",\"result_id\":\"5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570\",\"result\":{\"model\":\"original\",\"scores\":{\"toxicity\":0.0007,\"severe_toxicity\":0.0001,\"obscene\":0.0002,\"threat\":0.00014,\"insult\":0.00018,\"identity_attack\":0.00014}}}",
+      "body": "{\"id\":\"dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10\",\"type\":\"analysis.completed\",\"created\":\"2027-01-01T12:00:00.000Z\",\"environment\":\"production\",\"result_id\":\"072355183c98d44a914a2e47c600f81bd1ed70fe2c3e8cb32f501b8c6ac4848e\",\"result\":{\"model\":\"detoxify\",\"scores\":{\"toxicity\":0.0007,\"severe_toxicity\":0.0001,\"obscene\":0.0002,\"threat\":0.00014,\"insult\":0.00018,\"identity_attack\":0.00014}}}",
       "now": 1798804800,
       "valid": false,
       "problem": "a header is missing"
@@ -531,9 +531,9 @@
       "secret": "whsec_conformance_0123456789abcdefghijklmnopqrstuvw",
       "headers": {
         "webhook-id": "dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10",
-        "webhook-signature": "v1=b6e1c119dcc2265345634491fefc4196035850e4fffb70f299698fcd39c3bcc8"
+        "webhook-signature": "v1=da6bf023acaa80d0af69121458c9735178235d92c31d51e3385de06366752327"
       },
-      "body": "{\"id\":\"dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10\",\"type\":\"analysis.completed\",\"created\":\"2027-01-01T12:00:00.000Z\",\"environment\":\"production\",\"result_id\":\"5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570\",\"result\":{\"model\":\"original\",\"scores\":{\"toxicity\":0.0007,\"severe_toxicity\":0.0001,\"obscene\":0.0002,\"threat\":0.00014,\"insult\":0.00018,\"identity_attack\":0.00014}}}",
+      "body": "{\"id\":\"dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10\",\"type\":\"analysis.completed\",\"created\":\"2027-01-01T12:00:00.000Z\",\"environment\":\"production\",\"result_id\":\"072355183c98d44a914a2e47c600f81bd1ed70fe2c3e8cb32f501b8c6ac4848e\",\"result\":{\"model\":\"detoxify\",\"scores\":{\"toxicity\":0.0007,\"severe_toxicity\":0.0001,\"obscene\":0.0002,\"threat\":0.00014,\"insult\":0.00018,\"identity_attack\":0.00014}}}",
       "now": 1798804800,
       "valid": false,
       "problem": "a header is missing"
@@ -545,7 +545,7 @@
         "webhook-id": "dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10",
         "webhook-timestamp": "1798804800"
       },
-      "body": "{\"id\":\"dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10\",\"type\":\"analysis.completed\",\"created\":\"2027-01-01T12:00:00.000Z\",\"environment\":\"production\",\"result_id\":\"5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570\",\"result\":{\"model\":\"original\",\"scores\":{\"toxicity\":0.0007,\"severe_toxicity\":0.0001,\"obscene\":0.0002,\"threat\":0.00014,\"insult\":0.00018,\"identity_attack\":0.00014}}}",
+      "body": "{\"id\":\"dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10\",\"type\":\"analysis.completed\",\"created\":\"2027-01-01T12:00:00.000Z\",\"environment\":\"production\",\"result_id\":\"072355183c98d44a914a2e47c600f81bd1ed70fe2c3e8cb32f501b8c6ac4848e\",\"result\":{\"model\":\"detoxify\",\"scores\":{\"toxicity\":0.0007,\"severe_toxicity\":0.0001,\"obscene\":0.0002,\"threat\":0.00014,\"insult\":0.00018,\"identity_attack\":0.00014}}}",
       "now": 1798804800,
       "valid": false,
       "problem": "a header is missing"
@@ -556,9 +556,9 @@
       "headers": {
         "webhook-id": "dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10",
         "webhook-timestamp": "1798804800",
-        "webhook-signature": "b6e1c119dcc2265345634491fefc4196035850e4fffb70f299698fcd39c3bcc8"
+        "webhook-signature": "da6bf023acaa80d0af69121458c9735178235d92c31d51e3385de06366752327"
       },
-      "body": "{\"id\":\"dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10\",\"type\":\"analysis.completed\",\"created\":\"2027-01-01T12:00:00.000Z\",\"environment\":\"production\",\"result_id\":\"5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570\",\"result\":{\"model\":\"original\",\"scores\":{\"toxicity\":0.0007,\"severe_toxicity\":0.0001,\"obscene\":0.0002,\"threat\":0.00014,\"insult\":0.00018,\"identity_attack\":0.00014}}}",
+      "body": "{\"id\":\"dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10\",\"type\":\"analysis.completed\",\"created\":\"2027-01-01T12:00:00.000Z\",\"environment\":\"production\",\"result_id\":\"072355183c98d44a914a2e47c600f81bd1ed70fe2c3e8cb32f501b8c6ac4848e\",\"result\":{\"model\":\"detoxify\",\"scores\":{\"toxicity\":0.0007,\"severe_toxicity\":0.0001,\"obscene\":0.0002,\"threat\":0.00014,\"insult\":0.00018,\"identity_attack\":0.00014}}}",
       "now": 1798804800,
       "valid": false,
       "problem": "no v1 signature"
@@ -569,9 +569,9 @@
       "headers": {
         "webhook-id": "dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10",
         "webhook-timestamp": "1798804800",
-        "webhook-signature": "v2=b6e1c119dcc2265345634491fefc4196035850e4fffb70f299698fcd39c3bcc8"
+        "webhook-signature": "v2=da6bf023acaa80d0af69121458c9735178235d92c31d51e3385de06366752327"
       },
-      "body": "{\"id\":\"dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10\",\"type\":\"analysis.completed\",\"created\":\"2027-01-01T12:00:00.000Z\",\"environment\":\"production\",\"result_id\":\"5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570\",\"result\":{\"model\":\"original\",\"scores\":{\"toxicity\":0.0007,\"severe_toxicity\":0.0001,\"obscene\":0.0002,\"threat\":0.00014,\"insult\":0.00018,\"identity_attack\":0.00014}}}",
+      "body": "{\"id\":\"dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10\",\"type\":\"analysis.completed\",\"created\":\"2027-01-01T12:00:00.000Z\",\"environment\":\"production\",\"result_id\":\"072355183c98d44a914a2e47c600f81bd1ed70fe2c3e8cb32f501b8c6ac4848e\",\"result\":{\"model\":\"detoxify\",\"scores\":{\"toxicity\":0.0007,\"severe_toxicity\":0.0001,\"obscene\":0.0002,\"threat\":0.00014,\"insult\":0.00018,\"identity_attack\":0.00014}}}",
       "now": 1798804800,
       "valid": false,
       "problem": "no v1 signature"
@@ -584,7 +584,7 @@
         "webhook-timestamp": "1798804800",
         "webhook-signature": "v1=b6e1c119dcc2265345634491fefc419603585"
       },
-      "body": "{\"id\":\"dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10\",\"type\":\"analysis.completed\",\"created\":\"2027-01-01T12:00:00.000Z\",\"environment\":\"production\",\"result_id\":\"5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570\",\"result\":{\"model\":\"original\",\"scores\":{\"toxicity\":0.0007,\"severe_toxicity\":0.0001,\"obscene\":0.0002,\"threat\":0.00014,\"insult\":0.00018,\"identity_attack\":0.00014}}}",
+      "body": "{\"id\":\"dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10\",\"type\":\"analysis.completed\",\"created\":\"2027-01-01T12:00:00.000Z\",\"environment\":\"production\",\"result_id\":\"072355183c98d44a914a2e47c600f81bd1ed70fe2c3e8cb32f501b8c6ac4848e\",\"result\":{\"model\":\"detoxify\",\"scores\":{\"toxicity\":0.0007,\"severe_toxicity\":0.0001,\"obscene\":0.0002,\"threat\":0.00014,\"insult\":0.00018,\"identity_attack\":0.00014}}}",
       "now": 1798804800,
       "valid": false,
       "problem": "the signature does not match"
@@ -597,7 +597,7 @@
         "webhook-timestamp": "1798804800",
         "webhook-signature": "v1=B6E1C119DCC2265345634491FEFC4196035850E4FFFB70F299698FCD39C3BCC8"
       },
-      "body": "{\"id\":\"dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10\",\"type\":\"analysis.completed\",\"created\":\"2027-01-01T12:00:00.000Z\",\"environment\":\"production\",\"result_id\":\"5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570\",\"result\":{\"model\":\"original\",\"scores\":{\"toxicity\":0.0007,\"severe_toxicity\":0.0001,\"obscene\":0.0002,\"threat\":0.00014,\"insult\":0.00018,\"identity_attack\":0.00014}}}",
+      "body": "{\"id\":\"dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10\",\"type\":\"analysis.completed\",\"created\":\"2027-01-01T12:00:00.000Z\",\"environment\":\"production\",\"result_id\":\"072355183c98d44a914a2e47c600f81bd1ed70fe2c3e8cb32f501b8c6ac4848e\",\"result\":{\"model\":\"detoxify\",\"scores\":{\"toxicity\":0.0007,\"severe_toxicity\":0.0001,\"obscene\":0.0002,\"threat\":0.00014,\"insult\":0.00018,\"identity_attack\":0.00014}}}",
       "now": 1798804800,
       "valid": false,
       "problem": "the signature does not match"
@@ -610,7 +610,7 @@
         "webhook-timestamp": "1798804800",
         "webhook-signature": ""
       },
-      "body": "{\"id\":\"dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10\",\"type\":\"analysis.completed\",\"created\":\"2027-01-01T12:00:00.000Z\",\"environment\":\"production\",\"result_id\":\"5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570\",\"result\":{\"model\":\"original\",\"scores\":{\"toxicity\":0.0007,\"severe_toxicity\":0.0001,\"obscene\":0.0002,\"threat\":0.00014,\"insult\":0.00018,\"identity_attack\":0.00014}}}",
+      "body": "{\"id\":\"dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10\",\"type\":\"analysis.completed\",\"created\":\"2027-01-01T12:00:00.000Z\",\"environment\":\"production\",\"result_id\":\"072355183c98d44a914a2e47c600f81bd1ed70fe2c3e8cb32f501b8c6ac4848e\",\"result\":{\"model\":\"detoxify\",\"scores\":{\"toxicity\":0.0007,\"severe_toxicity\":0.0001,\"obscene\":0.0002,\"threat\":0.00014,\"insult\":0.00018,\"identity_attack\":0.00014}}}",
       "now": 1798804800,
       "valid": false,
       "problem": "no v1 signature"

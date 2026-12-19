@@ -12,7 +12,7 @@ module DetoxifySh
   SCORE_FIELDS = %i[toxicity severe_toxicity obscene threat insult identity_attack sexual_explicit].freeze
 
   # Probabilities from 0 to 1 that the text is each of these. `toxicity` is always there. The
-  # others are the ones the model's answer had: the default model ("original") answers with
+  # others are the ones the model's answer had: the default model ("detoxify") answers with
   # the first six, "unbiased" with all seven, and another may answer with `toxicity` alone. A
   # score the answer did not have is nil, and `to_h` leaves it out.
   Scores = Data.define(*SCORE_FIELDS) do
@@ -155,7 +155,7 @@ module DetoxifySh
     # text is sent whole and the API refuses it (InvalidRequestError). model: the model to
     # score with, for every call that does not name one itself: "textdetox", say, which reads
     # many languages, returns only `toxicity`, needs a paid plan and costs more units; nil
-    # (the default) names none, which is the API's default model ("original"). sleep: how to
+    # (the default) names none, which is the API's default model ("detoxify"). sleep: how to
     # wait before a retry (for tests; it is given seconds).
     def initialize(api_key: :from_environment, base_url: DEFAULT_BASE_URL, timeout: 30,
                    max_retries: 2, cache: true, split_long_texts: true,

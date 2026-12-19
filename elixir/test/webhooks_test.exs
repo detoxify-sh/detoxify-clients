@@ -58,7 +58,7 @@ defmodule DetoxifySh.WebhooksTest do
     end
 
     test "with no model named is the default model's" do
-      assert Webhooks.result_id("hello") == Webhooks.result_id("hello", "original")
+      assert Webhooks.result_id("hello") == Webhooks.result_id("hello", "detoxify")
       assert Webhooks.result_id("hello") != Webhooks.result_id("hello", "unbiased")
     end
 
@@ -118,7 +118,7 @@ defmodule DetoxifySh.WebhooksTest do
       assert %WebhookEvent{
                type: "analysis.completed",
                environment: "production",
-               result: %Result{model: "original", scores: %Scores{toxicity: 0.0007}},
+               result: %Result{model: "detoxify", scores: %Scores{toxicity: 0.0007}},
                error: nil
              } = event
 

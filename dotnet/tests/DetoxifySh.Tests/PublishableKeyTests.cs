@@ -11,7 +11,7 @@ namespace DetoxifySh.Tests;
 internal sealed class Answering : HttpMessageHandler
 {
     public const string Ok =
-        "{\"model\":\"original\",\"scores\":{\"toxicity\":0.1,\"severe_toxicity\":0.1,\"obscene\":0.1,"
+        "{\"model\":\"detoxify\",\"scores\":{\"toxicity\":0.1,\"severe_toxicity\":0.1,\"obscene\":0.1,"
         + "\"threat\":0.1,\"insult\":0.1,\"identity_attack\":0.1}}";
 
     public const string Expired = "{\"error\":{\"code\":\"publishable_key_expired\",\"message\":\"Expired.\"}}";

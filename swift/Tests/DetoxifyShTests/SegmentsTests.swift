@@ -93,7 +93,7 @@ private func units(_ segments: [String]) -> [[UInt16]] { segments.map { Array($0
                 return texts.count - 1
             }
             let result = AnalyzeResult(
-                model: "original", scores: answers[min(index, answers.count - 1)])
+                model: "detoxify", scores: answers[min(index, answers.count - 1)])
             return (200, [:], try JSONEncoder().encode(result))
         }
         let client = DetoxifyClient(
@@ -116,7 +116,7 @@ private func units(_ segments: [String]) -> [[UInt16]] { segments.map { Array($0
         let result = try await client.analyze(Self.long)
         #expect(sent.current.count == 2)
         #expect(Array(sent.current.joined().utf16) == Array(Self.long.utf16))
-        #expect(result == AnalyzeResult(model: "original", scores: Self.scores(0.9, 0.7)))
+        #expect(result == AnalyzeResult(model: "detoxify", scores: Self.scores(0.9, 0.7)))
     }
 
     @Test func givesAnalyzeSegmentsOneResultPerSegmentAndAnArrayOfOneForAShortText() async throws {
@@ -124,8 +124,8 @@ private func units(_ segments: [String]) -> [[UInt16]] { segments.map { Array($0
             host: "long-segments.test", answers: [Self.scores(0.9, 0.2), Self.scores(0.3, 0.7)])
         #expect(
             try await client.analyzeSegments(Self.long) == [
-                AnalyzeResult(model: "original", scores: Self.scores(0.9, 0.2)),
-                AnalyzeResult(model: "original", scores: Self.scores(0.3, 0.7)),
+                AnalyzeResult(model: "detoxify", scores: Self.scores(0.9, 0.2)),
+                AnalyzeResult(model: "detoxify", scores: Self.scores(0.3, 0.7)),
             ])
         #expect(try await client.analyzeSegments("short").count == 1)
     }

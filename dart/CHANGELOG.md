@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.1.2
+
+- The default model is named `detoxify` (it was `original`), as the API now names it.
+  `resultId` computes the id the API gives a result of the default model, and a cache
+  store's key for it is made with the new name, so entries written by 2.1.1 are not read.
+  Name `detoxify` where you named `original`: the API refuses the old name.
+
 ## 2.1.1
 
 - Released with every other client at one version, 2.1.1.
@@ -22,7 +29,7 @@
 
 - Released with every other client at one version, 2.0.1.
 - Every result is kept in a cache store under one key format, `detoxify:v4:`, whose hash
-  takes in the model's name (`original` when none is named), so results are not shared with
+  takes in the model's name (`detoxify` when none is named), so results are not shared with
   a client older than this one.
 - Every model's answer is read by one rule: `toxicity` must be there, and each other score
   is null when the answer does not have it.

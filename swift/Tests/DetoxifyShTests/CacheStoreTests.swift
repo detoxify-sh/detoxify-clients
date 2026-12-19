@@ -150,14 +150,14 @@ private func client(
         func key(_ model: String?) -> String {
             DetoxifyClient.cacheKey(baseURL: base, text: "hello", model: model)
         }
-        #expect(key(nil) == key("original"))
+        #expect(key(nil) == key("detoxify"))
         #expect(key(nil) != key("textdetox"))
     }
 
     @Test func readsADefaultModelsAnswerWithOneScore() {
         #expect(
-            DetoxifyClient.decodeCached(#"{"model":"original","scores":{"toxicity":0.4}}"#)
-                == AnalyzeResult(model: "original", scores: Scores(toxicity: 0.4)))
+            DetoxifyClient.decodeCached(#"{"model":"detoxify","scores":{"toxicity":0.4}}"#)
+                == AnalyzeResult(model: "detoxify", scores: Scores(toxicity: 0.4)))
     }
 
     @Test(arguments: cacheFile.values)
@@ -201,13 +201,13 @@ private func client(
     @Test func writesTheScoresInTheAPIsOrder() throws {
         let written = try DetoxifyClient.encodeCached(
             AnalyzeResult(
-                model: "original",
+                model: "detoxify",
                 scores: Scores(
                     toxicity: 0.5, severeToxicity: 0.5, obscene: 0.5, threat: 0.5, insult: 0.5,
                     identityAttack: 0.5)))
         #expect(
             written
-                == #"{"model":"original","scores":{"toxicity":0.5,"severe_toxicity":0.5,"#
+                == #"{"model":"detoxify","scores":{"toxicity":0.5,"severe_toxicity":0.5,"#
                 + #""obscene":0.5,"threat":0.5,"insult":0.5,"identity_attack":0.5}}"#)
     }
 }
@@ -242,7 +242,7 @@ private func client(
         _ = try await client.analyze("same", model: "textdetox")
         #expect(calls.current == 2)
         // No model named and the default model named are one entry.
-        _ = try await client.analyze("same", model: "original")
+        _ = try await client.analyze("same", model: "detoxify")
         _ = try await client.analyze("same")
         _ = try await client.analyze("same", model: "textdetox")
         #expect(calls.current == 2)

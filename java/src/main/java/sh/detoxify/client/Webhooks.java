@@ -81,7 +81,7 @@ public final class Webhooks {
   }
 
   /**
-   * The id the result of scoring {@code text} with the default model ({@code original}) has:
+   * The id the result of scoring {@code text} with the default model ({@code detoxify}) has:
    * see {@link #resultId(String, String)}.
    */
   public static String resultId(String text) {
@@ -95,7 +95,7 @@ public final class Webhooks {
    * keeping the ids you were given.
    *
    * <p>It is the SHA-256, in hex, of the model's name, a zero byte and the text as the API
-   * cleans it. A null model is the default model ({@code original}).
+   * cleans it. A null model is the default model ({@code detoxify}).
    */
   public static String resultId(String text, String model) {
     if (text == null) throw new NullPointerException("resultId() takes the text.");

@@ -104,7 +104,7 @@ class CacheStoreTest {
     AnalyzeResult oneScore =
         new AnalyzeResult("textdetox", Scores.of(0.9, null, null, null, null, null));
 
-    assertEquals("original", detoxify.analyze("hello").getModel());
+    assertEquals("detoxify", detoxify.analyze("hello").getModel());
     assertEquals(oneScore, detoxify.analyze("hello", AnalyzeOptions.model("textdetox")));
     // Each again: answered by the store, one entry each.
     detoxify.analyze("hello");
@@ -112,9 +112,9 @@ class CacheStoreTest {
     // And by a client whose own model it is.
     assertEquals(oneScore, api.client().cacheStore(store).model("textdetox").build().analyze("hello"));
     // The default model named is no model named: answered by the store, never sent.
-    assertEquals("original", detoxify.analyze("hello", AnalyzeOptions.model("original")).getModel());
+    assertEquals("detoxify", detoxify.analyze("hello", AnalyzeOptions.model("detoxify")).getModel());
     assertEquals(
-        "original", api.client().cacheStore(store).model("original").build().analyze("hello").getModel());
+        "detoxify", api.client().cacheStore(store).model("detoxify").build().analyze("hello").getModel());
 
     assertEquals(Arrays.asList("hello", "hello"), api.texts);
     assertEquals(Arrays.asList(null, "textdetox"), api.models);
@@ -123,7 +123,7 @@ class CacheStoreTest {
     expected.put(StoreCache.key(api.url(), "hello"), RecordingApi.OK);
     expected.put(StoreCache.key(api.url(), "hello", "textdetox"), RecordingApi.ONE_SCORE);
     assertEquals(expected, store.entries);
-    assertEquals(StoreCache.key(api.url(), "hello"), StoreCache.key(api.url(), "hello", "original"));
+    assertEquals(StoreCache.key(api.url(), "hello"), StoreCache.key(api.url(), "hello", "detoxify"));
   }
 
   @Test
@@ -182,8 +182,8 @@ class CacheStoreTest {
   @Test
   void readsTheDefaultModelsAnswerWithOnlyToxicityAsAResult() {
     assertEquals(
-        new AnalyzeResult("original", Scores.of(0.4, null, null, null, null, null)),
-        StoreCache.decode("{\"model\":\"original\",\"scores\":{\"toxicity\":0.4}}"));
+        new AnalyzeResult("detoxify", Scores.of(0.4, null, null, null, null, null)),
+        StoreCache.decode("{\"model\":\"detoxify\",\"scores\":{\"toxicity\":0.4}}"));
   }
 
   @Test
@@ -243,7 +243,7 @@ class CacheStoreTest {
     String key = StoreCache.key(api.url(), "hi");
     List<String> reported = new ArrayList<>();
 
-    store.entries.put(key, "{\"model\":\"original\"}");
+    store.entries.put(key, "{\"model\":\"detoxify\"}");
     api.client()
         .cacheStore(store)
         .onCacheError((error, operation) -> reported.add(operation.toString()))
@@ -276,8 +276,8 @@ class CacheStoreTest {
             .onCacheError((error, operation) -> reported.add(operation + ": " + error.getMessage()))
             .build();
 
-    assertEquals("original", detoxify.analyze("hi").getModel());
-    assertEquals("original", detoxify.analyzeAsync("hi").join().getModel());
+    assertEquals("detoxify", detoxify.analyze("hi").getModel());
+    assertEquals("detoxify", detoxify.analyzeAsync("hi").join().getModel());
     assertEquals(Arrays.asList("hi", "hi"), api.texts);
     assertEquals(Arrays.asList("GET: down", "SET: down", "GET: down", "SET: down"), reported);
   }
@@ -321,7 +321,7 @@ class CacheStoreTest {
     long started = System.nanoTime();
 
     try {
-      assertEquals("original", detoxify.analyze("hi").getModel());
+      assertEquals("detoxify", detoxify.analyze("hi").getModel());
       assertTrue(Duration.ofNanos(System.nanoTime() - started).toMillis() < 2_000);
       assertEquals(Arrays.asList("hi"), api.texts);
       assertEquals(Arrays.asList("GET", "SET"), reported);
@@ -369,7 +369,7 @@ class CacheStoreTest {
 
     try {
       for (int call = 0; call < StoreCache.MAX_THREADS; call++) {
-        assertEquals("original", detoxify.analyze("text " + call).getModel());
+        assertEquals("detoxify", detoxify.analyze("text " + call).getModel());
       }
       assertEquals(StoreCache.MAX_THREADS, api.texts.size());
       assertEquals(StoreCache.MAX_THREADS, Collections.frequency(reported, "TimeoutException"));
@@ -404,8 +404,8 @@ class CacheStoreTest {
                 })
             .build();
 
-    assertEquals("original", detoxify.analyze("hi").getModel());
-    assertEquals("original", detoxify.analyzeAsync("hi").join().getModel());
+    assertEquals("detoxify", detoxify.analyze("hi").getModel());
+    assertEquals("detoxify", detoxify.analyzeAsync("hi").join().getModel());
   }
 
   @Test
@@ -421,7 +421,7 @@ class CacheStoreTest {
           public void set(String key, String value, long ttlSeconds) {}
         };
 
-    assertEquals("original", api.client().cacheStore(rubbish).build().analyze("hi").getModel());
+    assertEquals("detoxify", api.client().cacheStore(rubbish).build().analyze("hi").getModel());
   }
 
   @Test

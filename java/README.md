@@ -10,11 +10,11 @@ Maven:
 <dependency>
   <groupId>sh.detoxify</groupId>
   <artifactId>detoxify-client</artifactId>
-  <version>2.1.1</version>
+  <version>2.1.2</version>
 </dependency>
 ```
 
-Gradle: `implementation("sh.detoxify:detoxify-client:2.1.1")`.
+Gradle: `implementation("sh.detoxify:detoxify-client:2.1.2")`.
 
 ```java
 import sh.detoxify.client.AnalyzeResult;
@@ -190,7 +190,7 @@ over the client's:
 Detoxify detoxify = Detoxify.builder().model("textdetox").build();
 
 AnalyzeResult result = detoxify.analyze("Ты замечательный человек");
-AnalyzeResult other = detoxify.analyze(text, AnalyzeOptions.model("original"));
+AnalyzeResult other = detoxify.analyze(text, AnalyzeOptions.model("detoxify"));
 
 double toxicity = result.getScores().getToxicity(); // every model has it
 Double insult = result.getScores().getInsult(); // null: textdetox does not return it
@@ -198,7 +198,7 @@ Double insult = result.getScores().getInsult(); // null: textdetox does not retu
 
 `analyzeAsync`, `analyzeSegments` and `analyzeSegmentsAsync` take the same second argument.
 
-- With no model named, the API uses its default, `original`: English, all six scores.
+- With no model named, the API uses its default, `detoxify`: English, all six scores.
 - `textdetox` reads many languages and returns only `toxicity`; the other five scores are null.
 - `textdetox` needs a paid plan. Without one a call is refused with a
   `PermissionDeniedException` whose code is `model_not_allowed`; `getHelpUrl()` says where to
@@ -454,7 +454,7 @@ to delete them.
 What a store holds:
 
 - **The key is a hash, never the text**: `detoxify:v4:` and the SHA-256 of the API's address,
-  the model and the text. A call that names no model and one that names `original` share a
+  the model and the text. A call that names no model and one that names `detoxify` share a
   key. The value is the scores as JSON.
 - **Every Detoxify client uses the same keys and values**, so services in different languages
   share one store.

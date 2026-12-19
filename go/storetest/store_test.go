@@ -32,7 +32,7 @@ import (
 	detoxify "detoxify.sh/go/v2"
 )
 
-const okBody = `{"model":"original","scores":{"toxicity":0.9,"severe_toxicity":0.1,"obscene":0.2,` +
+const okBody = `{"model":"detoxify","scores":{"toxicity":0.9,"severe_toxicity":0.1,"obscene":0.2,` +
 	`"threat":0.3,"insult":0.4,"identity_attack":0.5}}`
 
 func random(t *testing.T) string {

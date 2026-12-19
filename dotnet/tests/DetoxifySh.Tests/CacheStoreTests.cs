@@ -25,7 +25,7 @@ public sealed class CacheStoreTests
     private const string BaseUrl = "https://api.example.test";
 
     private const string Ok =
-        "{\"model\":\"original\",\"scores\":{\"toxicity\":0.9,\"severe_toxicity\":0.1,\"obscene\":0.8,"
+        "{\"model\":\"detoxify\",\"scores\":{\"toxicity\":0.9,\"severe_toxicity\":0.1,\"obscene\":0.8,"
         + "\"threat\":0.01,\"insult\":0.7,\"identity_attack\":0.02}}";
 
     private const string Invalid = "{\"error\":{\"code\":\"invalid_request\",\"message\":\"No.\"}}";
@@ -156,27 +156,27 @@ public sealed class CacheStoreTests
         // Each twice: the second is answered by the store, one entry each.
         for (var round = 0; round < 2; round++)
         {
-            Assert.Equal("original", (await client.AnalyzeAsync("hello")).Model);
+            Assert.Equal("detoxify", (await client.AnalyzeAsync("hello")).Model);
             var named = await client.AnalyzeAsync("hello", new AnalyzeOptions { Model = "textdetox" });
             Assert.Equal("textdetox", named.Model);
             Assert.Equal(new Scores(0.9), named.Scores);
             // The default model named is no model named: answered by the store, never sent.
-            Assert.Equal("original", (await client.AnalyzeAsync("hello", new AnalyzeOptions { Model = "original" })).Model);
+            Assert.Equal("detoxify", (await client.AnalyzeAsync("hello", new AnalyzeOptions { Model = "detoxify" })).Model);
         }
 
         Assert.Equal(new[] { "{\"text\":\"hello\"}", "{\"text\":\"hello\",\"model\":\"textdetox\"}" }, bodies);
         Assert.Equal(2, store.Values.Count);
         Assert.Equal(Ok, store.Values[CacheCodec.Key(BaseUrl, "hello")]);
         Assert.Equal(OneScore, store.Values[CacheCodec.Key(BaseUrl, "hello", "textdetox")]);
-        Assert.Equal(CacheCodec.Key(BaseUrl, "hello"), CacheCodec.Key(BaseUrl, "hello", "original"));
+        Assert.Equal(CacheCodec.Key(BaseUrl, "hello"), CacheCodec.Key(BaseUrl, "hello", "detoxify"));
         Assert.StartsWith(Spec.GetProperty("keyPrefix").GetString()!, CacheCodec.Key(BaseUrl, "hello", "textdetox"));
     }
 
     [Fact]
     public void ReadsTheDefaultModelsAnswerWithOnlyToxicityAsAResult()
     {
-        var result = CacheCodec.Decode("{\"model\":\"original\",\"scores\":{\"toxicity\":0.4}}");
-        Assert.Equal("original", result!.Model);
+        var result = CacheCodec.Decode("{\"model\":\"detoxify\",\"scores\":{\"toxicity\":0.4}}");
+        Assert.Equal("detoxify", result!.Model);
         Assert.Equal(new Scores(0.4), result.Scores);
     }
 

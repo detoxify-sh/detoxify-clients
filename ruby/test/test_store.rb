@@ -26,7 +26,7 @@ end
 
 module StoreTesting
   RESULT = DetoxifySh::AnalyzeResult.new(
-    model: "original",
+    model: "detoxify",
     scores: DetoxifySh::Scores.new(toxicity: 0.9, severe_toxicity: 0.1, obscene: 0.8, threat: 0.01,
                                    insult: 0.7, identity_attack: 0.02)
   )
@@ -81,13 +81,13 @@ class TestStore < Minitest::Test
 
   def test_no_model_and_the_default_model_named_have_one_key
     base = "https://api.example.test"
-    assert_equal DetoxifySh::Store.key(base, "hello"), DetoxifySh::Store.key(base, "hello", "original")
+    assert_equal DetoxifySh::Store.key(base, "hello"), DetoxifySh::Store.key(base, "hello", "detoxify")
     refute_equal DetoxifySh::Store.key(base, "hello"), DetoxifySh::Store.key(base, "hello", "textdetox")
   end
 
   def test_an_answer_of_the_default_model_with_toxicity_alone_is_a_result
-    assert_equal DetoxifySh::AnalyzeResult.new(model: "original", scores: DetoxifySh::Scores.new(toxicity: 0.4)),
-                 DetoxifySh::Store.decode('{"model":"original","scores":{"toxicity":0.4}}')
+    assert_equal DetoxifySh::AnalyzeResult.new(model: "detoxify", scores: DetoxifySh::Scores.new(toxicity: 0.4)),
+                 DetoxifySh::Store.decode('{"model":"detoxify","scores":{"toxicity":0.4}}')
   end
 
   def test_a_key_is_of_the_texts_utf8_bytes_whatever_its_encoding
@@ -103,7 +103,7 @@ class TestStore < Minitest::Test
 
   def test_an_invalid_value_is_no_result
     CACHE["invalidValues"].each { |value| assert_nil DetoxifySh::Store.decode(value), value }
-    [nil, 7, :toxic, { "model" => "original" }, "\xFF".b].each { |value| assert_nil DetoxifySh::Store.decode(value) }
+    [nil, 7, :toxic, { "model" => "detoxify" }, "\xFF".b].each { |value| assert_nil DetoxifySh::Store.decode(value) }
   end
 
   def test_writes_a_value_compactly_and_reads_it_back
@@ -141,7 +141,7 @@ class TestStore < Minitest::Test
     2.times do
       assert_equal RESULT, client.analyze("hello")
       assert_equal one, client.analyze("hello", model: "textdetox")
-      assert_equal RESULT, client.analyze("hello", model: "original")
+      assert_equal RESULT, client.analyze("hello", model: "detoxify")
     end
 
     assert_equal [{ "text" => "hello" }, { "text" => "hello", "model" => "textdetox" }], bodies

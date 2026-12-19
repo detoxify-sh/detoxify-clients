@@ -15,7 +15,7 @@ import {
 const ok = () =>
   new Response(
     JSON.stringify({
-      model: "original",
+      model: "detoxify",
       scores: {
         toxicity: 0.1,
         severe_toxicity: 0.1,
@@ -219,11 +219,11 @@ describe("the cache", () => {
     });
 
     for (let round = 0; round < 2; round++) {
-      expect((await client.analyze("hi")).model).toBe("original");
+      expect((await client.analyze("hi")).model).toBe("detoxify");
       expect((await client.analyze("hi", { model: "textdetox" })).scores).toEqual({
         toxicity: 0.9,
       });
-      expect(Object.keys((await client.analyze("hi", { model: "original" })).scores)).toHaveLength(
+      expect(Object.keys((await client.analyze("hi", { model: "detoxify" })).scores)).toHaveLength(
         6,
       );
     }

@@ -18,7 +18,7 @@ module DetoxifySh
   module Store
     KEY_PREFIX = "detoxify:v4:"
     # The model a request that names none is scored by.
-    DEFAULT_MODEL = "original"
+    DEFAULT_MODEL = "detoxify"
     # How long a client asks a store to keep a result: six hours.
     DEFAULT_TTL_SECONDS = 6 * 60 * 60
     # How long a client waits for one get or one set, in seconds.

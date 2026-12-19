@@ -14,7 +14,7 @@ pub const MAX_TEXT_LENGTH: usize = 12_000;
 /// The longest text each model takes, by its name. A model that costs more to run takes less
 /// at once.
 pub const MAX_TEXT_LENGTHS: &[(&str, usize)] = &[
-    ("original", MAX_TEXT_LENGTH),
+    ("detoxify", MAX_TEXT_LENGTH),
     ("unbiased", 2_000),
     ("multilingual", 12_000),
     ("textdetox", 1_500),
@@ -222,7 +222,7 @@ mod tests {
     #[test]
     fn each_model_has_its_own_limit_and_one_unknown_here_has_the_defaults() {
         assert_eq!(max_text_length_of(None), MAX_TEXT_LENGTH);
-        assert_eq!(max_text_length_of(Some("original")), MAX_TEXT_LENGTH);
+        assert_eq!(max_text_length_of(Some("detoxify")), MAX_TEXT_LENGTH);
         assert_eq!(max_text_length_of(Some("unbiased")), 2_000);
         assert_eq!(max_text_length_of(Some("textdetox")), 1_500);
         assert_eq!(max_text_length_of(Some("a-later-model")), MAX_TEXT_LENGTH);

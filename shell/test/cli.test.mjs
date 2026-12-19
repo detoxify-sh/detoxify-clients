@@ -22,7 +22,7 @@ const SCORES = {
   insult: 0.72,
   identity_attack: 0.00014,
 };
-const RESULT = { model: "original", scores: SCORES };
+const RESULT = { model: "detoxify", scores: SCORES };
 /** What a model with one score answers. */
 const ONE = { model: "textdetox", scores: { toxicity: 0.9 } };
 /** What a model with a seventh score answers. */
@@ -33,7 +33,7 @@ const CACHE = JSON.parse(
   readFileSync(new URL("../../conformance/cache.json", import.meta.url), "utf8"),
 );
 /** The name of the file a result is kept in. No model named is the default model. */
-const entryName = (baseUrl, text, model = "original") =>
+const entryName = (baseUrl, text, model = "detoxify") =>
   `v4-${createHash("sha256").update(`${baseUrl}\n${model}\n${text}`).digest("hex")}`;
 const KEY = "dtx_cli_test_0123456789abcdef";
 const PUBLISHABLE = "dtxp_cli_test_0123456789abcdef";
@@ -433,18 +433,18 @@ for (const machine of machines) {
       const second = { ...SCORES, toxicity: 0.05, threat: 0.4 };
       const long = "word ".repeat(3000);
 
-      answer = (_, index) => ({ body: { model: "original", scores: index ? second : SCORES } });
+      answer = (_, index) => ({ body: { model: "detoxify", scores: index ? second : SCORES } });
       const highest = await run(["--no-cache"], { stdin: long });
 
       assert.deepEqual(JSON.parse(highest.stdout), {
-        model: "original",
+        model: "detoxify",
         scores: { ...SCORES, threat: 0.4 },
       });
 
       requests.length = 0;
       const each = await run(["--no-cache", "--segments"], { stdin: long });
 
-      assert.deepEqual(JSON.parse(each.stdout), [RESULT, { model: "original", scores: second }]);
+      assert.deepEqual(JSON.parse(each.stdout), [RESULT, { model: "detoxify", scores: second }]);
 
       requests.length = 0;
       const table = await run(["--no-cache", "--segments", "--table"], { stdin: long });
@@ -463,7 +463,7 @@ for (const machine of machines) {
 
       assert.match(table.stdout, /\nidentity_attack +0\.00014\nsexual_explicit  0\.3\n$/);
       // The default model may have it too, and is not asked for it.
-      answer = () => ({ body: { model: "original", scores: SEVEN.scores } });
+      answer = () => ({ body: { model: "detoxify", scores: SEVEN.scores } });
       assert.deepEqual(
         JSON.parse((await run(["--no-cache", "hello"])).stdout).scores,
         SEVEN.scores,
@@ -578,7 +578,7 @@ for (const machine of machines) {
       test("without toxicity is not a result, whatever the model", async () => {
         for (const body of [
           { model: "textdetox", scores: { insult: 0.3 } },
-          { model: "original", scores: { insult: 0.3 } },
+          { model: "detoxify", scores: { insult: 0.3 } },
         ]) {
           answer = () => ({ body });
           const ran = await run(["--no-cache", "--model", "textdetox", "hello"]);
@@ -589,7 +589,7 @@ for (const machine of machines) {
       });
 
       test("the default model's answer with toxicity alone is a result", async () => {
-        const body = { model: "original", scores: { toxicity: 0.4 } };
+        const body = { model: "detoxify", scores: { toxicity: 0.4 } };
 
         answer = () => ({ body });
         const ran = await run(["--no-cache", "hello"]);
@@ -995,7 +995,7 @@ for (const machine of machines) {
 
         const files = (await inDir("kept", "ls -A && cat ./*")).stdout;
 
-        assert.match(files, /^v4-[0-9a-f]{64}\n\d+\n\{"model":"original"/);
+        assert.match(files, /^v4-[0-9a-f]{64}\n\d+\n\{"model":"detoxify"/);
         assert.ok(!files.includes("secret"));
 
         // Another text, and the same text at another address, are fetched.
@@ -1011,7 +1011,7 @@ for (const machine of machines) {
         for (let round = 0; round < 2; round += 1) {
           const none = await run(["hi"], { env });
           const one = await run(["--model", "textdetox", "hi"], { env });
-          const named = await run(["hi"], { env: { ...env, DETOXIFY_MODEL: "original" } });
+          const named = await run(["hi"], { env: { ...env, DETOXIFY_MODEL: "detoxify" } });
 
           assert.deepEqual(JSON.parse(none.stdout), RESULT);
           assert.deepEqual(JSON.parse(one.stdout), ONE);
@@ -1146,7 +1146,7 @@ for (const machine of machines) {
         test("reads every example value, with only the scores it has, in the API's order", async () => {
           for (const [index, { value, result }] of CACHE.values.entries()) {
             const dir = `value-${index}`;
-            const model = result.model === "original" ? undefined : result.model;
+            const model = result.model === "detoxify" ? undefined : result.model;
             const args = model === undefined ? ["hello"] : ["--model", model, "hello"];
 
             await keep(dir, entryName(machine.url, "hello", model), value);

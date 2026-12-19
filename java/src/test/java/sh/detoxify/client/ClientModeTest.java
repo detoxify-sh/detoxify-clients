@@ -39,7 +39,7 @@ import org.junit.jupiter.api.Test;
 /** Client mode, publishable keys and device keys, against a server that records what it is sent. */
 class ClientModeTest {
   private static final String OK =
-      "{\"model\":\"original\",\"scores\":{\"toxicity\":0.1,\"severe_toxicity\":0.1,"
+      "{\"model\":\"detoxify\",\"scores\":{\"toxicity\":0.1,\"severe_toxicity\":0.1,"
           + "\"obscene\":0.1,\"threat\":0.1,\"insult\":0.1,\"identity_attack\":0.1}}";
   private static final String EXPIRED =
       "{\"error\":{\"code\":\"publishable_key_expired\",\"message\":\"Expired.\"}}";

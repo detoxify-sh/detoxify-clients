@@ -4,7 +4,7 @@ The Go client for the [Detoxify API](https://detoxify.sh): toxicity scores for a
 call. It needs Go 1.25 or later and has no dependencies beyond the standard library.
 
 ```sh
-go get detoxify.sh/go/v2@v2.1.1
+go get detoxify.sh/go/v2@v2.1.2
 ```
 
 ```go
@@ -53,7 +53,7 @@ retries included, give it a context with a deadline.
 
 ## Models
 
-With no model named, the API's default model (`original`) scores the text and returns six
+With no model named, the API's default model (`detoxify`) scores the text and returns six
 scores. Name another for every call of a client, or for one call, which wins over the client's:
 
 ```go
@@ -443,7 +443,7 @@ time are never read; call `store.PurgeExpired(ctx)` from a scheduled job to dele
 What a store holds:
 
 - **The key is a hash, never the text**: `detoxify:v4:` and the SHA-256 of the API's address,
-  the model and the text. A call that names no model has the key of one that names `original`.
+  the model and the text. A call that names no model has the key of one that names `detoxify`.
   The value is the scores as JSON.
 - **Every Detoxify client uses the same keys and values**, so services in different languages
   share one store.

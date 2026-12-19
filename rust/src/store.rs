@@ -10,7 +10,7 @@ use std::time::Duration;
 use crate::config::CacheOptions;
 use crate::device::sha256;
 use crate::error::BoxError;
-use crate::{AnalyzeResult, ORIGINAL_MODEL};
+use crate::{AnalyzeResult, DEFAULT_MODEL};
 
 /// What a [`CacheStore`]'s operation returns: a boxed future, so the trait can be used as
 /// `dyn CacheStore` without a macro.
@@ -138,11 +138,11 @@ impl fmt::Debug for Cache {
 /// text itself, so a store holds nothing a person wrote. The same in every Detoxify client,
 /// so clients in different languages share one store.
 ///
-/// No model is the default model (`original`): the two are one request to the API, and have
+/// No model is the default model (`detoxify`): the two are one request to the API, and have
 /// one key. A model's result is never read as another's.
 pub fn cache_key(base_url: &str, model: Option<&str>, text: &str) -> String {
     let base = base_url.trim_end_matches('/');
-    let model = model.unwrap_or(ORIGINAL_MODEL);
+    let model = model.unwrap_or(DEFAULT_MODEL);
 
     hashed(KEY_PREFIX, &format!("{base}\n{model}\n{text}"))
 }

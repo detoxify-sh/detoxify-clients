@@ -96,7 +96,7 @@ function cleaned(text: string): string {
  * delivery is about without keeping the ids you were given.
  *
  * It is the SHA-256, in hex, of the model's name, a zero byte and the text as the API
- * cleans it. No model named is the default model (`original`).
+ * cleans it. No model named is the default model (`detoxify`).
  */
 export async function resultId(text: string, model?: string): Promise<string> {
   if (typeof text !== "string") {

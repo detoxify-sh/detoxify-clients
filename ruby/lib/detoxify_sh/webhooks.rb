@@ -47,7 +47,7 @@ module DetoxifySh
     # delivery is about without keeping the ids you were given.
     #
     # It is the SHA-256, in hex, of the model's name, a zero byte and the text as the API
-    # cleans it. No model named is the default model ("original").
+    # cleans it. No model named is the default model ("detoxify").
     def result_id(text, model = nil)
       raise TypeError, "result_id takes the text, as a String." unless text.is_a?(String)
       raise TypeError, "result_id takes the model's name, as a String." unless model.nil? || model.is_a?(String)

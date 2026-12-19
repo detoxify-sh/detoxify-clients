@@ -113,14 +113,14 @@ refuses a publishable key the same way.
 
 ## Choosing a model
 
-With no model named, the API scores with its default model, `original`. Name another for every
+With no model named, the API scores with its default model, `detoxify`. Name another for every
 call of a client, or for one call, which wins over the client's:
 
 ```ruby
 detoxify = DetoxifySh::Client.new(model: "textdetox")
 
 detoxify.analyze("Ты замечательный человек") # scored by textdetox
-detoxify.analyze(comment, model: "original") # this call only; analyze_segments takes it too
+detoxify.analyze(comment, model: "detoxify") # this call only; analyze_segments takes it too
 ```
 
 `textdetox` reads many languages and returns only `toxicity`. The other five scores are then
@@ -156,7 +156,7 @@ and the quickest to answer. It needs no paid plan and costs the same units, and 
 
 A name is sent as it is given, so a model newer than this gem works too. Its texts are split at
 the default model's limit, and its scores are `toxicity` and whichever of the others it returns.
-Results are cached for each model apart; no model named and `original` named are the same
+Results are cached for each model apart; no model named and `detoxify` named are the same
 model.
 
 ## Long texts
@@ -377,7 +377,7 @@ cache = DetoxifySh::SqlStore.new(lend, dialect: :postgres)
 What a store holds:
 
 - **The key is a hash, never the text**: `detoxify:v4:` and the SHA-256 of the API's address,
-  the model and the text. A call that names no model and one that names `original` share a
+  the model and the text. A call that names no model and one that names `detoxify` share a
   key. The value is the scores as JSON.
 - **Every Detoxify client uses the same keys and values**, so services in different languages
   share one store.

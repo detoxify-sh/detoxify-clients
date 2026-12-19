@@ -126,7 +126,7 @@ func (h *heard) list() string {
 	return strings.Join(h.events, ",")
 }
 
-const okEncoded = `{"model":"original","scores":{"toxicity":0.9,"severe_toxicity":0.1,"obscene":0.2,` +
+const okEncoded = `{"model":"detoxify","scores":{"toxicity":0.9,"severe_toxicity":0.1,"obscene":0.2,` +
 	`"threat":0.3,"insult":0.4,"identity_attack":0.5}}`
 
 func TestTheSharedConstantsAreTheSpecs(t *testing.T) {
@@ -160,7 +160,7 @@ func TestCacheKeysAreTheSharedOnes(t *testing.T) {
 
 func TestNoModelAndTheDefaultModelNamedHaveOneCacheKey(t *testing.T) {
 	address := "https://api.example.test"
-	if none, named := CacheKey(address, "", "hello"), CacheKey(address, "original", "hello"); none != named {
+	if none, named := CacheKey(address, "", "hello"), CacheKey(address, "detoxify", "hello"); none != named {
 		t.Errorf("no model %q, original %q", none, named)
 	}
 	if CacheKey(address, "", "hello") == CacheKey(address, "textdetox", "hello") {
@@ -205,10 +205,10 @@ func TestAStoreKeepsEachModelsResultsUnderKeysOfTheirOwn(t *testing.T) {
 	// named, so it is answered by the store the first time too.
 	for round := 0; round < 2; round++ {
 		none, err := client.Analyze(ctx, "hello")
-		if err != nil || none.Model != "original" {
+		if err != nil || none.Model != "detoxify" {
 			t.Fatalf("no model: %+v, error %v", none, err)
 		}
-		original, err := client.Analyze(ctx, "hello", Model("original"))
+		original, err := client.Analyze(ctx, "hello", Model("detoxify"))
 		if err != nil || !reflect.DeepEqual(original, none) {
 			t.Fatalf("original: %+v, error %v, want %+v", original, err, none)
 		}

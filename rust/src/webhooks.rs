@@ -8,7 +8,7 @@ use serde_json::Value;
 
 use crate::device::sha256;
 use crate::results::{ResultError, read_error, read_result};
-use crate::{AnalyzeResult, Error, ORIGINAL_MODEL};
+use crate::{AnalyzeResult, DEFAULT_MODEL, Error};
 
 /// How far a delivery's timestamp may be from now unless told otherwise.
 pub const DEFAULT_WEBHOOK_TOLERANCE: Duration = Duration::from_secs(300);
@@ -122,18 +122,18 @@ fn hex(bytes: &[u8]) -> String {
 /// delivery is about without keeping the ids you were given.
 ///
 /// It is the SHA-256, in hex, of the model's name, a zero byte and the text as the API
-/// cleans it. No model named is the default model (`original`).
+/// cleans it. No model named is the default model (`detoxify`).
 ///
 /// ```
 /// use detoxify_sh::result_id;
 ///
 /// assert_eq!(
 ///     result_id("  You are a\twonderful person\n", None),
-///     result_id("You are a wonderful person", Some("original")),
+///     result_id("You are a wonderful person", Some("detoxify")),
 /// );
 /// ```
 pub fn result_id(text: &str, model: Option<&str>) -> String {
-    let mut named = model.unwrap_or(ORIGINAL_MODEL).as_bytes().to_vec();
+    let mut named = model.unwrap_or(DEFAULT_MODEL).as_bytes().to_vec();
 
     named.push(0);
     named.extend_from_slice(cleaned(text).as_bytes());

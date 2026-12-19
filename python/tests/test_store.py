@@ -28,7 +28,7 @@ SCORES = {
     "insult": 0.7,
     "identity_attack": 0.02,
 }
-# The API's order for a value's scores: the six of "original", then the one only another model has.
+# The API's order for a value's scores: the six of "detoxify", then the one only another model has.
 ORDER = (*SCORES, "sexual_explicit")
 VALUE: str = CACHE["values"][0]["value"]
 
@@ -41,7 +41,7 @@ def api(*, fail_first: bool = False) -> tuple[httpx.MockTransport, list[str]]:
         texts.append(json.loads(request.content)["text"])
         if fail_first and len(texts) == 1:
             return httpx.Response(400, json={"error": {"code": "invalid_request", "message": "No."}})
-        return httpx.Response(200, json={"model": "original", "scores": SCORES})
+        return httpx.Response(200, json={"model": "detoxify", "scores": SCORES})
 
     return httpx.MockTransport(handle), texts
 
@@ -99,7 +99,7 @@ def test_makes_the_keys_every_client_makes(case: dict[str, str]) -> None:
 
 def test_no_model_and_the_default_model_named_have_one_key() -> None:
     assert any("model" in case for case in CACHE["keys"])
-    assert detoxify_sh.cache_key(BASE, "hello", "original") == detoxify_sh.cache_key(BASE, "hello")
+    assert detoxify_sh.cache_key(BASE, "hello", "detoxify") == detoxify_sh.cache_key(BASE, "hello")
     assert detoxify_sh.cache_key(BASE, "hello", "textdetox") != detoxify_sh.cache_key(BASE, "hello")
 
 
@@ -158,7 +158,7 @@ def test_each_models_results_have_keys_of_their_own_and_no_models_are_the_defaul
         bodies.append(body)
         if body.get("model") == "textdetox":
             return httpx.Response(200, json={"model": "textdetox", "scores": {"toxicity": 0.9}})
-        return httpx.Response(200, json={"model": "original", "scores": SCORES})
+        return httpx.Response(200, json={"model": "detoxify", "scores": SCORES})
 
     store = MemoryStore()
     detoxify = client(httpx.MockTransport(handle), cache=store)
@@ -166,9 +166,9 @@ def test_each_models_results_have_keys_of_their_own_and_no_models_are_the_defaul
     # Each twice: the second is answered by the store, one entry each. The default named is
     # no model named, so it is never sent.
     for _ in range(2):
-        assert detoxify.analyze("hello").model == "original"
+        assert detoxify.analyze("hello").model == "detoxify"
         assert detoxify.analyze("hello", model="textdetox") == one_score
-        assert detoxify.analyze("hello", model="original").scores == detoxify_sh.Scores(**SCORES)
+        assert detoxify.analyze("hello", model="detoxify").scores == detoxify_sh.Scores(**SCORES)
     assert bodies == [{"text": "hello"}, {"text": "hello", "model": "textdetox"}]
     assert store.entries == {
         detoxify_sh.cache_key(BASE, "hello"): VALUE,
@@ -246,7 +246,7 @@ def test_client_mode_takes_a_store_and_a_publishable_key_is_never_kept() -> None
             return httpx.Response(
                 200, json={"id": "pk_1", "publishable_key": "dtxp_minted", "expires_at": "2030-01-01T00:00:00Z"}
             )
-        return httpx.Response(200, json={"model": "original", "scores": SCORES})
+        return httpx.Response(200, json={"model": "detoxify", "scores": SCORES})
 
     http = httpx.Client(transport=httpx.MockTransport(handle))
     store = MemoryStore()
@@ -743,7 +743,7 @@ def test_redis_for_real() -> None:
             result = client(mock, cache=RedisStore(connection)).analyze(text)
             assert client(mock, cache=RedisStore(connection)).analyze(text) == result
             assert 0 < connection.ttl(key) <= CACHE["ttlSeconds"]
-            assert json.loads(connection.get(key)) == {"model": "original", "scores": SCORES}
+            assert json.loads(connection.get(key)) == {"model": "detoxify", "scores": SCORES}
             RedisStore(connection, ttl_seconds=30).set(key, VALUE, CACHE["ttlSeconds"])
             assert 0 < connection.ttl(key) <= 30
         finally:

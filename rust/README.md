@@ -6,7 +6,7 @@ feature, and needs Rust 1.85 or later.
 
 ```toml
 [dependencies]
-detoxify-sh = "2.1.1"
+detoxify-sh = "2.1.2"
 ```
 
 ```rust
@@ -170,7 +170,7 @@ how often it was refused.
 
 ## Models
 
-The API scores with its default model, `original`, unless you name another. Name one for every
+The API scores with its default model, `detoxify`, unless you name another. Name one for every
 call of a client, or for one call, which wins over the client's:
 
 ```rust
@@ -465,7 +465,7 @@ What a store holds:
 
 - **The key is a hash, never the text**: `detoxify:v4:` and the SHA-256 of the API's address,
   the model and the text. A request that names no model has the key of one that names
-  `original`. The value is the scores as JSON.
+  `detoxify`. The value is the scores as JSON.
 - **Every Detoxify client uses the same keys and values**, so services in different languages
   share one store.
 - **A result is kept six hours** from when it was fetched. `.ttl_seconds(n)` on either store
@@ -520,7 +520,7 @@ For code without an async runtime, turn on the `blocking` feature:
 
 ```toml
 [dependencies]
-detoxify-sh = { version = "2.1.1", features = ["blocking"] }
+detoxify-sh = { version = "2.1.2", features = ["blocking"] }
 ```
 
 ```rust

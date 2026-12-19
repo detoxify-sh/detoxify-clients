@@ -11,7 +11,7 @@ namespace DetoxifySh.Tests;
 public sealed class CacheTests
 {
     private const string Ok =
-        "{\"model\":\"original\",\"scores\":{\"toxicity\":0.1,\"severe_toxicity\":0.1,\"obscene\":0.1,"
+        "{\"model\":\"detoxify\",\"scores\":{\"toxicity\":0.1,\"severe_toxicity\":0.1,\"obscene\":0.1,"
         + "\"threat\":0.1,\"insult\":0.1,\"identity_attack\":0.1}}";
 
     private const string Invalid = "{\"error\":{\"code\":\"invalid_request\",\"message\":\"No.\"}}";
@@ -72,7 +72,7 @@ public sealed class CacheTests
             var body = await request.Content!.ReadAsStringAsync(cancellationToken);
             lock (Bodies) Bodies.Add(body);
             var named = JsonDocument.Parse(body).RootElement.TryGetProperty("model", out var model) ? model.GetString() : null;
-            var answer = named == "original" || named is null ? Ok : "{\"model\":\"" + named + "\",\"scores\":{\"toxicity\":0.9}}";
+            var answer = named == "detoxify" || named is null ? Ok : "{\"model\":\"" + named + "\",\"scores\":{\"toxicity\":0.9}}";
             return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(answer, Encoding.UTF8, "application/json") };
         }
     }
@@ -85,16 +85,16 @@ public sealed class CacheTests
 
         for (var round = 0; round < 2; round++)
         {
-            Assert.Equal("original", (await client.AnalyzeAsync("hi")).Model);
+            Assert.Equal("detoxify", (await client.AnalyzeAsync("hi")).Model);
             var one = await client.AnalyzeAsync("hi", new AnalyzeOptions { Model = "textdetox" });
             Assert.Equal(new Scores(0.9), one.Scores);
             Assert.Null(one.Scores.Insult);
             // The default model named is no model named: answered from memory both times.
-            Assert.NotNull((await client.AnalyzeAsync("hi", new AnalyzeOptions { Model = "original" })).Scores.IdentityAttack);
+            Assert.NotNull((await client.AnalyzeAsync("hi", new AnalyzeOptions { Model = "detoxify" })).Scores.IdentityAttack);
         }
         // A text that looks like a model and a text is still only a text.
         await client.AnalyzeAsync("9:textdetoxhi");
-        await client.AnalyzeAsync("8:originalhi");
+        await client.AnalyzeAsync("8:detoxifyhi");
 
         Assert.Equal(
             new[]
@@ -102,7 +102,7 @@ public sealed class CacheTests
                 "{\"text\":\"hi\"}",
                 "{\"text\":\"hi\",\"model\":\"textdetox\"}",
                 "{\"text\":\"9:textdetoxhi\"}",
-                "{\"text\":\"8:originalhi\"}",
+                "{\"text\":\"8:detoxifyhi\"}",
             },
             handler.Bodies);
     }

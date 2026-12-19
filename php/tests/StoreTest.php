@@ -148,14 +148,14 @@ final class StoreTest extends TestCase
         foreach ([1, 2] as $_) {
             $client->analyze('hello');
             $client->analyze('hello', model: 'textdetox');
-            $client->analyze('hello', 'original');
+            $client->analyze('hello', 'detoxify');
         }
 
         self::assertEquals(
             [['text' => 'hello'], ['text' => 'hello', 'model' => 'textdetox']],
             self::bodiesSent('success'),
         );
-        self::assertSame(Client::cacheKey($base, 'hello'), Client::cacheKey($base, 'hello', 'original'));
+        self::assertSame(Client::cacheKey($base, 'hello'), Client::cacheKey($base, 'hello', 'detoxify'));
         self::assertSame(
             [Client::cacheKey($base, 'hello'), Client::cacheKey($base, 'hello', 'textdetox')],
             array_column($store->sets, 0),

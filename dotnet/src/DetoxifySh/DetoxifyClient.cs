@@ -131,7 +131,7 @@ namespace DetoxifySh
     public sealed class DetoxifyClient : IDetoxifyClient, IDisposable
     {
         /// <summary>This library's version, sent in its User-Agent: the one in the repository's VERSION.</summary>
-        public const string Version = "2.1.1";
+        public const string Version = "2.1.2";
 
         /// <summary>
         /// The longest text the API takes in one request, in UTF-16 code units (a string's <c>Length</c>),
@@ -150,7 +150,7 @@ namespace DetoxifySh
         };
 
         // The model the API scores with when a request names none, so the two are one to a cache.
-        internal const string DefaultModel = "original";
+        internal const string DefaultModel = "detoxify";
 
         // Codes that may succeed if the same call is made again.
         private static readonly HashSet<string> RetriedCodes = new HashSet<string>

@@ -27,7 +27,7 @@ namespace DetoxifySh
         /// </summary>
         /// <remarks>
         /// It is the SHA-256, in hex, of the model's name, a zero byte and the text as the API
-        /// cleans it. No model named is the default model (<c>original</c>).
+        /// cleans it. No model named is the default model (<c>detoxify</c>).
         /// </remarks>
         public static string ResultId(string text, string? model = null)
         {

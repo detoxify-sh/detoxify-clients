@@ -33,7 +33,7 @@ import org.junit.jupiter.api.Test;
  */
 class AsyncCallsTest {
   private static final String OK =
-      "{\"model\":\"original\",\"scores\":{\"toxicity\":0.1,\"severe_toxicity\":0.1,"
+      "{\"model\":\"detoxify\",\"scores\":{\"toxicity\":0.1,\"severe_toxicity\":0.1,"
           + "\"obscene\":0.1,\"threat\":0.1,\"insult\":0.1,\"identity_attack\":0.1}}";
   private static final String TAKEN =
       "{\"id\":\"abc\",\"status\":\"pending\",\"environment\":\"production\"}";

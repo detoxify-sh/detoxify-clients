@@ -89,7 +89,7 @@ public final class DetoxifyClient: Sendable {
     ///   - model: The model to score with, for every call that does not name one itself:
     ///     `"textdetox"`, say, which reads many languages, returns only `toxicity`, needs a
     ///     paid plan and costs more units. Default: none, which is the API's default model
-    ///     (`original`).
+    ///     (`detoxify`).
     ///   - baseURL: Defaults to `https://api.detoxify.sh`.
     ///   - timeout: How long one attempt may take. Default 30 seconds.
     ///   - maxRetries: How many times to retry a call that may succeed if retried. Default 2.

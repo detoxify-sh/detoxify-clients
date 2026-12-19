@@ -33,7 +33,7 @@ class TestClient < Minitest::Test
   end
 
   def test_the_result_is_immutable
-    result = DetoxifySh::AnalyzeResult.new(model: "original", scores: nil)
+    result = DetoxifySh::AnalyzeResult.new(model: "detoxify", scores: nil)
     refute_respond_to result, :model=
     assert_predicate result, :frozen?
   end
@@ -52,10 +52,10 @@ class TestClient < Minitest::Test
     assert_empty spec.runtime_dependencies
   end
 
-  # The six "original" answers with; the seventh score is another model's.
+  # The six "detoxify" answers with; the seventh score is another model's.
   SIX = DetoxifySh::SCORE_FIELDS.first(6)
   RESULT = DetoxifySh::AnalyzeResult.new(
-    model: "original",
+    model: "detoxify",
     scores: DetoxifySh::Scores.new(**SIX.to_h { |field| [field, 0.1] })
   )
 
@@ -106,9 +106,9 @@ class TestClient < Minitest::Test
   def test_keeps_each_models_answer_for_a_text_apart_and_no_models_with_the_default_models
     client, bodies = recording_bodies
     2.times do
-      assert_equal "original", client.analyze("hi").model
+      assert_equal "detoxify", client.analyze("hi").model
       assert_equal({ toxicity: 0.9 }, client.analyze("hi", model: "textdetox").scores.to_h)
-      assert_equal 6, client.analyze("hi", model: "original").scores.to_h.size
+      assert_equal 6, client.analyze("hi", model: "detoxify").scores.to_h.size
     end
     # A text that looks like a model and a text is still only a text.
     client.analyze("9:textdetoxhi")
@@ -203,7 +203,7 @@ class TestClient < Minitest::Test
 
   def test_a_result_read_from_the_api_is_frozen_all_the_way_down
     result = DetoxifySh::Client.new(api_key: nil).send(:read_result, JSON.parse(
-      JSON.generate({ model: "original", scores: SIX.to_h { |field| [field, 0.1] } })
+      JSON.generate({ model: "detoxify", scores: SIX.to_h { |field| [field, 0.1] } })
     ))
     assert_predicate result.model, :frozen?
     assert_predicate result.scores, :frozen?

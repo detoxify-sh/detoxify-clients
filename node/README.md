@@ -124,14 +124,14 @@ how often it was refused.
 
 ## Models
 
-With no model named, the API scores with its default, `original`: English, six scores. Name
+With no model named, the API scores with its default, `detoxify`: English, six scores. Name
 another for every call, or for one:
 
 ```js
 const detoxify = new Detoxify({ model: "textdetox" });
 
 const { scores } = await detoxify.analyze("Ты замечательный человек");
-const other = await detoxify.analyze("You are wonderful", { model: "original" });
+const other = await detoxify.analyze("You are wonderful", { model: "detoxify" });
 ```
 
 `textdetox` reads many languages and returns one score, `toxicity`. The other five are absent
@@ -154,7 +154,7 @@ to 12,000 characters in one request.
 and the quickest to answer. It needs no paid plan and costs the same units, and takes up to
 12,000 characters in one request.
 
-Results are cached for each model apart; no model named and `original` named are the same
+Results are cached for each model apart; no model named and `detoxify` named are the same
 model.
 
 ## Long texts
@@ -362,7 +362,7 @@ and never creates it unasked. Rows past their time are never read; call
 What a store holds:
 
 - **The key is a hash, never the text**: `detoxify:v4:` and the SHA-256 of the API's address,
-  the model and the text. A call that names no model and one that names `original` share a
+  the model and the text. A call that names no model and one that names `detoxify` share a
   key. The value is the scores as JSON.
 - **Every Detoxify client uses the same keys and values**, so services in different languages
   share one store.

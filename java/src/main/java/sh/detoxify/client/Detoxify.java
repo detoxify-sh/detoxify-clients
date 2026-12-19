@@ -1,6 +1,7 @@
 package sh.detoxify.client;
 
 import java.io.IOException;
+import java.math.BigDecimal;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
@@ -51,6 +52,10 @@ import java.util.function.Supplier;
  * <p>The API has more than one model: {@link Builder#model(String)} names one for every call,
  * and {@link AnalyzeOptions#model(String)} for one call.
  *
+ * <p>A text can also be handed over to be scored later ({@link #submit(String, String)}): the
+ * result is sent to your webhooks (see {@link Webhooks}) and can be fetched by its id ({@link
+ * #getResult(String)}, {@link #waitForResult(String)}).
+ *
  * <p>In an app on someone else's device, never use your API key. Your server mints a
  * short-lived publishable key ({@link #createPublishableKey(PublishableKeyOptions)}) locked to
  * the device, and the app uses that:
@@ -68,7 +73,7 @@ import java.util.function.Supplier;
  */
 public final class Detoxify {
   /** This library's version, sent in its User-Agent: the one in the repository's VERSION. */
-  public static final String VERSION = "2.0.2";
+  public static final String VERSION = "2.1.0";
 
   public static final String DEFAULT_BASE_URL = "https://api.detoxify.sh";
 
@@ -91,6 +96,17 @@ public final class Detoxify {
     lengths.put("granite", 12_000);
     return Collections.unmodifiableMap(lengths);
   }
+
+  /** How long {@link #waitForResult(String)} waits for a result unless told otherwise. */
+  public static final Duration DEFAULT_WAIT_TIMEOUT = Duration.ofSeconds(60);
+
+  /**
+   * The waits between {@link #waitForResult(String)}'s asks: half a second, doubling, never
+   * over five.
+   */
+  private static final Duration FIRST_WAIT = Duration.ofMillis(500);
+
+  private static final Duration LONGEST_WAIT = Duration.ofSeconds(5);
 
   /** Where a text for this model is split: its own limit, or the default's for one unknown here. */
   static int maxTextLengthOf(String model) {
@@ -135,7 +151,10 @@ public final class Detoxify {
   /** The longest wait a Retry-After can ask for; a longer one is waited this long. */
   private static final int MAX_RETRY_AFTER_SECONDS = 60;
 
-  /** Waits before a retry. Replaced in tests so that no real time passes. */
+  /**
+   * Waits before a retry, and between {@link #waitForResult(String)}'s asks. Replaced in tests
+   * so that no real time passes.
+   */
   interface Waiter {
     CompletableFuture<Void> after(Duration delay);
   }
@@ -362,9 +381,311 @@ public final class Detoxify {
           configurationError("Minting a publishable key needs your API key."));
     }
     return call(
+        "POST",
         "/v1/publishable-keys",
         (options == null ? PublishableKeyOptions.defaults() : options).toJson(),
+        200,
         Detoxify::readPublishableKey);
+  }
+
+  /**
+   * Server mode. Hands a text over to be scored later, and returns at once with the id its
+   * result will have. When it is scored, the webhooks of {@code environment} (one of your
+   * account's environments: {@code production}, say) are each sent the result (check a
+   * delivery with {@link Webhooks#verify(String, Map, String)}); {@link #getResult(String)}
+   * and {@link #waitForResult(String)} fetch it by the id. Needs a paid plan. Costs what
+   * {@link #analyze(String)} costs, once it is scored.
+   *
+   * <p>The text is sent whole: one longer than the model takes is refused by the API ({@link
+   * InvalidRequestException}). Use {@link #submitLarge(String, String)} for those. Nothing is
+   * read from or kept in the cache. Retried like {@link #analyze(String)}.
+   *
+   * @throws DetoxifyException or one of its subclasses; with the code {@code
+   *     invalid_configuration}, before anything is sent, from a client in client mode
+   * @throws IllegalArgumentException if {@code environment} is empty
+   */
+  public Submission submit(String text, String environment) {
+    return await(submitAsync(text, environment));
+  }
+
+  /**
+   * Hands a text over to be scored later as {@link #submit(String, String)} does, with what
+   * this call says for itself: its model, say ({@link AnalyzeOptions#model(String)}).
+   *
+   * @throws DetoxifyException or one of its subclasses
+   * @throws IllegalArgumentException if {@code environment} is empty
+   */
+  public Submission submit(String text, String environment, AnalyzeOptions options) {
+    return await(submitAsync(text, environment, options));
+  }
+
+  /**
+   * Hands a text over to be scored later, without blocking, as {@link #submit(String, String)}
+   * does. The future fails with a {@link DetoxifyException} (or one of its subclasses).
+   */
+  public CompletableFuture<Submission> submitAsync(String text, String environment) {
+    return submitAsync(text, environment, AnalyzeOptions.defaults());
+  }
+
+  /**
+   * Hands a text over to be scored later, without blocking, as {@link #submit(String, String,
+   * AnalyzeOptions)} does. The future fails with a {@link DetoxifyException} (or one of its
+   * subclasses).
+   */
+  public CompletableFuture<Submission> submitAsync(
+      String text, String environment, AnalyzeOptions options) {
+    String inForce;
+
+    try {
+      inForce = submitting(text, environment, options);
+    } catch (DetoxifyException e) {
+      return failed(e);
+    }
+    return submitOne(text, environment, inForce);
+  }
+
+  /**
+   * {@link #submit(String, String)} for a text of any length: a text longer than the model
+   * takes is sent in segments, cut as {@link #analyze(String)} cuts it (whatever {@link
+   * Builder#splitLongTexts(boolean)} says), and each segment is a submission of its own, with
+   * its own id and its own delivery. One submission per segment, in order; always a list.
+   *
+   * <p>Segments are sent one after another. The first error is thrown and nothing more is
+   * sent, but the segments already taken stay taken: they are scored, charged and delivered.
+   *
+   * @throws DetoxifyException or one of its subclasses
+   * @throws IllegalArgumentException if {@code environment} is empty
+   */
+  public List<Submission> submitLarge(String text, String environment) {
+    return await(submitLargeAsync(text, environment));
+  }
+
+  /**
+   * Hands a text of any length over as {@link #submitLarge(String, String)} does, with what
+   * this call says for itself: its model, say ({@link AnalyzeOptions#model(String)}).
+   *
+   * @throws DetoxifyException or one of its subclasses
+   * @throws IllegalArgumentException if {@code environment} is empty
+   */
+  public List<Submission> submitLarge(String text, String environment, AnalyzeOptions options) {
+    return await(submitLargeAsync(text, environment, options));
+  }
+
+  /**
+   * Hands a text of any length over, without blocking, as {@link #submitLarge(String, String)}
+   * does. The future fails with a {@link DetoxifyException} (or one of its subclasses).
+   */
+  public CompletableFuture<List<Submission>> submitLargeAsync(String text, String environment) {
+    return submitLargeAsync(text, environment, AnalyzeOptions.defaults());
+  }
+
+  /**
+   * Hands a text of any length over, without blocking, as {@link #submitLarge(String, String,
+   * AnalyzeOptions)} does. The future fails with a {@link DetoxifyException} (or one of its
+   * subclasses).
+   */
+  public CompletableFuture<List<Submission>> submitLargeAsync(
+      String text, String environment, AnalyzeOptions options) {
+    String inForce;
+
+    try {
+      inForce = submitting(text, environment, options);
+    } catch (DetoxifyException e) {
+      return failed(e);
+    }
+    List<String> segments = Segments.of(text, maxTextLengthOf(inForce));
+
+    return submitFrom(segments, environment, inForce, 0, new ArrayList<>(segments.size()));
+  }
+
+  /**
+   * Server mode. The result of an asynchronous call, by the id {@link #submit(String, String)}
+   * answered with: {@link AsyncResult.Status#PENDING}, {@code COMPLETED} with the scores, or
+   * {@code FAILED} with why. A failed result is returned, not thrown. An id that is not yours,
+   * or is no longer kept (three days after your last call for it), throws a {@link
+   * DetoxifyException} whose code is {@code not_found}. Free. Retried like {@link
+   * #analyze(String)}, and never answered from the cache.
+   *
+   * @throws DetoxifyException or one of its subclasses; with the code {@code
+   *     invalid_configuration}, before anything is sent, from a client in client mode
+   * @throws IllegalArgumentException if {@code id} is empty
+   */
+  public AsyncResult getResult(String id) {
+    return await(getResultAsync(id));
+  }
+
+  /**
+   * Fetches the result of an asynchronous call, without blocking, as {@link #getResult(String)}
+   * does. The future fails with a {@link DetoxifyException} (or one of its subclasses).
+   */
+  public CompletableFuture<AsyncResult> getResultAsync(String id) {
+    if (mode != Mode.SERVER) return failed(serverOnly("fetch a result"));
+    if (id == null) throw new NullPointerException("getResult() takes the result's id.");
+    if (id.isEmpty()) throw new IllegalArgumentException("getResult() takes the result's id.");
+    return call("GET", "/v1/results/" + pathSegment(id), null, 200, Detoxify::readAsyncResult);
+  }
+
+  /**
+   * Server mode. Asks for a result until it is no longer pending, and returns it: {@link
+   * AsyncResult.Status#COMPLETED} or {@code FAILED}. It asks at once, then after half a
+   * second, then after twice as long each time up to five seconds. If the waits would add up
+   * to more than {@link #DEFAULT_WAIT_TIMEOUT}, it throws a {@link DetoxifyException} whose
+   * code is {@code wait_timeout}: the result may still come, so ask again later or rely on
+   * your webhook.
+   *
+   * @throws DetoxifyException or one of its subclasses: {@code wait_timeout}, or whatever
+   *     {@link #getResult(String)} throws
+   * @throws IllegalArgumentException if {@code id} is empty
+   */
+  public AsyncResult waitForResult(String id) {
+    return await(waitForResultAsync(id));
+  }
+
+  /**
+   * Waits for a result as {@link #waitForResult(String)} does, for as long as {@code timeout}:
+   * what the waits between asks may add up to. Null is {@link #DEFAULT_WAIT_TIMEOUT}.
+   *
+   * @throws DetoxifyException or one of its subclasses
+   * @throws IllegalArgumentException if {@code id} is empty
+   */
+  public AsyncResult waitForResult(String id, Duration timeout) {
+    return await(waitForResultAsync(id, timeout));
+  }
+
+  /**
+   * Waits for a result, without blocking, as {@link #waitForResult(String)} does. The future
+   * fails with a {@link DetoxifyException} (or one of its subclasses). Cancelling it stops the
+   * asking.
+   */
+  public CompletableFuture<AsyncResult> waitForResultAsync(String id) {
+    return waitForResultAsync(id, DEFAULT_WAIT_TIMEOUT);
+  }
+
+  /**
+   * Waits for a result, without blocking, as {@link #waitForResult(String, Duration)} does.
+   * The future fails with a {@link DetoxifyException} (or one of its subclasses). Cancelling
+   * it stops the asking.
+   */
+  public CompletableFuture<AsyncResult> waitForResultAsync(String id, Duration timeout) {
+    CompletableFuture<AsyncResult> done = new CompletableFuture<>();
+
+    // The first ask checks the mode and the id, as every ask does.
+    askUntilReady(
+        id, timeout == null ? DEFAULT_WAIT_TIMEOUT : timeout, Duration.ZERO, FIRST_WAIT, done);
+    return done;
+  }
+
+  /**
+   * One ask of {@link #waitForResultAsync(String, Duration)} and, while the result is pending
+   * and there is time left, a wait and the next. {@code done} is the caller's future: once it
+   * is complete, which cancelling makes it, nothing more is asked.
+   */
+  private void askUntilReady(
+      String id,
+      Duration limit,
+      Duration waited,
+      Duration wait,
+      CompletableFuture<AsyncResult> done) {
+    if (done.isDone()) return;
+    getResultAsync(id)
+        .whenComplete(
+            (result, failure) -> {
+              if (failure != null) {
+                done.completeExceptionally(
+                    failure instanceof CompletionException && failure.getCause() != null
+                        ? failure.getCause()
+                        : failure);
+              } else if (result.getStatus() != AsyncResult.Status.PENDING) {
+                done.complete(result);
+              } else if (waited.plus(wait).compareTo(limit) > 0) {
+                done.completeExceptionally(
+                    new DetoxifyException(
+                        "The result was still pending after "
+                            + seconds(waited)
+                            + " seconds of waiting.",
+                        "wait_timeout",
+                        null,
+                        null,
+                        null,
+                        null,
+                        null));
+              } else if (!done.isDone()) {
+                Duration next = wait.multipliedBy(2);
+
+                waiter
+                    .after(wait)
+                    .thenRun(
+                        () ->
+                            askUntilReady(
+                                id,
+                                limit,
+                                waited.plus(wait),
+                                next.compareTo(LONGEST_WAIT) > 0 ? LONGEST_WAIT : next,
+                                done));
+              }
+            });
+  }
+
+  /** A length of time in seconds, for a message: 1.5, or 60. */
+  private static String seconds(Duration time) {
+    return BigDecimal.valueOf(time.toMillis(), 3).stripTrailingZeros().toPlainString();
+  }
+
+  /**
+   * What {@code submit} and {@code submitLarge} check before sending anything; the model in
+   * force: the call's, else the client's, else none.
+   */
+  private String submitting(String text, String environment, AnalyzeOptions options) {
+    if (mode != Mode.SERVER) throw serverOnly("make an asynchronous call");
+    if (text == null) throw new NullPointerException("submit() takes the text to analyze.");
+    if (environment == null || environment.isEmpty()) {
+      String message =
+          "submit() takes the environment whose webhooks get the result: \"production\", say.";
+
+      if (environment == null) throw new NullPointerException(message);
+      throw new IllegalArgumentException(message);
+    }
+    String named = options == null ? null : checkedModel(options.getModel());
+
+    return named != null ? named : model;
+  }
+
+  private CompletableFuture<Submission> submitOne(String text, String environment, String model) {
+    return call(
+        "POST",
+        "/v1/analyze",
+        "{\"text\":"
+            + Json.quote(text)
+            + (model == null ? "" : ",\"model\":" + Json.quote(model))
+            + ",\"environment\":"
+            + Json.quote(environment)
+            + "}",
+        // Taken, to be answered later. Scores at once (a 200) are not what was asked for.
+        202,
+        Detoxify::readSubmission);
+  }
+
+  /** The segments from {@code from} on, submitted one after another, added to {@code taken}. */
+  private CompletableFuture<List<Submission>> submitFrom(
+      List<String> segments, String environment, String model, int from, List<Submission> taken) {
+    if (from >= segments.size()) return CompletableFuture.completedFuture(taken);
+    return submitOne(segments.get(from), environment, model)
+        .thenCompose(
+            submission -> {
+              taken.add(submission);
+              return submitFrom(segments, environment, model, from + 1, taken);
+            });
+  }
+
+  /**
+   * Asynchronous calls and their results are a server's: the API refuses a publishable key for
+   * them, so a client in client mode says so before sending anything.
+   */
+  private static DetoxifyException serverOnly(String what) {
+    return configurationError(
+        "A client in client mode cannot "
+            + what
+            + ": do it on your server, with your API key.");
   }
 
   /**
@@ -530,7 +851,7 @@ public final class Detoxify {
       if (cached != null) return CompletableFuture.completedFuture(cached);
     }
     CompletableFuture<AnalyzeResult> result =
-        call("/v1/analyze", analyzeBody(text, model), Detoxify::readResult);
+        call("POST", "/v1/analyze", analyzeBody(text, model), 200, Detoxify::readResult);
     if (cache == null) return result;
     return result.thenApply(
         analyzed -> {
@@ -552,7 +873,12 @@ public final class Detoxify {
             cached ->
                 cached != null
                     ? CompletableFuture.completedFuture(cached)
-                    : call("/v1/analyze", analyzeBody(text, model), Detoxify::readResult)
+                    : call(
+                            "POST",
+                            "/v1/analyze",
+                            analyzeBody(text, model),
+                            200,
+                            Detoxify::readResult)
                         .thenCompose(
                             result -> store.set(key, result).thenApply(ignored -> result)));
   }
@@ -584,22 +910,75 @@ public final class Detoxify {
     return model;
   }
 
-  /** One call to the API: its attempts, the waits between them, and one change of key. */
-  private <T> CompletableFuture<T> call(String path, String body, Function<Object, T> read) {
-    return attempt(URI.create(baseUrl + path), body, read, 0, false);
+  /**
+   * One call to the API: its attempts, the waits between them, and one change of key. {@code
+   * body} is null for a request without one, and {@code ok} is the one status that is the
+   * call's answer.
+   */
+  private <T> CompletableFuture<T> call(
+      String method, String path, String body, int ok, Function<Object, T> read) {
+    return attempt(new ApiRequest(method, URI.create(baseUrl + path), body, ok), read, 0, false);
+  }
+
+  /** One request to the API: what is sent, and the status that is its answer. */
+  private static final class ApiRequest {
+    final String method;
+    final URI url;
+    /** Null for a request without a body. */
+    final String body;
+    final int ok;
+
+    ApiRequest(String method, URI url, String body, int ok) {
+      this.method = method;
+      this.url = url;
+      this.body = body;
+      this.ok = ok;
+    }
+  }
+
+  /**
+   * An id as one segment of a path, whatever it holds: every byte but letters, digits and
+   * {@code -._~} percent-encoded, so no id can name another path. Not URLEncoder, which is for
+   * forms: it writes a space as a plus sign.
+   */
+  static String pathSegment(String id) {
+    final String UPPER_HEX = "0123456789ABCDEF";
+    StringBuilder out = new StringBuilder(id.length());
+
+    for (byte each : id.getBytes(StandardCharsets.UTF_8)) {
+      int c = each & 0xff;
+
+      if ((c >= 'A' && c <= 'Z')
+          || (c >= 'a' && c <= 'z')
+          || (c >= '0' && c <= '9')
+          || c == '-'
+          || c == '.'
+          || c == '_'
+          || c == '~') {
+        out.append((char) c);
+      } else {
+        out.append('%').append(UPPER_HEX.charAt(c >> 4)).append(UPPER_HEX.charAt(c & 0xf));
+      }
+    }
+    return out.toString();
   }
 
   private <T> CompletableFuture<T> attempt(
-      URI url, String body, Function<Object, T> read, int retry, boolean refreshed) {
+      ApiRequest request, Function<Object, T> read, int retry, boolean refreshed) {
     return credential()
         .thenCompose(
             credential ->
                 transport
-                    .post(url, headers(url, credential), body, timeout)
+                    .send(
+                        request.method,
+                        request.url,
+                        headers(request, credential),
+                        request.body,
+                        timeout)
                     .handle(
                         (response, failure) ->
                             failure == null
-                                ? interpret(response, read)
+                                ? interpret(response, request.ok, read)
                                 : Outcome.<T>failed(networkError(failure), true))
                     .thenCompose(
                         outcome -> {
@@ -614,7 +993,7 @@ public final class Detoxify {
                               && credential != null
                               && !refreshed) {
                             return replaceKey(credential)
-                                .thenCompose(ignored -> attempt(url, body, read, retry, true));
+                                .thenCompose(ignored -> attempt(request, read, retry, true));
                           }
                           if (!outcome.retry || retry >= maxRetries) {
                             return Detoxify.<T>failed(outcome.error);
@@ -622,23 +1001,23 @@ public final class Detoxify {
                           return waiter
                               .after(delay(outcome.error, retry))
                               .thenCompose(
-                                  ignored -> attempt(url, body, read, retry + 1, refreshed));
+                                  ignored -> attempt(request, read, retry + 1, refreshed));
                         }));
   }
 
   /** One attempt's headers. Made anew each time: a device's proof is good for one request. */
-  private Map<String, String> headers(URI url, String credential) {
+  private Map<String, String> headers(ApiRequest request, String credential) {
     Map<String, String> headers = new LinkedHashMap<>();
 
     headers.put("accept", "application/json");
-    headers.put("content-type", "application/json");
+    if (request.body != null) headers.put("content-type", "application/json");
     headers.put(
         "user-agent",
         "detoxify-sh-java/" + VERSION + " (" + RUNTIME + ")");
     if (credential != null) headers.put("authorization", "Bearer " + credential);
     if (credential != null && deviceKey != null) {
       try {
-        headers.put("dpop", deviceKey.proof("POST", url, credential));
+        headers.put("dpop", deviceKey.proof(request.method, request.url, credential));
       } catch (GeneralSecurityException e) {
         throw new DetoxifyException(
             "The device key could not sign the request.",
@@ -748,7 +1127,7 @@ public final class Detoxify {
 
   /** What one response means: the result, or the error and whether to retry it. */
   private static <T> Outcome<T> interpret(
-      Transport.Response response, Function<Object, T> read) {
+      Transport.Response response, int ok, Function<Object, T> read) {
     int status = response.status;
     Integer retryAfter = parseRetryAfter(response.retryAfter);
     Object json;
@@ -759,7 +1138,9 @@ public final class Detoxify {
       json = null;
     }
 
-    if (status == 200) {
+    // The one status that is this call's answer. Any other 2xx is not: scores in answer to
+    // submit, or a 202 in answer to analyze, falls through to "unexpected" below.
+    if (status == ok) {
       T result = read.apply(json);
       return result != null ? Outcome.of(result) : Outcome.failed(unexpected(status, retryAfter), false);
     }
@@ -802,6 +1183,7 @@ public final class Detoxify {
         return new AuthenticationException(message, code, status, details, helpUrl, retryAfter, null);
       case "key_not_allowed":
       case "model_not_allowed":
+      case "plan_required":
         return new PermissionDeniedException(
             message, code, status, details, helpUrl, retryAfter, null);
       case "publishable_key_exhausted":
@@ -863,6 +1245,47 @@ public final class Detoxify {
         (String) model,
         Scores.of(
             values[0], values[1], values[2], values[3], values[4], values[5], values[6]));
+  }
+
+  /** The API's answer to submit, checked; null when it is not one. */
+  private static Submission readSubmission(Object json) {
+    if (!(json instanceof Map)) return null;
+    Map<?, ?> fields = (Map<?, ?>) json;
+    Object id = fields.get("id");
+    Object status = fields.get("status");
+    Object environment = fields.get("environment");
+
+    return id instanceof String && status instanceof String && environment instanceof String
+        ? new Submission((String) id, (String) status, (String) environment)
+        : null;
+  }
+
+  /**
+   * The API's answer about a result, checked; null when it is not one. A completed one has a
+   * result that analyze's rule passes, and a failed one says why.
+   */
+  private static AsyncResult readAsyncResult(Object json) {
+    if (!(json instanceof Map)) return null;
+    Map<?, ?> fields = (Map<?, ?>) json;
+    Object id = fields.get("id");
+    Object status = fields.get("status");
+
+    if (!(id instanceof String)) return null;
+    if ("pending".equals(status)) {
+      return new AsyncResult((String) id, AsyncResult.Status.PENDING, null, null);
+    }
+    if ("completed".equals(status)) {
+      AnalyzeResult result = readResult(fields.get("result"));
+
+      return result == null
+          ? null
+          : new AsyncResult((String) id, AsyncResult.Status.COMPLETED, result, null);
+    }
+    ResultError error = "failed".equals(status) ? ResultError.read(fields.get("error")) : null;
+
+    return error == null
+        ? null
+        : new AsyncResult((String) id, AsyncResult.Status.FAILED, null, error);
   }
 
   private static PublishableKey readPublishableKey(Object json) {

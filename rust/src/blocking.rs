@@ -18,11 +18,15 @@ use reqwest::header::RETRY_AFTER;
 
 use serde::de::DeserializeOwned;
 
-use crate::config::{BuildError, Builder, Credential, Outcome, Settings};
+use crate::config::{ApiRequest, BuildError, Builder, Credential, Outcome, Settings};
 use crate::error::BoxError;
 use crate::keys::MintedKey;
-use crate::segments::worst_of;
-use crate::{AnalyzeOptions, AnalyzeResult, Error, PublishableKey, PublishableKeyParams};
+use crate::results::{DEFAULT_WAIT_TIMEOUT, Waits};
+use crate::segments::{max_text_length_of, segments_of, worst_of};
+use crate::{
+    AnalyzeOptions, AnalyzeResult, AsyncResult, Error, PublishableKey, PublishableKeyParams,
+    Submission,
+};
 
 pub(crate) type Sleep = Arc<dyn Fn(Duration) + Send + Sync>;
 pub(crate) type KeyFn = Arc<dyn Fn() -> Result<String, BoxError> + Send + Sync>;
@@ -94,8 +98,80 @@ impl Detoxify {
         settings.may_mint()?;
         let body = serde_json::to_vec(&params).expect("the params always serialize");
 
-        self.call::<MintedKey>(&settings.mint_url, body)
+        self.call::<MintedKey>(&ApiRequest::post(&settings.mint_url, body))
             .map(Into::into)
+    }
+
+    /// Server mode. Hands a text over to be scored later, and returns at once with the id its
+    /// result will have. See [`crate::Detoxify::submit`].
+    pub fn submit(&self, text: &str, environment: &str) -> Result<Submission, Error> {
+        self.submit_with(text, environment, AnalyzeOptions::new())
+    }
+
+    /// Hands a text over to be scored later by a model of the call's own. See
+    /// [`crate::Detoxify::submit_with`].
+    pub fn submit_with(
+        &self,
+        text: &str,
+        environment: &str,
+        options: AnalyzeOptions,
+    ) -> Result<Submission, Error> {
+        let settings = &self.inner.settings;
+        let model = settings.submitting(environment, &options)?;
+
+        self.call(&settings.submission(text, model, environment))
+    }
+
+    /// `submit` for a text of any length, one submission per segment. See
+    /// [`crate::Detoxify::submit_large`].
+    pub fn submit_large(&self, text: &str, environment: &str) -> Result<Vec<Submission>, Error> {
+        self.submit_large_with(text, environment, AnalyzeOptions::new())
+    }
+
+    /// `submit_large` with a model of the call's own. See
+    /// [`crate::Detoxify::submit_large_with`].
+    pub fn submit_large_with(
+        &self,
+        text: &str,
+        environment: &str,
+        options: AnalyzeOptions,
+    ) -> Result<Vec<Submission>, Error> {
+        let settings = &self.inner.settings;
+        let model = settings.submitting(environment, &options)?;
+
+        segments_of(text, max_text_length_of(model))
+            .into_iter()
+            .map(|segment| self.call(&settings.submission(segment, model, environment)))
+            .collect()
+    }
+
+    /// Server mode. The result of an asynchronous call, by its id. See
+    /// [`crate::Detoxify::get_result`].
+    pub fn get_result(&self, id: &str) -> Result<AsyncResult, Error> {
+        let request = self.inner.settings.result_request(id)?;
+
+        self.call(&request)
+    }
+
+    /// Server mode. Asks for a result until it is no longer pending, for up to 60 seconds of
+    /// waiting, on the calling thread. See [`crate::Detoxify::wait_for_result`].
+    pub fn wait_for_result(&self, id: &str) -> Result<AsyncResult, Error> {
+        self.wait_for_result_with(id, DEFAULT_WAIT_TIMEOUT)
+    }
+
+    /// `wait_for_result` with a limit of your own on what the waits between asks may add up
+    /// to. See [`crate::Detoxify::wait_for_result_with`].
+    pub fn wait_for_result_with(&self, id: &str, timeout: Duration) -> Result<AsyncResult, Error> {
+        let mut waits = Waits::new(timeout);
+
+        loop {
+            let result = self.get_result(id)?;
+
+            if !result.is_pending() {
+                return Ok(result);
+            }
+            (self.inner.sleep)(waits.next()?);
+        }
     }
 
     /// Scores one piece of text. See [`crate::Detoxify::analyze`].
@@ -145,7 +221,7 @@ impl Detoxify {
             if let Some(result) = runtime.block_on(shared.get(&key)) {
                 return Ok(result);
             }
-            let result = self.call(&settings.url, Settings::body(text, model))?;
+            let result = self.scores(text, model)?;
 
             runtime.block_on(shared.set(&key, &result));
 
@@ -154,15 +230,23 @@ impl Detoxify {
         if let Some(result) = settings.cached(text, model) {
             return Ok(result);
         }
-        let result = self.call(&settings.url, Settings::body(text, model))?;
+        let result = self.scores(text, model)?;
 
         settings.store(text, model, &result);
 
         Ok(result)
     }
 
+    /// One request's worth of text, from the API.
+    fn scores(&self, text: &str, model: Option<&str>) -> Result<AnalyzeResult, Error> {
+        self.call(&ApiRequest::post(
+            &self.inner.settings.url,
+            Settings::body(text, model),
+        ))
+    }
+
     /// One call to the API: its attempts, the waits between them, and one change of key.
-    fn call<T: DeserializeOwned>(&self, url: &reqwest::Url, body: Vec<u8>) -> Result<T, Error> {
+    fn call<T: DeserializeOwned>(&self, request: &ApiRequest) -> Result<T, Error> {
         let Inner {
             settings,
             http,
@@ -175,20 +259,24 @@ impl Detoxify {
 
         loop {
             let credential = self.credential()?;
-            let headers = settings.headers(credential.as_deref())?;
-            let outcome = match http
-                .post(url.clone())
-                .headers(headers)
-                .body(body.clone())
-                .send()
-            {
+            let headers = settings.headers(request, credential.as_deref())?;
+            let mut sending = http
+                .request(request.method.clone(), request.url.clone())
+                .headers(headers);
+
+            if let Some(body) = &request.body {
+                sending = sending.body(body.clone());
+            }
+            let outcome = match sending.send() {
                 Err(error) => settings.network(error),
                 Ok(response) => {
                     let status = response.status().as_u16();
                     let retry_after = response.headers().get(RETRY_AFTER).cloned();
 
                     match response.bytes() {
-                        Ok(bytes) => Settings::interpret(status, retry_after.as_ref(), &bytes),
+                        Ok(bytes) => {
+                            Settings::interpret(request.ok, status, retry_after.as_ref(), &bytes)
+                        }
                         Err(error) => settings.network(error),
                     }
                 }
@@ -306,7 +394,8 @@ impl Builder<Detoxify> {
         self
     }
 
-    /// How to wait before a retry. For tests; the default is `std::thread::sleep`.
+    /// How to wait before a retry, and between `wait_for_result`'s asks. For tests; the
+    /// default is `std::thread::sleep`.
     #[doc(hidden)]
     pub fn sleep(mut self, sleep: impl Fn(Duration) + Send + Sync + 'static) -> Self {
         self.blocking_sleep = Some(Arc::new(sleep));

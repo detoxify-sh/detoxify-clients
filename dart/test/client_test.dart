@@ -84,12 +84,21 @@ class _Api {
   final authorizations = <String?>[];
   final proofs = <String?>[];
   final paths = <String>[];
+  final methods = <String>[];
+  final rawBodies = <String>[];
+  final contentTypes = <String?>[];
 
   String get url => 'http://127.0.0.1:${_server.port}';
 
   Future<void> _serve(HttpRequest request) async {
-    final body = jsonDecode(await utf8.decoder.bind(request).join())
-        as Map<String, Object?>;
+    final raw = await utf8.decoder.bind(request).join();
+    // A request for a result has no body at all.
+    final body = raw.isEmpty
+        ? const <String, Object?>{}
+        : jsonDecode(raw) as Map<String, Object?>;
+    methods.add(request.method);
+    rawBodies.add(raw);
+    contentTypes.add(request.headers.value(HttpHeaders.contentTypeHeader));
     // A request to mint has no text; it is recorded as an empty one, to keep the count.
     texts.add(body['text'] as String? ?? '');
     bodies.add(body);
@@ -131,7 +140,196 @@ Detoxify _client(
   return client;
 }
 
+_Response _accepted() => (
+      status: 202,
+      body: {
+        'id': 'a' * 64,
+        'status': 'pending',
+        'environment': 'production',
+      },
+      headers: const {},
+    );
+
+_Response _pending() => (
+      status: 200,
+      body: {'id': 'abc', 'status': 'pending'},
+      headers: const {},
+    );
+
 void main() {
+  group('asynchronous calls', () {
+    test('never answer submit from the cache, and never fill it', () async {
+      final api = await _Api.start([_ok, _accepted, _accepted, _accepted, _ok]);
+      final client = _client(api, apiKey: 'dtx_test');
+
+      // A result in the cache is not an answer to submit: the call must reach the API.
+      await client.analyze('hello');
+      await client.submit('hello', environment: 'production');
+      await client.submit('hello', environment: 'production');
+      // And a submission is not a result: analyze of a text only submitted still asks.
+      await client.submit('another', environment: 'production');
+      await client.analyze('another');
+
+      expect([for (final body in api.bodies) body['environment']],
+          [null, 'production', 'production', 'production', null]);
+      expect(api.texts, ['hello', 'hello', 'hello', 'another', 'another']);
+    });
+
+    test('never answer submit from a store, and never fill it', () async {
+      final api = await _Api.start([_accepted]);
+      final store = _MapStore();
+      final client = Detoxify(
+          apiKey: 'dtx_test',
+          baseUrl: api.url,
+          cache: store,
+          environment: const {});
+      addTearDown(() => client.close(force: true));
+
+      expect(
+          await client.submit('hello', environment: 'production'),
+          Submission(
+              id: 'a' * 64, status: 'pending', environment: 'production'));
+      expect(store.calls, isEmpty);
+    });
+
+    test('send a GET with no body and no content type for a result', () async {
+      final api = await _Api.start([_pending]);
+      final client = _client(api, apiKey: 'dtx_test');
+
+      expect(await client.getResult('abc'), const PendingResult(id: 'abc'));
+      expect(api.methods, ['GET']);
+      expect(api.paths, ['/v1/results/abc']);
+      expect(api.rawBodies, ['']);
+      expect(api.contentTypes, [null]);
+      expect(api.authorizations, ['Bearer dtx_test']);
+    });
+
+    test('escape every byte of an id that could mean something in a path',
+        () async {
+      final api = await _Api.start([_pending]);
+      final client = _client(api, apiKey: 'dtx_test');
+      late final String sent;
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+      server.listen((request) async {
+        sent = request.uri.toString();
+        request.response.write(jsonEncode(_pending().body));
+        await request.response.close();
+      });
+      final direct = Detoxify(
+          apiKey: 'dtx_test',
+          baseUrl: 'http://127.0.0.1:${server.port}',
+          environment: const {});
+      addTearDown(() => direct.close(force: true));
+
+      await direct.getResult("a/b c?é!*'()-._~");
+      expect(sent, '/v1/results/a%2Fb%20c%3F%C3%A9%21%2A%27%28%29-._~');
+      await client.getResult('../analyze');
+      expect(api.paths, ['/v1/results/..%2Fanalyze']);
+    });
+
+    test('read each kind of result', () async {
+      final api = await _Api.start([
+        () => (
+              status: 200,
+              body: {'id': 'abc', 'status': 'completed', 'result': _okBody},
+              headers: const <String, String>{},
+            ),
+        () => (
+              status: 200,
+              body: {
+                'id': 'abc',
+                'status': 'failed',
+                'error': {'code': 'analysis_timeout', 'message': 'Too slow.'}
+              },
+              headers: const <String, String>{},
+            ),
+      ]);
+      final client = _client(api, apiKey: 'dtx_test');
+
+      final completed = await client.getResult('abc');
+      expect(completed, isA<CompletedResult>());
+      expect(completed.status, 'completed');
+      expect((completed as CompletedResult).result.scores.toxicity, 0.1);
+      final failed = await client.getResult('abc');
+      expect(
+          failed,
+          const FailedResult(
+              id: 'abc', code: 'analysis_timeout', message: 'Too slow.'));
+      expect(failed.toJson(), {
+        'id': 'abc',
+        'status': 'failed',
+        'error': {'code': 'analysis_timeout', 'message': 'Too slow.'}
+      });
+    });
+
+    test('refuse a call that names no environment or no id, before sending',
+        () async {
+      final api = await _Api.start([_accepted]);
+      final client = _client(api, apiKey: 'dtx_test');
+
+      await expectLater(
+          client.submit('hello', environment: ''), throwsArgumentError);
+      await expectLater(
+          client.submitLarge('hello', environment: ''), throwsArgumentError);
+      await expectLater(client.getResult(''), throwsArgumentError);
+      await expectLater(client.waitForResult(''), throwsArgumentError);
+      await expectLater(
+          client.submit('hello', environment: 'production', model: ''),
+          throwsA(isA<DetoxifyException>()
+              .having((e) => e.code, 'code', 'invalid_configuration')));
+      expect(api.texts, isEmpty);
+    });
+
+    test(
+        'wait through the sleep it was given, and say how long when it gives up',
+        () async {
+      final api = await _Api.start([_pending]);
+      final delays = <Duration>[];
+      final client = _client(api, apiKey: 'dtx_test', delays: delays);
+
+      await expectLater(
+          client.waitForResult('abc', timeout: const Duration(seconds: 1)),
+          throwsA(isA<DetoxifyException>()
+              .having((e) => e.runtimeType, 'class', DetoxifyException)
+              .having((e) => e.code, 'code', 'wait_timeout')
+              .having((e) => e.status, 'status', isNull)
+              .having((e) => e.message, 'message', contains('0.5 seconds'))));
+      expect(delays, [const Duration(milliseconds: 500)]);
+      expect(api.methods, ['GET', 'GET']);
+
+      delays.clear();
+      await expectLater(
+          client.waitForResult('abc', timeout: const Duration(seconds: 2)),
+          throwsA(isA<DetoxifyException>().having(
+              (e) => e.message, 'message', contains('after 1.5 seconds'))));
+      // With no time at all it asks once and waits for nothing.
+      delays.clear();
+      await expectLater(
+          client.waitForResult('abc', timeout: Duration.zero),
+          throwsA(isA<DetoxifyException>().having(
+              (e) => e.message, 'message', contains('after 0 seconds'))));
+      expect(delays, isEmpty);
+    });
+
+    test('are a server\'s: client mode refuses them before sending', () async {
+      final api = await _Api.start([_accepted]);
+      final client = Detoxify(
+          publishableKey: 'dtxp_test', baseUrl: api.url, environment: const {});
+      addTearDown(() => client.close(force: true));
+
+      for (final call in <Future<Object?> Function()>[
+        () => client.submit('hello', environment: 'production'),
+        () => client.submitLarge('hello', environment: 'production'),
+        () => client.getResult('abc'),
+        () => client.waitForResult('abc'),
+      ]) {
+        expect(await _refusal(call), 'invalid_configuration');
+      }
+      expect(api.texts, isEmpty);
+    });
+  });
+
   group('Detoxify', () {
     test(
         'calls the production API by default, and trims a trailing slash from another',
@@ -967,4 +1165,22 @@ void main() {
       }
     });
   });
+}
+
+/// A store that keeps what it is given and notes every call made of it.
+class _MapStore implements CacheStore {
+  final calls = <String>[];
+  final _kept = <String, String>{};
+
+  @override
+  String? get(String key) {
+    calls.add('get');
+    return _kept[key];
+  }
+
+  @override
+  void set(String key, String value, int ttlSeconds) {
+    calls.add('set');
+    _kept[key] = value;
+  }
 }

@@ -537,6 +537,292 @@ defmodule DetoxifySh.ClientTest do
     end
   end
 
+  describe "asynchronous calls" do
+    defp accepted(id \\ String.duplicate("a", 64)) do
+      {202, [], Jason.encode!(%{id: id, status: "pending", environment: "production"})}
+    end
+
+    defp pending, do: {200, [], Jason.encode!(%{id: "abc", status: "pending"})}
+
+    # Scores for analyze, a 202 for submit: told apart by the environment in the body.
+    defmodule EitherApi do
+      def run(request) do
+        send(self(), {:request, request})
+
+        response =
+          case Jason.decode!(request.body) do
+            %{"environment" => environment} ->
+              body = %{id: String.duplicate("a", 64), status: "pending", environment: environment}
+              Req.Response.new(status: 202, body: Jason.encode!(body))
+
+            _ ->
+              body = %{model: "original", scores: %{toxicity: 0.5}}
+              Req.Response.new(status: 200, body: Jason.encode!(body))
+          end
+
+        {request, response}
+      end
+    end
+
+    defp environments do
+      for request <- requests(), do: Jason.decode!(request.body)["environment"]
+    end
+
+    test "submit sends the text and the environment, and returns where the result will be" do
+      client = client([accepted()])
+
+      assert {:ok, submission} =
+               DetoxifySh.submit(client, "hello", "production", model: "granite")
+
+      assert submission == %DetoxifySh.Submission{
+               id: String.duplicate("a", 64),
+               status: "pending",
+               environment: "production"
+             }
+
+      assert submission == DetoxifySh.submit!(client, "hello", "production", model: "granite")
+
+      assert [request, _] = requests()
+      assert request.method == :post
+      assert URI.to_string(request.url) == "https://api.detoxify.sh/v1/analyze"
+
+      assert Jason.decode!(request.body) ==
+               %{"text" => "hello", "model" => "granite", "environment" => "production"}
+    end
+
+    test "submit is never answered from the cache, and never fills it" do
+      client = client([], req_options: [adapter: EitherApi])
+
+      # A result in the cache is not an answer to submit: the call must reach the API.
+      {:ok, _} = DetoxifySh.analyze(client, "hello")
+      {:ok, _} = DetoxifySh.submit(client, "hello", "production")
+      {:ok, _} = DetoxifySh.submit(client, "hello", "production")
+      assert environments() == [nil, "production", "production"]
+
+      # And a submission is not a result: analyze of a text only submitted still asks.
+      {:ok, _} = DetoxifySh.submit(client, "another", "production")
+      {:ok, [_]} = DetoxifySh.submit_large(client, "one more", "production")
+      {:ok, _} = DetoxifySh.analyze(client, "another")
+      {:ok, _} = DetoxifySh.analyze(client, "one more")
+      assert environments() == ["production", "production", nil, nil]
+    end
+
+    test "submit neither reads nor writes a store" do
+      test = self()
+
+      defmodule WatchedStore do
+        def get(_key, test: test), do: send(test, :store_read) && {:ok, nil}
+        def set(_key, _value, _ttl, test: test), do: send(test, :store_written) && :ok
+      end
+
+      client = client([accepted()], cache: {WatchedStore, test: test})
+
+      assert {:ok, _} = DetoxifySh.submit(client, "hello", "production")
+      assert {:ok, [_]} = DetoxifySh.submit_large(client, "hello", "production")
+      refute_received :store_read
+      refute_received :store_written
+    end
+
+    test "submit_large cuts a long text whatever :split_long_texts says" do
+      text = String.duplicate("This is a sentence. ", 1250)
+
+      client =
+        client([accepted("one"), accepted("two"), accepted("three")], split_long_texts: false)
+
+      assert {:ok, submissions} = DetoxifySh.submit_large(client, text, "production")
+      assert Enum.map(submissions, & &1.id) == ["one", "two", "three"]
+      assert [%DetoxifySh.Submission{} | _] = DetoxifySh.submit_large!(client, text, "production")
+
+      sent = for request <- Enum.take(requests(), 3), do: Jason.decode!(request.body)["text"]
+      assert Enum.join(sent) == text
+    end
+
+    test "get_result sends a GET with no body and no content type" do
+      client = client([pending()])
+
+      assert {:ok, %DetoxifySh.AsyncResult{id: "abc", status: :pending, result: nil, error: nil}} =
+               DetoxifySh.get_result(client, "abc")
+
+      assert [request] = requests()
+      assert request.method == :get
+      assert URI.to_string(request.url) == "https://api.detoxify.sh/v1/results/abc"
+      assert request.body == nil
+      assert Req.Request.get_header(request, "content-type") == []
+      assert Req.Request.get_header(request, "authorization") == ["Bearer " <> @key]
+    end
+
+    test "get_result returns a completed result's scores, and a failed one's reason" do
+      completed =
+        {200, [],
+         Jason.encode!(%{
+           id: "abc",
+           status: "completed",
+           result: %{model: "granite", scores: %{toxicity: 0.9}}
+         })}
+
+      assert %DetoxifySh.AsyncResult{
+               status: :completed,
+               result: %DetoxifySh.Result{
+                 model: "granite",
+                 scores: %DetoxifySh.Scores{toxicity: 0.9, insult: nil}
+               },
+               error: nil
+             } = DetoxifySh.get_result!(client([completed]), "abc")
+
+      failed =
+        {200, [],
+         Jason.encode!(%{
+           id: "abc",
+           status: "failed",
+           error: %{code: "analysis_timeout", message: "Timed out."}
+         })}
+
+      # Returned, not raised: the call for the result succeeded.
+      assert %DetoxifySh.AsyncResult{
+               status: :failed,
+               result: nil,
+               error: %{code: "analysis_timeout", message: "Timed out."}
+             } = DetoxifySh.get_result!(client([failed]), "abc")
+    end
+
+    test "get_result never keeps what it fetched" do
+      client = client([pending()])
+      DetoxifySh.get_result(client, "abc")
+      DetoxifySh.get_result(client, "abc")
+      assert length(requests()) == 2
+    end
+
+    test "the id is one segment of the path, whatever it holds" do
+      DetoxifySh.get_result(client([pending()]), "a/b c?é~._-")
+      assert [request] = requests()
+      assert request.url.path == "/v1/results/a%2Fb%20c%3F%C3%A9~._-"
+      assert request.url.query == nil
+    end
+
+    test "refuses no environment, and a text or an id that is not a string, before sending" do
+      client = client([accepted()])
+
+      for attempt <- [
+            fn -> DetoxifySh.submit(client, "hello", nil) end,
+            fn -> DetoxifySh.submit(client, "hello", "") end,
+            fn -> DetoxifySh.submit(client, "hello", :production) end,
+            fn -> DetoxifySh.submit(client, 5, "production") end,
+            fn -> DetoxifySh.submit(client, <<0xFF>>, "production") end,
+            fn -> DetoxifySh.submit(client, "hello", "production", environment: "other") end,
+            fn -> DetoxifySh.submit_large(client, "hello", 7) end,
+            fn -> DetoxifySh.submit_large(client, "hello", "production", model: "") end,
+            fn -> DetoxifySh.get_result(client, "") end,
+            fn -> DetoxifySh.get_result(client, nil) end,
+            fn -> DetoxifySh.wait_for_result(client, nil) end,
+            fn -> DetoxifySh.wait_for_result(client, "abc", timeout: -1) end,
+            fn -> DetoxifySh.wait_for_result(client, "abc", timeout_ms: 5) end
+          ] do
+        assert_raise ArgumentError, attempt
+      end
+
+      assert requests() == []
+    end
+
+    test "are refused in client mode, before anything is sent" do
+      client = client([accepted()], api_key: nil, publishable_key: "dtxp_unit_key")
+
+      for outcome <- [
+            DetoxifySh.submit(client, "hello", "production"),
+            DetoxifySh.submit_large(client, "hello", "production"),
+            DetoxifySh.get_result(client, "abc"),
+            DetoxifySh.wait_for_result(client, "abc")
+          ] do
+        assert {:error, %DetoxifySh.Error{code: "invalid_configuration", status: nil} = error} =
+                 outcome
+
+        refute error.message =~ "dtxp_unit_key"
+      end
+
+      assert_raise DetoxifySh.Error, fn -> DetoxifySh.submit!(client, "hello", "production") end
+      assert requests() == []
+    end
+
+    test "wait_for_result asks at once, then waits through the client's sleep" do
+      test = self()
+
+      completed =
+        {200, [],
+         Jason.encode!(%{
+           id: "abc",
+           status: "completed",
+           result: %{model: "original", scores: @scores}
+         })}
+
+      responses = List.duplicate(pending(), 6) ++ [completed]
+      client = client(responses, sleep: fn milliseconds -> send(test, {:slept, milliseconds}) end)
+
+      assert %DetoxifySh.AsyncResult{status: :completed} =
+               DetoxifySh.wait_for_result!(client, "abc")
+
+      assert length(requests()) == 7
+
+      for milliseconds <- [500, 1000, 2000, 4000, 5000, 5000] do
+        assert_received {:slept, ^milliseconds}
+      end
+
+      refute_received {:slept, _}
+    end
+
+    test "wait_for_result says how long it waited when it gives up" do
+      client = client([pending()])
+
+      assert {:error, %DetoxifySh.Error{code: "wait_timeout", status: nil, message: message}} =
+               DetoxifySh.wait_for_result(client, "abc", timeout: 1_000)
+
+      assert message =~ "0.5 seconds"
+      # Asked, waited half a second, asked: a second more would pass the limit.
+      assert length(requests()) == 2
+
+      assert {:error, %DetoxifySh.Error{code: "wait_timeout", message: message}} =
+               DetoxifySh.wait_for_result(client, "abc", timeout: 0)
+
+      assert message =~ "after 0 seconds"
+      assert length(requests()) == 1
+
+      assert_raise DetoxifySh.Error, ~r/1\.5 seconds/, fn ->
+        DetoxifySh.wait_for_result!(client, "abc", timeout: 2_000)
+      end
+    end
+
+    test "wait_for_result returns what get_result does when it fails" do
+      client = client([pending(), error(404, "not_found")])
+
+      assert {:error, %DetoxifySh.Error{code: "not_found", status: 404}} =
+               DetoxifySh.wait_for_result(client, "abc")
+
+      assert length(requests()) == 2
+    end
+
+    test "plan_required is a permission error, with where to get a plan" do
+      client =
+        client([error(403, "plan_required", %{help_url: "https://console.example.test/plan/"})])
+
+      assert {:error,
+              %DetoxifySh.PermissionDeniedError{
+                code: "plan_required",
+                status: 403,
+                help_url: "https://console.example.test/plan/"
+              }} = DetoxifySh.submit(client, "hello", "production")
+
+      assert length(requests()) == 1
+    end
+
+    test "a 202 is submit's answer only" do
+      assert {:error, %DetoxifySh.Error{code: "unexpected_response", status: 202}} =
+               DetoxifySh.analyze(client([accepted()]), "hello")
+
+      assert {:error, %DetoxifySh.Error{code: "unexpected_response", status: 200}} =
+               DetoxifySh.submit(client([ok()]), "hello", "production")
+
+      assert length(requests()) == 2
+    end
+  end
+
   describe "client mode" do
     defp expired, do: error(401, "publishable_key_expired")
 

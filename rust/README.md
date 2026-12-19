@@ -6,7 +6,7 @@ feature, and needs Rust 1.85 or later.
 
 ```toml
 [dependencies]
-detoxify-sh = "2.0.2"
+detoxify-sh = "2.1.0"
 ```
 
 ```rust
@@ -240,24 +240,129 @@ Each segment is a request of its own: it is charged, retried and cached as one. 
 fails, its error is returned and the rest are not sent. With `.split_long_texts(false)` a long
 text is sent whole and the API refuses it with an `Error::InvalidRequest`.
 
+## Asynchronous calls and webhooks
+
+`analyze` waits for the scores. `submit` does not: it hands the text over and returns at once
+with the id its result will have. When the text has been scored, every webhook you gave that
+environment in the console is sent the result. Asynchronous calls need a paid plan and your API
+key (server mode), and cost what the same `analyze` costs, once scored.
+
+```rust
+let submission = detoxify
+    .submit("You are a wonderful person", "production")
+    .await?;
+
+println!("{}", submission.id);
+```
+
+The environment is one of your account's environments; `submit_with` names a model too
+(`AnalyzeOptions::new().model("unbiased")`). Nothing is read from or kept in the cache. `submit`
+sends the text whole, so one longer than the model takes is refused by the API. For those,
+`submit_large` cuts the text as `analyze` does and returns a `Vec<Submission>`, one submission
+for each segment, each with its own id and its own delivery. If a segment is refused its error
+is returned and the rest are not sent; the ones already taken stay taken.
+
+### Fetching a result
+
+```rust
+use detoxify_sh::AsyncResult;
+
+match detoxify.get_result(&submission.id).await? {
+    AsyncResult::Completed { result, .. } => println!("{}", result.scores.toxicity),
+    AsyncResult::Failed { error, .. } => println!("{}", error.code),
+    AsyncResult::Pending { .. } => println!("not scored yet"),
+}
+```
+
+A failed result is returned in `Ok`, not as an `Err`. A result is kept for three days after
+your last call for it. After that, or for an id that is not yours, `get_result` returns an
+`Error::Api` whose `code()` is `not_found`. Fetching is free.
+
+With no webhook to receive it (a script, a test), wait for it:
+
+```rust
+use std::time::Duration;
+
+let result = detoxify
+    .wait_for_result_with(&submission.id, Duration::from_secs(30))
+    .await?;
+```
+
+It asks at once, then after half a second, doubling to five seconds between asks, and returns
+the result once it is completed or failed. If the waits would pass the limit (60 seconds with
+`wait_for_result`) it returns an `Error::Api` whose `code()` is `wait_timeout`; the result may
+still come. Dropping the future stops the wait.
+
+### Receiving a webhook
+
+Each delivery is signed with the webhook's secret (`whsec_…`, shown once in the console when
+you add the webhook). `verify_webhook` checks the signature and the delivery's age, and returns
+what it says. Give it the body exactly as it arrived, before any JSON parsing. With axum:
+
+```rust
+use axum::body::Bytes;
+use axum::http::{HeaderMap, StatusCode};
+use detoxify_sh::verify_webhook;
+
+// Router::new().route("/webhooks/detoxify", post(detoxify_webhook))
+async fn detoxify_webhook(headers: HeaderMap, body: Bytes) -> StatusCode {
+    let secret = std::env::var("DETOXIFY_WEBHOOK_SECRET").expect("the webhook's secret");
+    let event = match verify_webhook(&secret, &headers, &body) {
+        Ok(event) => event,
+        Err(error) if error.code() == Some("invalid_webhook") => return StatusCode::BAD_REQUEST,
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR,
+    };
+
+    // Answer within 10 seconds; do the work afterwards.
+    tokio::spawn(async move {
+        match (event.event_type.as_str(), &event.result, &event.error) {
+            ("analysis.completed", Some(result), _) => {
+                println!("{} {}", event.result_id, result.scores.toxicity)
+            }
+            ("analysis.failed", _, Some(error)) => println!("{} {}", event.result_id, error.code),
+            _ => {}
+        }
+    });
+
+    StatusCode::NO_CONTENT
+}
+```
+
+The headers are any pairs of name and value: an `http::HeaderMap` by reference, as here, or a
+map or list of strings. The body is bytes or a string. `verify_webhook_with` takes a tolerance
+of your own in place of five minutes (`WebhookOptions::new().tolerance(…)`).
+
+`event.id` is the same on every retry of a delivery, so drop one you have already handled.
+`event.result_id` is the id `submit` answered with. It never carries the text. To find the text
+without keeping the ids you were given, compute the id from the text:
+
+```rust
+use detoxify_sh::result_id;
+
+let id = result_id(text, None); // or result_id(text, Some("unbiased"))
+```
+
+`result_id` and `verify_webhook` are plain functions: they need no client, no key and no
+async runtime.
+
 ## Errors
 
 `analyze` returns `Result<AnalyzeResult, detoxify_sh::Error>` (and `analyze_segments` a
 `Result<Vec<AnalyzeResult>, detoxify_sh::Error>`). Match a variant to handle one kind
 of problem:
 
-| Variant                     | When                                                                                                                             |
-| --------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
-| `Error::InvalidRequest`     | The text is empty or too long (`invalid_request`, `payload_too_large`).                                                          |
-| `Error::Authentication`     | The key was not accepted, or a publishable key has expired.                                                                      |
-| `Error::PermissionDenied`   | A publishable key used from an origin or device it is not locked to, or a model the plan does not include (`model_not_allowed`). |
-| `Error::QuotaExceeded`      | The month, the anonymous day or a publishable key's units are used up.                                                           |
-| `Error::AccountSuspended`   | Unpaid usage must be paid first. See `help_url`.                                                                                 |
-| `Error::RateLimit`          | Too many requests in a short time.                                                                                               |
-| `Error::ServiceUnavailable` | The service could not answer right now.                                                                                          |
-| `Error::Network`            | The API could not be reached, or did not answer in time.                                                                         |
-| `Error::Callback`           | Your own key function or device key signer returned an error.                                                                    |
-| `Error::Api`                | Anything else, including codes newer than this client.                                                                           |
+| Variant                     | When                                                                                                                                                           |
+| --------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `Error::InvalidRequest`     | The text is empty or too long (`invalid_request`, `payload_too_large`).                                                                                        |
+| `Error::Authentication`     | The key was not accepted, or a publishable key has expired.                                                                                                    |
+| `Error::PermissionDenied`   | A publishable key used from an origin or device it is not locked to, or a model or an asynchronous call the plan lacks (`model_not_allowed`, `plan_required`). |
+| `Error::QuotaExceeded`      | The month, the anonymous day or a publishable key's units are used up.                                                                                         |
+| `Error::AccountSuspended`   | Unpaid usage must be paid first. See `help_url`.                                                                                                               |
+| `Error::RateLimit`          | Too many requests in a short time.                                                                                                                             |
+| `Error::ServiceUnavailable` | The service could not answer right now.                                                                                                                        |
+| `Error::Network`            | The API could not be reached, or did not answer in time.                                                                                                       |
+| `Error::Callback`           | Your own key function or device key signer returned an error.                                                                                                  |
+| `Error::Api`                | Anything else, including codes newer than this client.                                                                                                         |
 
 Every variant but `Network` and `Callback` holds an `ApiError`. The `Error` itself answers:
 
@@ -282,7 +387,9 @@ match detoxify.analyze(text).await {
 
 An answer that is not the API's (a proxy's error page, say) is `Error::Api` with the code
 `unexpected_response`, and a client used in a way its mode refuses is `Error::Api` with the code
-`invalid_configuration`. `Error` is `#[non_exhaustive]`, so a match needs a catch-all arm.
+`invalid_configuration`. So are a result that is not there (`not_found`), one still pending when
+`wait_for_result` gave up (`wait_timeout`) and a webhook delivery that is not genuine
+(`invalid_webhook`). `Error` is `#[non_exhaustive]`, so a match needs a catch-all arm.
 
 ## Retries
 
@@ -413,7 +520,7 @@ For code without an async runtime, turn on the `blocking` feature:
 
 ```toml
 [dependencies]
-detoxify-sh = { version = "2.0.2", features = ["blocking"] }
+detoxify-sh = { version = "2.1.0", features = ["blocking"] }
 ```
 
 ```rust

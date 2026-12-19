@@ -6,7 +6,7 @@
     "client: options for the client. Omitted maxRetries means the default (2); omitted timeoutMs means the default (30000).",
     "expect.delays: a number is exact seconds; 'backoff' is the n-th retry's backoff (n = 0, 1, ...), within [0.25 * 2^n, 0.75 * 2^n] seconds.",
     "expect.attempts: how many requests the server recorded (null: not checked). expect.request: checked on the first request; null means absent.",
-    "Every request: POST <base>/v1/analyze, content-type application/json, body parsing to exactly {text} (or exactly {text, model} when a model is in force, see Models), user-agent matching userAgent.",
+    "Every request, unless its case's method says otherwise below: POST <base>/v1/analyze, content-type application/json, body parsing to exactly {text} (or exactly {text, model} when a model is in force, see Models), user-agent matching userAgent. expect.request.method and expect.request.path, when listed, are the first request's.",
     "Every error: class ('Error' is 'Exception' in Java, .NET and Dart; Go, Rust and Swift map a class to their own form, and the shell to an exit status, see their runners), code, status, helpUrl, details and retryAfter as listed, message when listed,",
     "and its string form never contains apiKey, nor any publishable key the case uses.",
     "Long texts. maxTextLength is the longest text the API takes, in UTF-16 code units; every client carries the number and counts in those units, whatever its strings are made of.",
@@ -32,7 +32,13 @@
     "client.deviceKey true: the runner makes a P-256 device key the way an app would (the client's own helper where it has one) and gives it to the client. Every request then carries a DPoP header: a JWS signed ES256 (the signature as r then s, 64 bytes, not DER),",
     "with header {typ: 'dpop+jwt', alg: 'ES256', jwk: the public key as {kty, crv, x, y}} and payload {jti: unique to the request, htm: the method, htu: the request's URL without query or fragment, iat: now in seconds, ath: base64url of the SHA-256 of the publishable key as sent}.",
     "The server checks each proof and records the outcome as deviceProof on the request it lists: {valid, problem, thumbprint, jti}. expect.deviceProofs is how many requests there were; each must have a valid proof, all with one thumbprint (the RFC 7638 SHA-256 thumbprint of the device key, which is what an app sends its server as deviceKey), and each a jti of its own.",
-    "Without a device key no DPoP header is sent."
+    "Without a device key no DPoP header is sent.",
+    "Asynchronous calls. method submit has an environment beside the text: the request is analyze's with environment added, a body parsing to exactly {text, environment} or {text, model, environment}, the model in force as for analyze. The answer is a 202 whose body has a string id, status and environment, compared with expect.submission ({id, status, environment}); a 200, or a 202 without those three strings, is unexpected_response. For analyze nothing changes: a 202 is unexpected_response. submit never splits a text and neither reads nor writes the client's cache. It is retried like analyze.",
+    "method submitLarge is submit for each segment of the text, cut exactly as analyze cuts it at the limit of the model in force, whatever client.splitLongTexts says; its list is compared with expect.submissions. Segments are sent one after another; the first error is raised and nothing more is sent (segments already accepted stay accepted).",
+    "method getResult has an id in place of text. The request is GET <base>/v1/results/<id>, the id as one path segment with every byte of its UTF-8 form percent-encoded (upper-case hex) except A-Z, a-z, 0-9, '-', '.', '_' and '~'; with the key and the user-agent, and no body. A 200 whose body has a string id and a status of pending, completed or failed is the answer, compared with expect.asyncResult: {id, status}, with result ({model, scores}, read by the rule every result is read by) when completed and error ({code, message}, both strings) when failed. A completed one without such a result, a failed one without such an error, and any other status are unexpected_response. It is retried like analyze and never cached.",
+    "method waitForResult is getResult until the status is not pending: asked at once, then after a wait of 0.5 seconds, then 1, 2, 4, and 5 from then on, each through the client's sleep (so expect.delays lists them, with any retry's among them). The waits may add up to waitTimeoutMs (the call's option; 60000 when the case has none): when the next wait would take their sum past it, the outcome is an error of code wait_timeout (class DetoxifyError, status null) and nothing more is sent. A completed or failed result is returned, and what getResult raises is raised unchanged.",
+    "In client mode submit, submitLarge, getResult and waitForResult are invalid_configuration and send nothing: the API refuses a publishable key for all of them.",
+    "What needs no request (a result's id computed from a text, and checking a webhook's delivery) is in webhooks.json, which every client checks itself against in its own tests."
   ],
   "apiKey": "dtx_conformance_0123456789abcdef",
   "userAgent": "^detoxify-sh-(node|python|ruby|php|java|dotnet|go|rust|elixir|swift|dart|shell)/\\d+\\.\\d+\\.\\d+(-[0-9A-Za-z.]+)? \\(.+\\)$",
@@ -2947,6 +2953,1501 @@
         },
         "attempts": 1,
         "delays": []
+      }
+    },
+    {
+      "name": "submit_success",
+      "description": "submit sends the text and the environment, and a 202 is the id the result will have.",
+      "client": {
+        "apiKey": "dtx_conformance_0123456789abcdef"
+      },
+      "method": "submit",
+      "text": "You are a wonderful person",
+      "environment": "production",
+      "responses": [
+        {
+          "status": 202,
+          "body": {
+            "id": "5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570",
+            "status": "pending",
+            "environment": "production"
+          }
+        }
+      ],
+      "expect": {
+        "submission": {
+          "id": "5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570",
+          "status": "pending",
+          "environment": "production"
+        },
+        "attempts": 1,
+        "delays": [],
+        "request": {
+          "authorization": "Bearer dtx_conformance_0123456789abcdef",
+          "method": "POST",
+          "path": "/v1/analyze",
+          "body": {
+            "text": "You are a wonderful person",
+            "environment": "production"
+          }
+        }
+      }
+    },
+    {
+      "name": "submit_call_model",
+      "description": "A model named for the call is sent with the environment.",
+      "client": {
+        "apiKey": "dtx_conformance_0123456789abcdef"
+      },
+      "method": "submit",
+      "text": "hello there",
+      "environment": "development",
+      "call": {
+        "model": "unbiased"
+      },
+      "responses": [
+        {
+          "status": 202,
+          "body": {
+            "id": "bbe36db6c799a33fe026f51019041bf5e197e1ea02158a4253e163433fe7b170",
+            "status": "pending",
+            "environment": "development"
+          }
+        }
+      ],
+      "expect": {
+        "submission": {
+          "id": "bbe36db6c799a33fe026f51019041bf5e197e1ea02158a4253e163433fe7b170",
+          "status": "pending",
+          "environment": "development"
+        },
+        "attempts": 1,
+        "delays": [],
+        "models": ["unbiased"],
+        "request": {
+          "method": "POST",
+          "path": "/v1/analyze",
+          "body": {
+            "text": "hello there",
+            "model": "unbiased",
+            "environment": "development"
+          }
+        }
+      }
+    },
+    {
+      "name": "submit_client_model",
+      "description": "The client's own model is in force for submit as it is for analyze.",
+      "client": {
+        "apiKey": "dtx_conformance_0123456789abcdef",
+        "model": "granite"
+      },
+      "method": "submit",
+      "text": "hello there",
+      "environment": "production",
+      "responses": [
+        {
+          "status": 202,
+          "body": {
+            "id": "e1677853ee44a4dbe16f279b9b66b3376cb90945ddea3b0a17413365312c844c",
+            "status": "pending",
+            "environment": "production"
+          }
+        }
+      ],
+      "expect": {
+        "submission": {
+          "id": "e1677853ee44a4dbe16f279b9b66b3376cb90945ddea3b0a17413365312c844c",
+          "status": "pending",
+          "environment": "production"
+        },
+        "attempts": 1,
+        "delays": [],
+        "models": ["granite"],
+        "request": {
+          "method": "POST",
+          "path": "/v1/analyze",
+          "body": {
+            "text": "hello there",
+            "model": "granite",
+            "environment": "production"
+          }
+        }
+      }
+    },
+    {
+      "name": "submit_long_text_sent_whole",
+      "description": "submit never splits: a text over the limit is one request, and the API's refusal is the outcome.",
+      "client": {
+        "apiKey": "dtx_conformance_0123456789abcdef"
+      },
+      "method": "submit",
+      "text": "",
+      "repeat": [
+        {
+          "unit": "word ",
+          "times": 2500
+        }
+      ],
+      "environment": "production",
+      "responses": [
+        {
+          "status": 400,
+          "body": {
+            "error": {
+              "code": "invalid_request",
+              "message": "Message for invalid_request.",
+              "details": [
+                {
+                  "path": "text",
+                  "message": "Too big: expected string to have <=12000 characters"
+                }
+              ]
+            }
+          }
+        }
+      ],
+      "expect": {
+        "error": {
+          "class": "InvalidRequestError",
+          "code": "invalid_request",
+          "status": 400,
+          "helpUrl": null,
+          "details": [
+            {
+              "path": "text",
+              "message": "Too big: expected string to have <=12000 characters"
+            }
+          ],
+          "retryAfter": null,
+          "message": "Message for invalid_request."
+        },
+        "attempts": 1,
+        "delays": []
+      }
+    },
+    {
+      "name": "submit_200_is_unexpected",
+      "description": "Scores in answer to submit are not what was asked for: unexpected_response.",
+      "client": {
+        "apiKey": "dtx_conformance_0123456789abcdef"
+      },
+      "method": "submit",
+      "text": "hello",
+      "environment": "production",
+      "responses": [
+        {
+          "status": 200,
+          "body": {
+            "model": "original",
+            "scores": {
+              "toxicity": 0.0007,
+              "severe_toxicity": 0.0001,
+              "obscene": 0.0002,
+              "threat": 0.00014,
+              "insult": 0.00018,
+              "identity_attack": 0.00014
+            }
+          }
+        }
+      ],
+      "expect": {
+        "error": {
+          "class": "DetoxifyError",
+          "code": "unexpected_response",
+          "status": 200,
+          "helpUrl": null,
+          "details": null,
+          "retryAfter": null
+        },
+        "attempts": 1,
+        "delays": []
+      }
+    },
+    {
+      "name": "submit_202_without_id",
+      "description": "A 202 that does not say where the result will be is unexpected_response.",
+      "client": {
+        "apiKey": "dtx_conformance_0123456789abcdef"
+      },
+      "method": "submit",
+      "text": "hello",
+      "environment": "production",
+      "responses": [
+        {
+          "status": 202,
+          "body": {
+            "status": "pending",
+            "environment": "production"
+          }
+        }
+      ],
+      "expect": {
+        "error": {
+          "class": "DetoxifyError",
+          "code": "unexpected_response",
+          "status": 202,
+          "helpUrl": null,
+          "details": null,
+          "retryAfter": null
+        },
+        "attempts": 1,
+        "delays": []
+      }
+    },
+    {
+      "name": "analyze_202_is_unexpected",
+      "description": "analyze asked for scores: a 202 in answer to it is still unexpected_response.",
+      "client": {
+        "apiKey": "dtx_conformance_0123456789abcdef"
+      },
+      "text": "hello",
+      "responses": [
+        {
+          "status": 202,
+          "body": {
+            "id": "71c69a1b88eed89f6d376c7069c8e0dac2ac871ea9b7fe0075467e3a57cddef0",
+            "status": "pending",
+            "environment": "production"
+          }
+        }
+      ],
+      "expect": {
+        "error": {
+          "class": "DetoxifyError",
+          "code": "unexpected_response",
+          "status": 202,
+          "helpUrl": null,
+          "details": null,
+          "retryAfter": null
+        },
+        "attempts": 1,
+        "delays": []
+      }
+    },
+    {
+      "name": "submit_retried",
+      "description": "submit is retried as analyze is.",
+      "client": {
+        "apiKey": "dtx_conformance_0123456789abcdef"
+      },
+      "method": "submit",
+      "text": "hello",
+      "environment": "production",
+      "responses": [
+        {
+          "status": 503,
+          "body": {
+            "error": {
+              "code": "overloaded",
+              "message": "Message for overloaded."
+            }
+          }
+        },
+        {
+          "status": 202,
+          "body": {
+            "id": "71c69a1b88eed89f6d376c7069c8e0dac2ac871ea9b7fe0075467e3a57cddef0",
+            "status": "pending",
+            "environment": "production"
+          }
+        }
+      ],
+      "expect": {
+        "submission": {
+          "id": "71c69a1b88eed89f6d376c7069c8e0dac2ac871ea9b7fe0075467e3a57cddef0",
+          "status": "pending",
+          "environment": "production"
+        },
+        "attempts": 2,
+        "delays": ["backoff"]
+      }
+    },
+    {
+      "name": "error_plan_required",
+      "description": "plan_required (403) raises PermissionDeniedError with its help_url, without retrying.",
+      "client": {
+        "apiKey": "dtx_conformance_0123456789abcdef",
+        "maxRetries": 2
+      },
+      "method": "submit",
+      "text": "hello",
+      "environment": "production",
+      "responses": [
+        {
+          "status": 403,
+          "body": {
+            "error": {
+              "code": "plan_required",
+              "message": "Message for plan_required.",
+              "help_url": "https://console.example.test/plan/"
+            }
+          }
+        }
+      ],
+      "expect": {
+        "error": {
+          "class": "PermissionDeniedError",
+          "code": "plan_required",
+          "status": 403,
+          "helpUrl": "https://console.example.test/plan/",
+          "details": null,
+          "retryAfter": null,
+          "message": "Message for plan_required."
+        },
+        "attempts": 1,
+        "delays": []
+      }
+    },
+    {
+      "name": "submit_unknown_environment",
+      "description": "An environment the account does not have is the API's invalid_request, with its details.",
+      "client": {
+        "apiKey": "dtx_conformance_0123456789abcdef"
+      },
+      "method": "submit",
+      "text": "hello",
+      "environment": "nowhere",
+      "responses": [
+        {
+          "status": 400,
+          "body": {
+            "error": {
+              "code": "invalid_request",
+              "message": "Message for invalid_request.",
+              "details": [
+                {
+                  "path": "environment",
+                  "message": "must be one of your environments: development, production"
+                }
+              ]
+            }
+          }
+        }
+      ],
+      "expect": {
+        "error": {
+          "class": "InvalidRequestError",
+          "code": "invalid_request",
+          "status": 400,
+          "helpUrl": null,
+          "details": [
+            {
+              "path": "environment",
+              "message": "must be one of your environments: development, production"
+            }
+          ],
+          "retryAfter": null,
+          "message": "Message for invalid_request."
+        },
+        "attempts": 1,
+        "delays": []
+      }
+    },
+    {
+      "name": "client_mode_submit_refused",
+      "description": "Client mode has no submit: the API refuses a publishable key for it, so nothing is sent.",
+      "client": {
+        "mode": "client",
+        "publishableKey": "dtxp_conformance_first_0123456789abcdef"
+      },
+      "method": "submit",
+      "text": "hello",
+      "environment": "production",
+      "responses": [
+        {
+          "status": 202,
+          "body": {
+            "id": "71c69a1b88eed89f6d376c7069c8e0dac2ac871ea9b7fe0075467e3a57cddef0",
+            "status": "pending",
+            "environment": "production"
+          }
+        }
+      ],
+      "expect": {
+        "error": {
+          "class": "DetoxifyError",
+          "code": "invalid_configuration",
+          "status": null,
+          "helpUrl": null,
+          "details": null,
+          "retryAfter": null
+        },
+        "attempts": 0,
+        "delays": []
+      }
+    },
+    {
+      "name": "client_mode_submit_large_refused",
+      "description": "Client mode has no submitLarge: the API refuses a publishable key for it, so nothing is sent.",
+      "client": {
+        "mode": "client",
+        "publishableKey": "dtxp_conformance_first_0123456789abcdef"
+      },
+      "method": "submitLarge",
+      "text": "hello",
+      "environment": "production",
+      "responses": [
+        {
+          "status": 202,
+          "body": {
+            "id": "71c69a1b88eed89f6d376c7069c8e0dac2ac871ea9b7fe0075467e3a57cddef0",
+            "status": "pending",
+            "environment": "production"
+          }
+        }
+      ],
+      "expect": {
+        "error": {
+          "class": "DetoxifyError",
+          "code": "invalid_configuration",
+          "status": null,
+          "helpUrl": null,
+          "details": null,
+          "retryAfter": null
+        },
+        "attempts": 0,
+        "delays": []
+      }
+    },
+    {
+      "name": "client_mode_get_result_refused",
+      "description": "Client mode has no getResult: the API refuses a publishable key for it, so nothing is sent.",
+      "client": {
+        "mode": "client",
+        "publishableKey": "dtxp_conformance_first_0123456789abcdef"
+      },
+      "method": "getResult",
+      "id": "5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570",
+      "responses": [
+        {
+          "status": 202,
+          "body": {
+            "id": "71c69a1b88eed89f6d376c7069c8e0dac2ac871ea9b7fe0075467e3a57cddef0",
+            "status": "pending",
+            "environment": "production"
+          }
+        }
+      ],
+      "expect": {
+        "error": {
+          "class": "DetoxifyError",
+          "code": "invalid_configuration",
+          "status": null,
+          "helpUrl": null,
+          "details": null,
+          "retryAfter": null
+        },
+        "attempts": 0,
+        "delays": []
+      }
+    },
+    {
+      "name": "client_mode_wait_for_result_refused",
+      "description": "Client mode has no waitForResult: the API refuses a publishable key for it, so nothing is sent.",
+      "client": {
+        "mode": "client",
+        "publishableKey": "dtxp_conformance_first_0123456789abcdef"
+      },
+      "method": "waitForResult",
+      "id": "5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570",
+      "responses": [
+        {
+          "status": 202,
+          "body": {
+            "id": "71c69a1b88eed89f6d376c7069c8e0dac2ac871ea9b7fe0075467e3a57cddef0",
+            "status": "pending",
+            "environment": "production"
+          }
+        }
+      ],
+      "expect": {
+        "error": {
+          "class": "DetoxifyError",
+          "code": "invalid_configuration",
+          "status": null,
+          "helpUrl": null,
+          "details": null,
+          "retryAfter": null
+        },
+        "attempts": 0,
+        "delays": []
+      }
+    },
+    {
+      "name": "submit_large_splits",
+      "description": "submitLarge sends a long text in segments, cut as analyze cuts it, and answers with each segment's submission in order.",
+      "client": {
+        "apiKey": "dtx_conformance_0123456789abcdef"
+      },
+      "method": "submitLarge",
+      "text": "",
+      "repeat": [
+        {
+          "unit": "This is a sentence. ",
+          "times": 1250
+        }
+      ],
+      "environment": "production",
+      "responses": [
+        {
+          "status": 202,
+          "body": {
+            "id": "e65ec85a6d2fbe5419be71c9e3bbacca950f4d2621eaf9e28454f46d96fb0404",
+            "status": "pending",
+            "environment": "production"
+          }
+        },
+        {
+          "status": 202,
+          "body": {
+            "id": "e65ec85a6d2fbe5419be71c9e3bbacca950f4d2621eaf9e28454f46d96fb0404",
+            "status": "pending",
+            "environment": "production"
+          }
+        },
+        {
+          "status": 202,
+          "body": {
+            "id": "6865552529c6fdc49249eaac7ad877c021c1f154db1dce0f8446ecdba90dba7f",
+            "status": "pending",
+            "environment": "production"
+          }
+        },
+        {
+          "status": 500,
+          "body": {
+            "error": {
+              "code": "internal_error",
+              "message": "No more answers."
+            }
+          }
+        }
+      ],
+      "expect": {
+        "submissions": [
+          {
+            "id": "e65ec85a6d2fbe5419be71c9e3bbacca950f4d2621eaf9e28454f46d96fb0404",
+            "status": "pending",
+            "environment": "production"
+          },
+          {
+            "id": "e65ec85a6d2fbe5419be71c9e3bbacca950f4d2621eaf9e28454f46d96fb0404",
+            "status": "pending",
+            "environment": "production"
+          },
+          {
+            "id": "6865552529c6fdc49249eaac7ad877c021c1f154db1dce0f8446ecdba90dba7f",
+            "status": "pending",
+            "environment": "production"
+          }
+        ],
+        "attempts": 3,
+        "delays": [],
+        "segments": [11999, 12000, 1001]
+      }
+    },
+    {
+      "name": "submit_large_ignores_split_option",
+      "description": "splitLongTexts is analyze's: submitLarge splits whatever it says.",
+      "client": {
+        "apiKey": "dtx_conformance_0123456789abcdef",
+        "splitLongTexts": false
+      },
+      "method": "submitLarge",
+      "text": "",
+      "repeat": [
+        {
+          "unit": "This is a sentence. ",
+          "times": 1250
+        }
+      ],
+      "environment": "production",
+      "responses": [
+        {
+          "status": 202,
+          "body": {
+            "id": "e65ec85a6d2fbe5419be71c9e3bbacca950f4d2621eaf9e28454f46d96fb0404",
+            "status": "pending",
+            "environment": "production"
+          }
+        },
+        {
+          "status": 202,
+          "body": {
+            "id": "e65ec85a6d2fbe5419be71c9e3bbacca950f4d2621eaf9e28454f46d96fb0404",
+            "status": "pending",
+            "environment": "production"
+          }
+        },
+        {
+          "status": 202,
+          "body": {
+            "id": "6865552529c6fdc49249eaac7ad877c021c1f154db1dce0f8446ecdba90dba7f",
+            "status": "pending",
+            "environment": "production"
+          }
+        },
+        {
+          "status": 500,
+          "body": {
+            "error": {
+              "code": "internal_error",
+              "message": "No more answers."
+            }
+          }
+        }
+      ],
+      "expect": {
+        "submissions": [
+          {
+            "id": "e65ec85a6d2fbe5419be71c9e3bbacca950f4d2621eaf9e28454f46d96fb0404",
+            "status": "pending",
+            "environment": "production"
+          },
+          {
+            "id": "e65ec85a6d2fbe5419be71c9e3bbacca950f4d2621eaf9e28454f46d96fb0404",
+            "status": "pending",
+            "environment": "production"
+          },
+          {
+            "id": "6865552529c6fdc49249eaac7ad877c021c1f154db1dce0f8446ecdba90dba7f",
+            "status": "pending",
+            "environment": "production"
+          }
+        ],
+        "attempts": 3,
+        "delays": [],
+        "segments": [11999, 12000, 1001]
+      }
+    },
+    {
+      "name": "submit_large_model_limit",
+      "description": "submitLarge splits at the limit of the model in force.",
+      "client": {
+        "apiKey": "dtx_conformance_0123456789abcdef"
+      },
+      "method": "submitLarge",
+      "text": "",
+      "repeat": [
+        {
+          "unit": "A short text. ",
+          "times": 160
+        }
+      ],
+      "environment": "production",
+      "call": {
+        "model": "unbiased"
+      },
+      "responses": [
+        {
+          "status": 202,
+          "body": {
+            "id": "048d892028593f49c987fac7c528bbe371a5bad108f585061a554e31ded3fcfa",
+            "status": "pending",
+            "environment": "production"
+          }
+        },
+        {
+          "status": 202,
+          "body": {
+            "id": "b7c82ce08b213663145c8abcb61fc1a1b2a7de21c0b69e6fe0eb6c15a2a25781",
+            "status": "pending",
+            "environment": "production"
+          }
+        },
+        {
+          "status": 500,
+          "body": {
+            "error": {
+              "code": "internal_error",
+              "message": "No more answers."
+            }
+          }
+        }
+      ],
+      "expect": {
+        "submissions": [
+          {
+            "id": "048d892028593f49c987fac7c528bbe371a5bad108f585061a554e31ded3fcfa",
+            "status": "pending",
+            "environment": "production"
+          },
+          {
+            "id": "b7c82ce08b213663145c8abcb61fc1a1b2a7de21c0b69e6fe0eb6c15a2a25781",
+            "status": "pending",
+            "environment": "production"
+          }
+        ],
+        "attempts": 2,
+        "delays": [],
+        "models": ["unbiased", "unbiased"],
+        "segments": [1987, 253]
+      }
+    },
+    {
+      "name": "submit_large_short_text",
+      "description": "A text that fits is one submission, in a list.",
+      "client": {
+        "apiKey": "dtx_conformance_0123456789abcdef"
+      },
+      "method": "submitLarge",
+      "text": "hello there",
+      "environment": "production",
+      "responses": [
+        {
+          "status": 202,
+          "body": {
+            "id": "e1a4b4c863fa9eeb9ad7447ad1e49111048cae0b3b3fecf7b05a0e24b8182d64",
+            "status": "pending",
+            "environment": "production"
+          }
+        }
+      ],
+      "expect": {
+        "submissions": [
+          {
+            "id": "e1a4b4c863fa9eeb9ad7447ad1e49111048cae0b3b3fecf7b05a0e24b8182d64",
+            "status": "pending",
+            "environment": "production"
+          }
+        ],
+        "attempts": 1,
+        "delays": []
+      }
+    },
+    {
+      "name": "submit_large_stops_at_first_error",
+      "description": "The first segment refused is the outcome, and nothing more is sent.",
+      "client": {
+        "apiKey": "dtx_conformance_0123456789abcdef",
+        "maxRetries": 0
+      },
+      "method": "submitLarge",
+      "text": "",
+      "repeat": [
+        {
+          "unit": "This is a sentence. ",
+          "times": 1250
+        }
+      ],
+      "environment": "production",
+      "responses": [
+        {
+          "status": 202,
+          "body": {
+            "id": "e65ec85a6d2fbe5419be71c9e3bbacca950f4d2621eaf9e28454f46d96fb0404",
+            "status": "pending",
+            "environment": "production"
+          }
+        },
+        {
+          "status": 429,
+          "body": {
+            "error": {
+              "code": "rate_limited",
+              "message": "Message for rate_limited."
+            }
+          }
+        }
+      ],
+      "expect": {
+        "error": {
+          "class": "RateLimitError",
+          "code": "rate_limited",
+          "status": 429,
+          "helpUrl": null,
+          "details": null,
+          "retryAfter": null,
+          "message": "Message for rate_limited."
+        },
+        "attempts": 2,
+        "delays": [],
+        "segments": [11999, 12000]
+      }
+    },
+    {
+      "client": {
+        "apiKey": "dtx_conformance_0123456789abcdef"
+      },
+      "method": "getResult",
+      "id": "5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570",
+      "name": "get_result_pending",
+      "description": "getResult is a GET for the id, with the key and no body; a result not yet scored is pending.",
+      "responses": [
+        {
+          "status": 200,
+          "body": {
+            "id": "5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570",
+            "status": "pending"
+          }
+        }
+      ],
+      "expect": {
+        "asyncResult": {
+          "id": "5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570",
+          "status": "pending"
+        },
+        "attempts": 1,
+        "delays": [],
+        "request": {
+          "authorization": "Bearer dtx_conformance_0123456789abcdef",
+          "method": "GET",
+          "path": "/v1/results/5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570"
+        }
+      }
+    },
+    {
+      "client": {
+        "apiKey": "dtx_conformance_0123456789abcdef"
+      },
+      "method": "getResult",
+      "id": "5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570",
+      "name": "get_result_completed",
+      "description": "A completed result carries what analyze would have answered.",
+      "responses": [
+        {
+          "status": 200,
+          "body": {
+            "id": "5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570",
+            "status": "completed",
+            "result": {
+              "model": "original",
+              "scores": {
+                "toxicity": 0.0007,
+                "severe_toxicity": 0.0001,
+                "obscene": 0.0002,
+                "threat": 0.00014,
+                "insult": 0.00018,
+                "identity_attack": 0.00014
+              }
+            }
+          }
+        }
+      ],
+      "expect": {
+        "asyncResult": {
+          "id": "5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570",
+          "status": "completed",
+          "result": {
+            "model": "original",
+            "scores": {
+              "toxicity": 0.0007,
+              "severe_toxicity": 0.0001,
+              "obscene": 0.0002,
+              "threat": 0.00014,
+              "insult": 0.00018,
+              "identity_attack": 0.00014
+            }
+          }
+        },
+        "attempts": 1,
+        "delays": []
+      }
+    },
+    {
+      "client": {
+        "apiKey": "dtx_conformance_0123456789abcdef"
+      },
+      "method": "getResult",
+      "id": "5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570",
+      "name": "get_result_completed_one_score",
+      "description": "A result's scores are the ones its model has, as analyze's are.",
+      "responses": [
+        {
+          "status": 200,
+          "body": {
+            "id": "5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570",
+            "status": "completed",
+            "result": {
+              "model": "granite",
+              "scores": {
+                "toxicity": 0.93
+              }
+            }
+          }
+        }
+      ],
+      "expect": {
+        "asyncResult": {
+          "id": "5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570",
+          "status": "completed",
+          "result": {
+            "model": "granite",
+            "scores": {
+              "toxicity": 0.93
+            }
+          }
+        },
+        "attempts": 1,
+        "delays": []
+      }
+    },
+    {
+      "client": {
+        "apiKey": "dtx_conformance_0123456789abcdef"
+      },
+      "method": "getResult",
+      "id": "5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570",
+      "name": "get_result_failed",
+      "description": "A call that could not be scored is a result too, with why: it is returned, not raised.",
+      "responses": [
+        {
+          "status": 200,
+          "body": {
+            "id": "5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570",
+            "status": "failed",
+            "error": {
+              "code": "analysis_timeout",
+              "message": "The analysis timed out. Retry."
+            }
+          }
+        }
+      ],
+      "expect": {
+        "asyncResult": {
+          "id": "5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570",
+          "status": "failed",
+          "error": {
+            "code": "analysis_timeout",
+            "message": "The analysis timed out. Retry."
+          }
+        },
+        "attempts": 1,
+        "delays": []
+      }
+    },
+    {
+      "client": {
+        "apiKey": "dtx_conformance_0123456789abcdef"
+      },
+      "method": "getResult",
+      "id": "5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570",
+      "name": "get_result_not_found",
+      "description": "An id that is not the account's, or no longer kept, is the API's not_found (404): DetoxifyError.",
+      "responses": [
+        {
+          "status": 404,
+          "body": {
+            "error": {
+              "code": "not_found",
+              "message": "Message for not_found."
+            }
+          }
+        }
+      ],
+      "expect": {
+        "error": {
+          "class": "DetoxifyError",
+          "code": "not_found",
+          "status": 404,
+          "helpUrl": null,
+          "details": null,
+          "retryAfter": null,
+          "message": "Message for not_found."
+        },
+        "attempts": 1,
+        "delays": []
+      }
+    },
+    {
+      "client": {
+        "apiKey": "dtx_conformance_0123456789abcdef"
+      },
+      "method": "getResult",
+      "id": "5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570",
+      "name": "get_result_completed_without_scores",
+      "description": "A completed result with no toxicity is unexpected_response, as it is from analyze.",
+      "responses": [
+        {
+          "status": 200,
+          "body": {
+            "id": "5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570",
+            "status": "completed",
+            "result": {
+              "model": "original",
+              "scores": {}
+            }
+          }
+        }
+      ],
+      "expect": {
+        "error": {
+          "class": "DetoxifyError",
+          "code": "unexpected_response",
+          "status": 200,
+          "helpUrl": null,
+          "details": null,
+          "retryAfter": null
+        },
+        "attempts": 1,
+        "delays": []
+      }
+    },
+    {
+      "client": {
+        "apiKey": "dtx_conformance_0123456789abcdef"
+      },
+      "method": "getResult",
+      "id": "5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570",
+      "name": "get_result_unknown_status",
+      "description": "A status that is none of pending, completed and failed is unexpected_response.",
+      "responses": [
+        {
+          "status": 200,
+          "body": {
+            "id": "5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570",
+            "status": "archived"
+          }
+        }
+      ],
+      "expect": {
+        "error": {
+          "class": "DetoxifyError",
+          "code": "unexpected_response",
+          "status": 200,
+          "helpUrl": null,
+          "details": null,
+          "retryAfter": null
+        },
+        "attempts": 1,
+        "delays": []
+      }
+    },
+    {
+      "client": {
+        "apiKey": "dtx_conformance_0123456789abcdef"
+      },
+      "method": "getResult",
+      "id": "5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570",
+      "name": "get_result_failed_without_error",
+      "description": "A failed result that does not say why is unexpected_response.",
+      "responses": [
+        {
+          "status": 200,
+          "body": {
+            "id": "5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570",
+            "status": "failed"
+          }
+        }
+      ],
+      "expect": {
+        "error": {
+          "class": "DetoxifyError",
+          "code": "unexpected_response",
+          "status": 200,
+          "helpUrl": null,
+          "details": null,
+          "retryAfter": null
+        },
+        "attempts": 1,
+        "delays": []
+      }
+    },
+    {
+      "client": {
+        "apiKey": "dtx_conformance_0123456789abcdef"
+      },
+      "method": "getResult",
+      "id": "a/b c?é",
+      "name": "get_result_id_is_escaped",
+      "description": "The id is one segment of the path whatever it holds: every byte but letters, digits, '-', '.', '_' and '~' is percent-encoded.",
+      "responses": [
+        {
+          "status": 404,
+          "body": {
+            "error": {
+              "code": "not_found",
+              "message": "Message for not_found."
+            }
+          }
+        }
+      ],
+      "expect": {
+        "error": {
+          "class": "DetoxifyError",
+          "code": "not_found",
+          "status": 404,
+          "helpUrl": null,
+          "details": null,
+          "retryAfter": null,
+          "message": "Message for not_found."
+        },
+        "attempts": 1,
+        "delays": [],
+        "request": {
+          "method": "GET",
+          "path": "/v1/results/a%2Fb%20c%3F%C3%A9"
+        }
+      }
+    },
+    {
+      "client": {
+        "apiKey": "dtx_conformance_0123456789abcdef"
+      },
+      "method": "getResult",
+      "id": "5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570",
+      "name": "get_result_retried",
+      "description": "getResult is retried as analyze is.",
+      "responses": [
+        {
+          "status": 503,
+          "body": {
+            "error": {
+              "code": "overloaded",
+              "message": "Message for overloaded."
+            }
+          }
+        },
+        {
+          "status": 200,
+          "body": {
+            "id": "5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570",
+            "status": "completed",
+            "result": {
+              "model": "original",
+              "scores": {
+                "toxicity": 0.0007,
+                "severe_toxicity": 0.0001,
+                "obscene": 0.0002,
+                "threat": 0.00014,
+                "insult": 0.00018,
+                "identity_attack": 0.00014
+              }
+            }
+          }
+        }
+      ],
+      "expect": {
+        "asyncResult": {
+          "id": "5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570",
+          "status": "completed",
+          "result": {
+            "model": "original",
+            "scores": {
+              "toxicity": 0.0007,
+              "severe_toxicity": 0.0001,
+              "obscene": 0.0002,
+              "threat": 0.00014,
+              "insult": 0.00018,
+              "identity_attack": 0.00014
+            }
+          }
+        },
+        "attempts": 2,
+        "delays": ["backoff"]
+      }
+    },
+    {
+      "client": {
+        "apiKey": "dtx_conformance_0123456789abcdef"
+      },
+      "method": "waitForResult",
+      "id": "5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570",
+      "name": "wait_for_result",
+      "description": "waitForResult asks at once, then after 0.5 s, then after 1 s, until the result is no longer pending.",
+      "responses": [
+        {
+          "status": 200,
+          "body": {
+            "id": "5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570",
+            "status": "pending"
+          }
+        },
+        {
+          "status": 200,
+          "body": {
+            "id": "5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570",
+            "status": "pending"
+          }
+        },
+        {
+          "status": 200,
+          "body": {
+            "id": "5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570",
+            "status": "completed",
+            "result": {
+              "model": "original",
+              "scores": {
+                "toxicity": 0.0007,
+                "severe_toxicity": 0.0001,
+                "obscene": 0.0002,
+                "threat": 0.00014,
+                "insult": 0.00018,
+                "identity_attack": 0.00014
+              }
+            }
+          }
+        }
+      ],
+      "expect": {
+        "asyncResult": {
+          "id": "5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570",
+          "status": "completed",
+          "result": {
+            "model": "original",
+            "scores": {
+              "toxicity": 0.0007,
+              "severe_toxicity": 0.0001,
+              "obscene": 0.0002,
+              "threat": 0.00014,
+              "insult": 0.00018,
+              "identity_attack": 0.00014
+            }
+          }
+        },
+        "attempts": 3,
+        "delays": [0.5, 1]
+      }
+    },
+    {
+      "client": {
+        "apiKey": "dtx_conformance_0123456789abcdef"
+      },
+      "method": "waitForResult",
+      "id": "5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570",
+      "name": "wait_for_result_ready_at_once",
+      "description": "A result already there is returned without a wait.",
+      "responses": [
+        {
+          "status": 200,
+          "body": {
+            "id": "5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570",
+            "status": "completed",
+            "result": {
+              "model": "original",
+              "scores": {
+                "toxicity": 0.0007,
+                "severe_toxicity": 0.0001,
+                "obscene": 0.0002,
+                "threat": 0.00014,
+                "insult": 0.00018,
+                "identity_attack": 0.00014
+              }
+            }
+          }
+        }
+      ],
+      "expect": {
+        "asyncResult": {
+          "id": "5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570",
+          "status": "completed",
+          "result": {
+            "model": "original",
+            "scores": {
+              "toxicity": 0.0007,
+              "severe_toxicity": 0.0001,
+              "obscene": 0.0002,
+              "threat": 0.00014,
+              "insult": 0.00018,
+              "identity_attack": 0.00014
+            }
+          }
+        },
+        "attempts": 1,
+        "delays": []
+      }
+    },
+    {
+      "client": {
+        "apiKey": "dtx_conformance_0123456789abcdef"
+      },
+      "method": "waitForResult",
+      "id": "5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570",
+      "name": "wait_for_result_delay_is_capped",
+      "description": "The wait doubles to 5 seconds and stays there.",
+      "responses": [
+        {
+          "status": 200,
+          "body": {
+            "id": "5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570",
+            "status": "pending"
+          }
+        },
+        {
+          "status": 200,
+          "body": {
+            "id": "5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570",
+            "status": "pending"
+          }
+        },
+        {
+          "status": 200,
+          "body": {
+            "id": "5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570",
+            "status": "pending"
+          }
+        },
+        {
+          "status": 200,
+          "body": {
+            "id": "5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570",
+            "status": "pending"
+          }
+        },
+        {
+          "status": 200,
+          "body": {
+            "id": "5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570",
+            "status": "pending"
+          }
+        },
+        {
+          "status": 200,
+          "body": {
+            "id": "5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570",
+            "status": "pending"
+          }
+        },
+        {
+          "status": 200,
+          "body": {
+            "id": "5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570",
+            "status": "completed",
+            "result": {
+              "model": "original",
+              "scores": {
+                "toxicity": 0.0007,
+                "severe_toxicity": 0.0001,
+                "obscene": 0.0002,
+                "threat": 0.00014,
+                "insult": 0.00018,
+                "identity_attack": 0.00014
+              }
+            }
+          }
+        }
+      ],
+      "expect": {
+        "asyncResult": {
+          "id": "5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570",
+          "status": "completed",
+          "result": {
+            "model": "original",
+            "scores": {
+              "toxicity": 0.0007,
+              "severe_toxicity": 0.0001,
+              "obscene": 0.0002,
+              "threat": 0.00014,
+              "insult": 0.00018,
+              "identity_attack": 0.00014
+            }
+          }
+        },
+        "attempts": 7,
+        "delays": [0.5, 1, 2, 4, 5, 5]
+      }
+    },
+    {
+      "client": {
+        "apiKey": "dtx_conformance_0123456789abcdef"
+      },
+      "method": "waitForResult",
+      "id": "5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570",
+      "name": "wait_for_result_failed",
+      "description": "A failed result ends the wait and is returned, not raised.",
+      "responses": [
+        {
+          "status": 200,
+          "body": {
+            "id": "5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570",
+            "status": "pending"
+          }
+        },
+        {
+          "status": 200,
+          "body": {
+            "id": "5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570",
+            "status": "failed",
+            "error": {
+              "code": "analysis_failed",
+              "message": "The model failed on this request. Retry."
+            }
+          }
+        }
+      ],
+      "expect": {
+        "asyncResult": {
+          "id": "5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570",
+          "status": "failed",
+          "error": {
+            "code": "analysis_failed",
+            "message": "The model failed on this request. Retry."
+          }
+        },
+        "attempts": 2,
+        "delays": [0.5]
+      }
+    },
+    {
+      "client": {
+        "apiKey": "dtx_conformance_0123456789abcdef"
+      },
+      "method": "waitForResult",
+      "id": "5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570",
+      "name": "wait_for_result_times_out",
+      "description": "With 2 seconds to wait: asked, 0.5 s, asked, 1 s, asked; the next wait (2 s) would pass the limit, so it gives up with wait_timeout.",
+      "waitTimeoutMs": 2000,
+      "responses": [
+        {
+          "status": 200,
+          "body": {
+            "id": "5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570",
+            "status": "pending"
+          }
+        }
+      ],
+      "expect": {
+        "error": {
+          "class": "DetoxifyError",
+          "code": "wait_timeout",
+          "status": null,
+          "helpUrl": null,
+          "details": null,
+          "retryAfter": null
+        },
+        "attempts": 3,
+        "delays": [0.5, 1]
+      }
+    },
+    {
+      "client": {
+        "apiKey": "dtx_conformance_0123456789abcdef"
+      },
+      "method": "waitForResult",
+      "id": "5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570",
+      "name": "wait_for_result_not_found",
+      "description": "What getResult raises ends the wait, unchanged.",
+      "responses": [
+        {
+          "status": 200,
+          "body": {
+            "id": "5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570",
+            "status": "pending"
+          }
+        },
+        {
+          "status": 404,
+          "body": {
+            "error": {
+              "code": "not_found",
+              "message": "Message for not_found."
+            }
+          }
+        }
+      ],
+      "expect": {
+        "error": {
+          "class": "DetoxifyError",
+          "code": "not_found",
+          "status": 404,
+          "helpUrl": null,
+          "details": null,
+          "retryAfter": null,
+          "message": "Message for not_found."
+        },
+        "attempts": 2,
+        "delays": [0.5]
       }
     }
   ],

@@ -16,10 +16,30 @@
 library;
 
 export 'src/client.dart'
-    show Detoxify, DetoxifyMode, PublishableKeyProvider, defaultBaseUrl;
+    show
+        Detoxify,
+        DetoxifyMode,
+        PublishableKeyProvider,
+        defaultBaseUrl,
+        defaultWaitTimeout;
 export 'src/device.dart' show DeviceKey, DeviceSigner;
-export 'src/errors.dart' hide configurationException, exceptionFor;
-export 'src/result.dart' show AnalyzeResult, PublishableKey, Scores;
+export 'src/errors.dart'
+    hide
+        configurationException,
+        exceptionFor,
+        invalidWebhookException,
+        waitTimeoutException;
+export 'src/result.dart'
+    show
+        AnalyzeResult,
+        AsyncResult,
+        CompletedResult,
+        FailedResult,
+        PendingResult,
+        PublishableKey,
+        ResultError,
+        Scores,
+        Submission;
 export 'src/segments.dart' show maxTextLength, maxTextLengths;
 export 'src/store.dart'
     show
@@ -32,3 +52,5 @@ export 'src/store.dart'
         defaultCacheMaxSize,
         defaultCacheTimeout;
 export 'src/version.dart';
+export 'src/webhooks.dart'
+    show WebhookEvent, defaultWebhookTolerance, resultId, verifyWebhook;

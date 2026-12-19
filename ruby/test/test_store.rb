@@ -36,7 +36,8 @@ module StoreTesting
   def recording(*outcomes, **options)
     client = DetoxifySh::Client.new(api_key: nil, **options)
     texts = []
-    client.define_singleton_method(:attempt) do |_path, body, _key, _read|
+    client.define_singleton_method(:attempt) do |request, _key, _read|
+      body = request.body
       texts << JSON.parse(body)["text"]
       outcomes[[texts.size - 1, outcomes.size - 1].min]
     end
@@ -129,7 +130,8 @@ class TestStore < Minitest::Test
     one = DetoxifySh::AnalyzeResult.new(model: "textdetox", scores: DetoxifySh::Scores.new(toxicity: 0.9))
     client = DetoxifySh::Client.new(api_key: nil, cache: store, base_url: "https://api.example.test")
     bodies = []
-    client.define_singleton_method(:attempt) do |_path, body, _key, _read|
+    client.define_singleton_method(:attempt) do |request, _key, _read|
+      body = request.body
       bodies << JSON.parse(body)
       bodies.last["model"] == "textdetox" ? one : RESULT
     end

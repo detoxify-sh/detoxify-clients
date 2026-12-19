@@ -69,6 +69,8 @@ public final class DetoxifyClient: Sendable {
     private let misconfiguration: DetoxifyError?
     private let endpoint: URL
     private let publishableKeysEndpoint: URL
+    /// Where results are fetched: what a result's id is added to.
+    private let resultsBase: String
     private let session: URLSession
     private let cache: ResultCache?
     /// Where results are kept in place of `cache`, and who hears of its failures.
@@ -421,6 +423,7 @@ public final class DetoxifyClient: Sendable {
         while base.hasSuffix("/") { base.removeLast() }
         endpoint = URL(string: base + "/v1/analyze")!
         publishableKeysEndpoint = URL(string: base + "/v1/publishable-keys")!
+        resultsBase = base + "/v1/results/"
     }
 
     /// Server mode. Mints a publishable key for an app or a browser to call the API with, so
@@ -464,9 +467,163 @@ public final class DetoxifyClient: Sendable {
         if let label { body["label"] = label }
 
         return try await call(
-            publishableKeysEndpoint, try JSONSerialization.data(withJSONObject: body),
+            APIRequest(
+                method: "POST", url: publishableKeysEndpoint,
+                body: try JSONSerialization.data(withJSONObject: body), ok: 200),
             read: Self.readPublishableKey)
     }
+
+    /// Server mode. Hands a text over to be scored later, and returns at once with the id its
+    /// result will have. When it is scored, the webhooks of `environment` are each sent the
+    /// result (check a delivery with `DetoxifyClient.verifyWebhook`); `getResult(_:)` and
+    /// `waitForResult(_:timeout:)` fetch it by the id. Needs a paid plan. Costs what `analyze`
+    /// costs, once it is scored.
+    ///
+    /// The text is sent whole: one longer than the model takes is refused by the API
+    /// (`.invalidRequest`). Use `submitLarge(_:environment:model:)` for those. Nothing is read
+    /// from or kept in the cache.
+    ///
+    /// - Parameters:
+    ///   - environment: One of your account's environments (`production`, say): the webhooks
+    ///     you gave that environment in the console are the ones sent the result.
+    ///   - model: The model to score this text with, in place of the client's.
+    /// - Throws: As `analyze(_:model:)` does; with code `invalid_configuration` in client mode
+    ///   or with an empty `environment`, before anything is sent.
+    public func submit(_ text: String, environment: String, model: String? = nil) async throws
+        -> Submission
+    {
+        let model = try submitting(environment: environment, model: model)
+        return try await submitOne(text, environment: environment, model: model)
+    }
+
+    /// `submit` for a text of any length: a text longer than the model takes is sent in
+    /// segments, cut as `analyze` cuts it (whatever `splitLongTexts` says), and each segment
+    /// is a submission of its own, with its own id and its own delivery. One submission per
+    /// segment, in order; always an array.
+    ///
+    /// Segments are sent one after another. The first error is thrown and nothing more is
+    /// sent, but the segments already taken stay taken: they are scored, charged and
+    /// delivered.
+    ///
+    /// - Throws: As `submit(_:environment:model:)` does.
+    public func submitLarge(_ text: String, environment: String, model: String? = nil)
+        async throws -> [Submission]
+    {
+        let model = try submitting(environment: environment, model: model)
+        var submissions: [Submission] = []
+        for segment in segments(of: text, limit: Self.maxTextLength(for: model)) {
+            submissions.append(
+                try await submitOne(segment, environment: environment, model: model))
+        }
+        return submissions
+    }
+
+    /// Server mode. The result of an asynchronous call, by the id `submit` answered with:
+    /// `.pending`, `.completed` with the scores, or `.failed` with why. A failed result is
+    /// returned, not thrown. Free.
+    ///
+    /// - Throws: As `analyze(_:model:)` does. An id that is not yours, or is no longer kept
+    ///   (three days after your last call for it), is a `DetoxifyError` with code `not_found`.
+    ///   With code `invalid_configuration` in client mode or with an empty `id`, before
+    ///   anything is sent.
+    public func getResult(_ id: String) async throws -> AsyncResult {
+        try serverOnly("fetch a result")
+        guard !id.isEmpty, let url = URL(string: resultsBase + Self.pathSegment(id)) else {
+            throw DetoxifyError.configuration("getResult takes the result's id.")
+        }
+        return try await call(APIRequest(method: "GET", url: url, body: nil, ok: 200)) {
+            try? JSONDecoder().decode(AsyncResult.self, from: $0)
+        }
+    }
+
+    /// How long `waitForResult(_:timeout:)` waits for a result unless told otherwise.
+    public static let defaultWaitTimeout = Duration.seconds(60)
+
+    /// Server mode. Asks for a result until it is no longer pending, and returns it:
+    /// `.completed` or `.failed`. It asks at once, then after half a second, then after twice
+    /// as long each time up to five seconds.
+    ///
+    /// - Parameter timeout: How long the waits between asks may add up to. Default 60 seconds.
+    /// - Throws: As `getResult(_:)` does. If the waits would add up to more than `timeout`, a
+    ///   `DetoxifyError` with code `wait_timeout`: the result may still come, so ask again
+    ///   later or rely on your webhook. `CancellationError` if the calling task is cancelled,
+    ///   which also cancels the wait between asks.
+    public func waitForResult(
+        _ id: String, timeout: Duration = DetoxifyClient.defaultWaitTimeout
+    ) async throws -> AsyncResult {
+        var waited = Duration.zero
+        var wait = Self.firstWait
+        while true {
+            let result = try await getResult(id)
+            if case .pending = result {} else { return result }
+            guard waited + wait <= timeout else {
+                throw DetoxifyError(
+                    kind: .other, code: "wait_timeout", status: nil,
+                    message: "The result was still pending after \(Self.seconds(waited)) "
+                        + "seconds of waiting.")
+            }
+            try Task.checkCancellation()
+            try await sleep(wait)
+            try Task.checkCancellation()
+            waited += wait
+            wait = min(wait * 2, Self.longestWait)
+        }
+    }
+
+    /// The waits between `waitForResult`'s asks: half a second, doubling, never over five.
+    private static let firstWait = Duration.milliseconds(500)
+    private static let longestWait = Duration.seconds(5)
+
+    /// A wait in seconds, for a message: "7.5", and "60" for a whole number of them.
+    private static func seconds(_ duration: Duration) -> String {
+        let seconds = duration.timeInterval
+        return seconds == seconds.rounded() ? "\(Int(seconds))" : "\(seconds)"
+    }
+
+    /// What `submit` and `submitLarge` check before sending anything. Returns the model in
+    /// force: the call's, else the client's, else none.
+    private func submitting(environment: String, model: String?) throws -> String? {
+        try serverOnly("make an asynchronous call")
+        guard !environment.isEmpty else {
+            throw DetoxifyError.configuration(
+                "submit takes the environment whose webhooks get the result, such as "
+                    + "\"production\".")
+        }
+        if model?.isEmpty == true { throw Self.emptyModel }
+        return model ?? self.model
+    }
+
+    private func submitOne(_ text: String, environment: String, model: String?) async throws
+        -> Submission
+    {
+        var body = ["text": text, "environment": environment]
+        if let model { body["model"] = model }
+        // A 202: taken, to be answered later. Scores at once (a 200) are not what was asked
+        // for.
+        return try await call(
+            APIRequest(method: "POST", url: endpoint, body: try JSONEncoder().encode(body), ok: 202)
+        ) { try? JSONDecoder().decode(Submission.self, from: $0) }
+    }
+
+    /// Asynchronous calls and their results are a server's: the API refuses a publishable
+    /// key for them, so a client in client mode says so before sending anything.
+    private func serverOnly(_ what: String) throws {
+        if let misconfiguration { throw misconfiguration }
+        guard mode == .server else {
+            throw DetoxifyError.configuration(
+                "A client in client mode cannot \(what): do it on your server, with your API "
+                    + "key.")
+        }
+    }
+
+    /// An id as one segment of a path, whatever it holds: every byte but letters, digits and
+    /// `-._~` percent-encoded, so no id can name another path.
+    static func pathSegment(_ id: String) -> String {
+        id.addingPercentEncoding(withAllowedCharacters: unreserved) ?? ""
+    }
+
+    private static let unreserved = CharacterSet(
+        charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
 
     /// Scores one piece of text.
     ///
@@ -536,9 +693,9 @@ public final class DetoxifyClient: Sendable {
     private func fetch(_ text: String, model: String?) async throws -> AnalyzeResult {
         // No model named is no `model` sent: the request it always was.
         let body = model.map { ["text": text, "model": $0] } ?? ["text": text]
-        return try await call(endpoint, try JSONEncoder().encode(body)) {
-            try? JSONDecoder().decode(AnalyzeResult.self, from: $0)
-        }
+        return try await call(
+            APIRequest(method: "POST", url: endpoint, body: try JSONEncoder().encode(body), ok: 200)
+        ) { try? JSONDecoder().decode(AnalyzeResult.self, from: $0) }
     }
 
     private func storeCall<T: Sendable>(
@@ -548,14 +705,14 @@ public final class DetoxifyClient: Sendable {
     }
 
     /// One call to the API: its attempts, the waits between them, and one change of key.
-    private func call<T: Sendable>(_ url: URL, _ body: Data, read: (Data) -> T?) async throws -> T {
+    private func call<T: Sendable>(_ request: APIRequest, read: (Data) -> T?) async throws -> T {
         if let misconfiguration { throw misconfiguration }
         var refreshed = false
         var retry = 0
         while true {
             let credential =
                 mode == .server ? apiKey : try await publishableKeys?.current()
-            switch try await attempt(url, body, credential: credential, read: read) {
+            switch try await attempt(request, credential: credential, read: read) {
             case .success(let result):
                 return result
             case .failure(let error, let retryable):
@@ -620,6 +777,14 @@ public final class DetoxifyClient: Sendable {
         case failure(DetoxifyError, retryable: Bool)
     }
 
+    /// One request to the API: what is sent, and the status that is its answer.
+    private struct APIRequest: Sendable {
+        var method: String
+        var url: URL
+        var body: Data?
+        var ok: Int
+    }
+
     /// What arrived, copied out of the `URLResponse` so it can cross tasks.
     private struct Response: Sendable {
         var status: Int
@@ -632,12 +797,12 @@ public final class DetoxifyClient: Sendable {
     }
 
     private func attempt<T: Sendable>(
-        _ url: URL, _ body: Data, credential: String?, read: (Data) -> T?
+        _ call: APIRequest, credential: String?, read: (Data) -> T?
     ) async throws -> Outcome<T> {
         try Task.checkCancellation()
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        request.httpBody = body
+        var request = URLRequest(url: call.url)
+        request.httpMethod = call.method
+        request.httpBody = call.body
         // A backstop only: URLSession's own timeout is reset by every byte that arrives, so
         // the race below is what bounds the whole attempt. It is whole seconds, and later
         // than the race: off Apple's platforms URLSession counts its timeout in whole
@@ -645,7 +810,9 @@ public final class DetoxifyClient: Sendable {
         // before the request had been sent.
         request.timeoutInterval = timeout.timeInterval.rounded(.up) + 1
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        if call.body != nil {
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        }
         request.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
         if let credential {
             request.setValue("Bearer \(credential)", forHTTPHeaderField: "Authorization")
@@ -653,7 +820,8 @@ public final class DetoxifyClient: Sendable {
             // answer. What the device key's signing throws is the call's error, unchanged.
             if let deviceKey {
                 request.setValue(
-                    try await deviceKey.proof(method: "POST", url: url, publishableKey: credential),
+                    try await deviceKey.proof(
+                        method: call.method, url: call.url, publishableKey: credential),
                     forHTTPHeaderField: "DPoP")
             }
         }
@@ -680,7 +848,9 @@ public final class DetoxifyClient: Sendable {
         }
 
         let retryAfter = Self.parseRetryAfter(response.retryAfter)
-        if response.status == 200 {
+        // The one status that is this call's answer. Any other 2xx is not: scores in answer
+        // to `submit`, or a 202 in answer to `analyze`, is "unexpected" below.
+        if response.status == call.ok {
             if let result = read(response.body) { return .success(result) }
             return .failure(Self.unexpected(response.status, retryAfter), retryable: false)
         }

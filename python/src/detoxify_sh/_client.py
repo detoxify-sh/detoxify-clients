@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any, Awaitable, Callable, Iterable, Literal, TypeVar, cast
+from urllib.parse import quote
 
 import httpx
 
@@ -33,6 +34,12 @@ from ._store import (
 from ._version import __version__
 
 DEFAULT_BASE_URL = "https://api.detoxify.sh"
+#: How long ``wait_for_result`` waits for a result unless told otherwise, in seconds.
+DEFAULT_WAIT_TIMEOUT = 60.0
+
+# The waits between ``wait_for_result``'s asks: half a second, doubling, never over five.
+_FIRST_WAIT_SECONDS = 0.5
+_LONGEST_WAIT_SECONDS = 5.0
 
 SCORE_FIELDS = (
     "toxicity",
@@ -109,6 +116,40 @@ class PublishableKey:
     label: str | None
 
 
+@dataclass(frozen=True)
+class Submission:
+    """What ``submit`` answers with: where the result will be."""
+
+    #: The result's id: what ``get_result`` takes, and what a webhook's delivery names.
+    id: str
+    #: Always ``"pending"``: the text has been taken, not scored.
+    status: str
+    environment: str
+
+
+@dataclass(frozen=True)
+class ResultError:
+    """Why an asynchronous call could not be scored: one of the API's error codes, and its
+    meaning."""
+
+    code: str
+    message: str
+
+
+@dataclass(frozen=True)
+class AsyncResult:
+    """The result of an asynchronous call, as ``get_result`` finds it: not scored yet, scored,
+    or failed. Tell them apart by ``status``."""
+
+    id: str
+    #: ``"pending"``, ``"completed"`` or ``"failed"``.
+    status: Literal["pending", "completed", "failed"]
+    #: When completed, what ``analyze`` would have answered; None otherwise.
+    result: AnalyzeResult | None = None
+    #: When failed, why; None otherwise.
+    error: ResultError | None = None
+
+
 class _FromEnvironment:
     def __repr__(self) -> str:
         return "<DETOXIFY_API_KEY>"
@@ -118,6 +159,16 @@ class _FromEnvironment:
 FROM_ENVIRONMENT: Any = _FromEnvironment()
 
 _T = TypeVar("_T")
+
+
+@dataclass(frozen=True)
+class _Request:
+    """One request to the API: what is sent, and the status that is its answer."""
+
+    method: Literal["GET", "POST"]
+    path: str
+    body: bytes | None
+    ok: int
 
 
 @dataclass(frozen=True)
@@ -208,12 +259,43 @@ class _Base:
 
         return segments, model
 
-    def _headers(self, credential: str | None) -> dict[str, str]:
+    def _server_only(self, what: str) -> None:
+        """Asynchronous calls and their results are a server's: the API refuses a publishable
+        key for them, so a client in client mode says so before sending anything."""
+        if self.mode != "server":
+            raise configuration_error(
+                f"A client in client mode cannot {what}: do it on your server, with your API key."
+            )
+
+    def _submitting(self, text: str, environment: str, model: str | None) -> str | None:
+        """What ``submit`` and ``submit_large`` check before sending anything. Returns the
+        model in force: the call's, else the client's, else none."""
+        self._server_only("make an asynchronous call")
+        if not isinstance(text, str):
+            raise TypeError("submit() takes the text to analyze, as a str.")
+        if not isinstance(environment, str) or not environment:
+            raise TypeError(
+                "submit() takes the environment whose webhooks get the result: "
+                'environment="production".'
+            )
+
+        return _checked_model(model) or self.model
+
+    def _result_request(self, id: str) -> _Request:
+        """The request for a result, or the reason this client cannot make one."""
+        self._server_only("fetch a result")
+        if not isinstance(id, str) or not id:
+            raise TypeError("get_result() takes the result's id, as a str.")
+
+        return _Request("GET", f"/v1/results/{_path_segment(id)}", None, 200)
+
+    def _headers(self, credential: str | None, request: _Request) -> dict[str, str]:
         headers = {
             "accept": "application/json",
-            "content-type": "application/json",
             "user-agent": f"detoxify-sh-python/{__version__} (python/{platform.python_version()})",
         }
+        if request.body is not None:
+            headers["content-type"] = "application/json"
         if credential:
             headers["authorization"] = f"Bearer {credential}"
 
@@ -394,7 +476,75 @@ class Detoxify(_Base):
         """
         body = self._mint_request(expires_in, allowed_origins, device_key, max_units, label)
 
-        return self._call("/v1/publishable-keys", body, _read_publishable_key)
+        return self._call(_Request("POST", "/v1/publishable-keys", body, 200), _read_publishable_key)
+
+    def submit(self, text: str, *, environment: str, model: str | None = None) -> Submission:
+        """Server mode. Hands a text over to be scored later, and returns at once with the id
+        its result will have.
+
+        When it is scored, the webhooks of ``environment`` (one of your account's
+        environments: ``"production"``, say) are each sent the result; check a delivery with
+        ``verify_webhook``. ``get_result`` and ``wait_for_result`` fetch it by the id. Needs a
+        paid plan. Costs what ``analyze`` costs, once it is scored. ``model`` names the model
+        to score this text with, in place of the client's.
+
+        The text is sent whole: one longer than the model takes is refused by the API
+        (``InvalidRequestError``). Use ``submit_large`` for those. Nothing is read from or
+        kept in the cache.
+        """
+        model = self._submitting(text, environment, model)
+
+        return self._call(_submit_request(text, environment, model), _read_submission)
+
+    def submit_large(
+        self, text: str, *, environment: str, model: str | None = None
+    ) -> list[Submission]:
+        """``submit`` for a text of any length: a text longer than the model takes is sent in
+        segments, cut as ``analyze`` cuts it (whatever ``split_long_texts`` says), and each
+        segment is a submission of its own, with its own id and its own delivery. One
+        submission per segment, in order; always a list.
+
+        Segments are sent one after another. The first error is raised and nothing more is
+        sent, but the segments already taken stay taken: they are scored, charged and
+        delivered.
+        """
+        model = self._submitting(text, environment, model)
+
+        return [
+            self._call(_submit_request(segment, environment, model), _read_submission)
+            for segment in segments_of(text, max_text_length_of(model))
+        ]
+
+    def get_result(self, id: str) -> AsyncResult:
+        """Server mode. The result of an asynchronous call, by the id ``submit`` answered with:
+        ``pending``, ``completed`` with the scores, or ``failed`` with why.
+
+        A failed result is returned, not raised. An id that is not yours, or is no longer kept
+        (three days after your last call for it), raises a ``DetoxifyError`` of code
+        ``not_found``. Free.
+        """
+        return self._call(self._result_request(id), _read_async_result)
+
+    def wait_for_result(self, id: str, *, timeout: float = DEFAULT_WAIT_TIMEOUT) -> AsyncResult:
+        """Server mode. Asks for a result until it is no longer pending, and returns it:
+        ``completed`` or ``failed``.
+
+        It asks at once, then after half a second, then after twice as long each time up to
+        five seconds. If the waits would add up to more than ``timeout`` seconds (default 60),
+        it raises a ``DetoxifyError`` of code ``wait_timeout``: the result may still come, so
+        ask again later or rely on your webhook.
+        """
+        wait, waited = _FIRST_WAIT_SECONDS, 0.0
+
+        while True:
+            result = self.get_result(id)
+            if result.status != "pending":
+                return result
+            if waited + wait > timeout:
+                raise _wait_timeout(waited)
+            self._sleep(wait)
+            waited += wait
+            wait = min(wait * 2, _LONGEST_WAIT_SECONDS)
 
     def analyze(self, text: str, *, model: str | None = None) -> AnalyzeResult:
         """Scores one piece of text. Raises ``DetoxifyError`` (or one of its subclasses).
@@ -430,7 +580,7 @@ class Detoxify(_Base):
             cached = self._cache.get(key) if self._cache is not None else None
         if cached is not None:
             return cached
-        result = self._call("/v1/analyze", _analyze_body(text, model), _read_result)
+        result = self._call(_Request("POST", "/v1/analyze", _analyze_body(text, model), 200), _read_result)
         if store is not None:
             self._store_call("set", lambda: store.set(key, _encode_result(result), DEFAULT_CACHE_TTL_SECONDS))
         elif self._cache is not None:
@@ -450,9 +600,9 @@ class Detoxify(_Base):
 
         return answer
 
-    def _call(self, path: str, body: bytes, read: Callable[[Any], _T | None]) -> _T:
+    def _call(self, request: _Request, read: Callable[[Any], _T | None]) -> _T:
         """One call to the API: its attempts, the waits between them, and one change of key."""
-        url = f"{self.base_url}{path}"
+        url = f"{self.base_url}{request.path}"
         refreshed = False
         retry = 0
 
@@ -460,11 +610,19 @@ class Detoxify(_Base):
             credential = self._credential()
             outcome: _T | _Failure
             try:
-                response = self._http.post(
-                    url, headers=self._headers(credential), content=body, timeout=self.timeout
+                response = self._http.request(
+                    request.method,
+                    url,
+                    headers=self._headers(credential, request),
+                    content=request.body,
+                    timeout=self.timeout,
                 )
                 outcome = _interpret(
-                    response.status_code, response.headers.get("retry-after"), response.content, read
+                    response.status_code,
+                    request.ok,
+                    response.headers.get("retry-after"),
+                    response.content,
+                    read,
                 )
             except httpx.TransportError as cause:
                 failure = self._network_error(cause)
@@ -570,7 +728,55 @@ class AsyncDetoxify(_Base):
         """Server mode. Mints a publishable key, as ``Detoxify.create_publishable_key`` does."""
         body = self._mint_request(expires_in, allowed_origins, device_key, max_units, label)
 
-        return await self._call("/v1/publishable-keys", body, _read_publishable_key)
+        return await self._call(
+            _Request("POST", "/v1/publishable-keys", body, 200), _read_publishable_key
+        )
+
+    async def submit(self, text: str, *, environment: str, model: str | None = None) -> Submission:
+        """Server mode. Hands a text over to be scored later, as ``Detoxify.submit`` does, and
+        returns at once with the id its result will have."""
+        model = self._submitting(text, environment, model)
+
+        return await self._call(_submit_request(text, environment, model), _read_submission)
+
+    async def submit_large(
+        self, text: str, *, environment: str, model: str | None = None
+    ) -> list[Submission]:
+        """``submit`` for a text of any length, as ``Detoxify.submit_large`` does: one
+        submission per segment, in order; always a list."""
+        model = self._submitting(text, environment, model)
+
+        # One at a time, never gathered: an error must stop the segments after it being sent.
+        return [
+            await self._call(_submit_request(segment, environment, model), _read_submission)
+            for segment in segments_of(text, max_text_length_of(model))
+        ]
+
+    async def get_result(self, id: str) -> AsyncResult:
+        """Server mode. The result of an asynchronous call, by the id ``submit`` answered with,
+        as ``Detoxify.get_result`` returns it. A failed result is returned, not raised."""
+        return await self._call(self._result_request(id), _read_async_result)
+
+    async def wait_for_result(
+        self, id: str, *, timeout: float = DEFAULT_WAIT_TIMEOUT
+    ) -> AsyncResult:
+        """Server mode. Asks for a result until it is no longer pending, and returns it, as
+        ``Detoxify.wait_for_result`` does. Cancelling the task ends the wait.
+
+        If the waits would add up to more than ``timeout`` seconds (default 60), it raises a
+        ``DetoxifyError`` of code ``wait_timeout``.
+        """
+        wait, waited = _FIRST_WAIT_SECONDS, 0.0
+
+        while True:
+            result = await self.get_result(id)
+            if result.status != "pending":
+                return result
+            if waited + wait > timeout:
+                raise _wait_timeout(waited)
+            await self._sleep(wait)
+            waited += wait
+            wait = min(wait * 2, _LONGEST_WAIT_SECONDS)
 
     async def analyze(self, text: str, *, model: str | None = None) -> AnalyzeResult:
         """Scores one piece of text. Raises ``DetoxifyError`` (or one of its subclasses).
@@ -607,7 +813,9 @@ class AsyncDetoxify(_Base):
             cached = self._cache.get(key) if self._cache is not None else None
         if cached is not None:
             return cached
-        result = await self._call("/v1/analyze", _analyze_body(text, model), _read_result)
+        result = await self._call(
+            _Request("POST", "/v1/analyze", _analyze_body(text, model), 200), _read_result
+        )
         if store is not None:
             # Waited for, up to the limit, so the result is kept by the time the caller has it.
             await self._store_call(
@@ -636,9 +844,9 @@ class AsyncDetoxify(_Base):
 
         return None
 
-    async def _call(self, path: str, body: bytes, read: Callable[[Any], _T | None]) -> _T:
+    async def _call(self, request: _Request, read: Callable[[Any], _T | None]) -> _T:
         """One call to the API: its attempts, the waits between them, and one change of key."""
-        url = f"{self.base_url}{path}"
+        url = f"{self.base_url}{request.path}"
         refreshed = False
         retry = 0
 
@@ -646,11 +854,19 @@ class AsyncDetoxify(_Base):
             credential = await self._credential()
             outcome: _T | _Failure
             try:
-                response = await self._http.post(
-                    url, headers=self._headers(credential), content=body, timeout=self.timeout
+                response = await self._http.request(
+                    request.method,
+                    url,
+                    headers=self._headers(credential, request),
+                    content=request.body,
+                    timeout=self.timeout,
                 )
                 outcome = _interpret(
-                    response.status_code, response.headers.get("retry-after"), response.content, read
+                    response.status_code,
+                    request.ok,
+                    response.headers.get("retry-after"),
+                    response.content,
+                    read,
                 )
             except httpx.TransportError as cause:
                 failure = self._network_error(cause)
@@ -736,6 +952,31 @@ def _analyze_body(text: str, model: str | None) -> bytes:
     return _encode({"text": text} if model is None else {"text": text, "model": model})
 
 
+def _submit_request(text: str, environment: str, model: str | None) -> _Request:
+    body = (
+        {"text": text, "environment": environment}
+        if model is None
+        else {"text": text, "model": model, "environment": environment}
+    )
+
+    # Taken, to be answered later (202). Scores at once (a 200) are not what was asked for.
+    return _Request("POST", "/v1/analyze", _encode(body), 202)
+
+
+def _path_segment(id: str) -> str:
+    """An id as one segment of a path, whatever it holds: every byte but letters, digits and
+    ``-._~`` percent-encoded, so no id can name another path."""
+    return quote(id, safe="")
+
+
+def _wait_timeout(waited: float) -> DetoxifyError:
+    return DetoxifyError(
+        f"The result was still pending after {waited:g} seconds of waiting.",
+        code="wait_timeout",
+        status=None,
+    )
+
+
 def _checked_model(model: object) -> str | None:
     """A model's name as given, or None for none; anything else is a mistake in the setup."""
     if model is None:
@@ -802,16 +1043,24 @@ def _checked_publishable_key(key: object) -> str:
 
 
 def _interpret(
-    status: int, retry_after_header: str | None, content: bytes, read: Callable[[Any], _T | None]
+    status: int,
+    ok: int,
+    retry_after_header: str | None,
+    content: bytes,
+    read: Callable[[Any], _T | None],
 ) -> _T | _Failure:
-    """What one response means: the result, or the error and whether to retry it."""
+    """What one response means: the result, or the error and whether to retry it.
+
+    ``ok`` is the one status that is this call's answer. Any other 2xx is not: scores in
+    answer to ``submit``, or a 202 in answer to ``analyze``, is "unexpected" below.
+    """
     retry_after = _parse_retry_after(retry_after_header)
     try:
         data: Any = json.loads(content.decode("utf-8"))
     except (ValueError, UnicodeDecodeError):
         data = None
 
-    if status == 200:
+    if status == ok:
         result = read(data)
         return result if result is not None else _Failure(_unexpected(status, retry_after), False)
 
@@ -862,6 +1111,44 @@ def _read_result(data: Any) -> AnalyzeResult | None:
             return None
 
     return AnalyzeResult(model=data["model"], scores=Scores(**values))
+
+
+def _read_submission(data: Any) -> Submission | None:
+    if not isinstance(data, dict):
+        return None
+    id, status, environment = data.get("id"), data.get("status"), data.get("environment")
+    if not (isinstance(id, str) and isinstance(status, str) and isinstance(environment, str)):
+        return None
+
+    return Submission(id=id, status=status, environment=environment)
+
+
+def _read_result_error(data: Any) -> ResultError | None:
+    """Why a call could not be scored, checked; None when it does not say."""
+    if not isinstance(data, dict):
+        return None
+    code, message = data.get("code"), data.get("message")
+    if not (isinstance(code, str) and isinstance(message, str)):
+        return None
+
+    return ResultError(code=code, message=message)
+
+
+def _read_async_result(data: Any) -> AsyncResult | None:
+    if not isinstance(data, dict) or not isinstance(data.get("id"), str):
+        return None
+    id: str = data["id"]
+    status = data.get("status")
+    if status == "pending":
+        return AsyncResult(id=id, status="pending")
+    if status == "completed":
+        result = _read_result(data.get("result"))
+        return None if result is None else AsyncResult(id=id, status="completed", result=result)
+    if status == "failed":
+        error = _read_result_error(data.get("error"))
+        return None if error is None else AsyncResult(id=id, status="failed", error=error)
+
+    return None
 
 
 def _read_publishable_key(data: Any) -> PublishableKey | None:

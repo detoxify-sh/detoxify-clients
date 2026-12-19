@@ -32,6 +32,8 @@ const VARIABLES = [
   "DETOXIFY_CACHE",
   "DETOXIFY_CACHE_DIR",
   "DETOXIFY_CACHE_SIZE",
+  "DETOXIFY_WEBHOOK_SECRET",
+  "DETOXIFY_SH_TEST_NOW",
   "XDG_CACHE_HOME",
 ];
 
@@ -40,6 +42,21 @@ export const scriptSource = SCRIPT;
 /** A string as one word of a shell command. */
 export function quote(text) {
   return `'${String(text).replaceAll("'", `'\\''`)}'`;
+}
+
+/** Bytes as printf formats of octal escapes, a few hundred bytes to a format. */
+function octalChunks(bytes, size = 400) {
+  const chunks = [];
+
+  for (let at = 0; at < bytes.length; at += size) {
+    chunks.push(
+      [...bytes.subarray(at, at + size)]
+        .map((byte) => `\\${byte.toString(8).padStart(3, "0")}`)
+        .join(""),
+    );
+  }
+
+  return chunks;
 }
 
 function marker(name) {
@@ -86,7 +103,8 @@ export class Machine {
 
   /**
    * Puts the script on the machine and finds its shells. `serverUrl` is a server on this
-   * machine; `this.url` is where the script reaches it from there.
+   * machine; `this.url` is where the script reaches it from there. Tests that call no
+   * server give none, and then no tunnel is opened.
    */
   async start(serverUrl) {
     const end = marker("SCRIPT");
@@ -115,7 +133,7 @@ export class Machine {
       .filter((name) => !wanted || wanted.includes(name));
 
     this.url = serverUrl;
-    if (this.host) {
+    if (this.host && serverUrl) {
       const port = Number(new URL(serverUrl).port);
       const remotePort = 20000 + Math.floor(Math.random() * 20000);
 
@@ -175,8 +193,14 @@ export class Machine {
           ? []
           : input.length === 0
             ? [": > input"]
-            : // A here-document ends with a newline the text may not have.
-              [`head -c ${input.length} > input <<'${end}'`, input, end]),
+            : input.includes(13)
+              ? // A carriage return does not survive a script read by a Windows shell, so
+                // such input is written by printf, each byte as an octal escape.
+                octalChunks(input).map(
+                  (chunk, index) => `printf '${chunk}' ${index === 0 ? ">" : ">>"} input`,
+                )
+              : // A here-document ends with a newline the text may not have.
+                [`head -c ${input.length} > input <<'${end}'`, input, end]),
         `unset ${VARIABLES.join(" ")}`,
         ...Object.entries(settings).map(
           ([name, value]) => `${name}=${quote(value)}; export ${name}`,

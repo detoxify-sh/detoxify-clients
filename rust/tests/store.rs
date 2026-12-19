@@ -1084,3 +1084,26 @@ async fn a_real_mysql_or_mariadb_keeps_results() {
     )
     .await;
 }
+
+#[tokio::test]
+async fn submit_neither_reads_nor_writes_the_store() {
+    let accepted = r#"{"id":"abc","status":"pending","environment":"production"}"#;
+    let server = Server::start(&[(202, accepted)]);
+    // A store that already holds this text's result: submit must not answer from it.
+    let key = cache_key(&server.url, None, "hello");
+    let kept = FakeStore::holding(&key, SCORES);
+    let detoxify = client(&server).cache(kept.clone()).build().unwrap();
+
+    assert_eq!(
+        detoxify.submit("hello", "production").await.unwrap().id,
+        "abc"
+    );
+    detoxify.submit("another", "production").await.unwrap();
+    detoxify
+        .submit_large("a third", "production")
+        .await
+        .unwrap();
+    assert_eq!(server.count(), 3);
+    // And nothing was written: the store holds what it held.
+    assert_eq!(kept.entries(), [(key, SCORES.to_string(), 0)]);
+}

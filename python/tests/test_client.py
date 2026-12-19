@@ -635,3 +635,244 @@ def test_cannot_mint_in_client_mode_or_without_an_api_key() -> None:
     )
     configuration(lambda: detoxify_sh.Detoxify(None, http_client=http).create_publishable_key())
     assert seen == []
+
+
+# Asynchronous calls.
+
+
+def accepted(id: str = "a" * 64) -> httpx.Response:
+    return httpx.Response(202, json={"id": id, "status": "pending", "environment": "production"})
+
+
+def pending() -> httpx.Response:
+    return httpx.Response(200, json={"id": "abc", "status": "pending"})
+
+
+def environments() -> tuple[httpx.MockTransport, list[str]]:
+    """Answers a submission with a 202 and anything else with scores; lists what each named."""
+    sent: list[str] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        environment = json.loads(request.content).get("environment")
+        sent.append(environment or "none")
+        return accepted() if environment else ok()
+
+    return httpx.MockTransport(handle), sent
+
+
+def nothing_sent() -> httpx.MockTransport:
+    def handle(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("nothing should be sent")
+
+    return httpx.MockTransport(handle)
+
+
+def test_submit_is_never_answered_from_the_cache_and_never_fills_it() -> None:
+    mock, sent = environments()
+    client = detoxify_sh.Detoxify("dtx_test", http_client=httpx.Client(transport=mock))
+
+    # A result in the cache is not an answer to submit: the call must reach the API.
+    client.analyze("hello")
+    first = client.submit("hello", environment="production")
+    client.submit("hello", environment="production")
+    assert sent == ["none", "production", "production"]
+    assert first == detoxify_sh.Submission(id="a" * 64, status="pending", environment="production")
+
+    # And a submission is not a result: analyze of a text only submitted still asks.
+    client.submit("another", environment="production")
+    client.analyze("another")
+    assert sent[3:] == ["production", "none"]
+
+
+def test_submit_neither_reads_nor_writes_a_cache_store() -> None:
+    class Store:
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        def get(self, key: str) -> str | None:
+            self.calls.append("get")
+            return None
+
+        def set(self, key: str, value: str, ttl_seconds: int) -> None:
+            self.calls.append("set")
+
+    mock, sent = environments()
+    store = Store()
+    client = detoxify_sh.Detoxify("dtx_test", cache=store, http_client=httpx.Client(transport=mock))
+    client.submit("hello", environment="production")
+    client.submit_large("hello", environment="production")
+    assert (sent, store.calls) == (["production", "production"], [])
+
+
+def test_the_async_client_never_answers_submit_from_the_cache_either() -> None:
+    mock, sent = environments()
+
+    async def run() -> None:
+        async with detoxify_sh.AsyncDetoxify("dtx_test", http_client=httpx.AsyncClient(transport=mock)) as client:
+            await client.analyze("hello")
+            await client.submit("hello", environment="production")
+            assert await client.submit_large("hello", environment="production") == [
+                detoxify_sh.Submission(id="a" * 64, status="pending", environment="production")
+            ]
+            await client.analyze("hello")
+
+    asyncio.run(run())
+    assert sent == ["none", "production", "production"]
+
+
+def test_sends_a_get_with_no_body_and_no_content_type_for_a_result() -> None:
+    seen: list[httpx.Request] = []
+    client = detoxify_sh.Detoxify("dtx_test", http_client=httpx.Client(transport=transport(pending(), seen=seen)))
+
+    result = client.get_result("abc")
+    assert result == detoxify_sh.AsyncResult(id="abc", status="pending")
+    assert result.result is None and result.error is None
+    assert seen[0].method == "GET"
+    assert str(seen[0].url) == "https://api.detoxify.sh/v1/results/abc"
+    assert seen[0].content == b""
+    assert "content-type" not in seen[0].headers and "content-length" not in seen[0].headers
+    assert seen[0].headers["authorization"] == "Bearer dtx_test"
+
+    async def run() -> None:
+        http = httpx.AsyncClient(transport=transport(pending(), seen=seen))
+        async with detoxify_sh.AsyncDetoxify("dtx_test", http_client=http) as later:
+            assert await later.get_result("a/b") == result
+
+    asyncio.run(run())
+    assert seen[1].method == "GET" and seen[1].content == b"" and "content-type" not in seen[1].headers
+    assert seen[1].url.raw_path == b"/v1/results/a%2Fb"
+
+
+def test_a_result_is_typed_and_frozen() -> None:
+    answers = transport(
+        httpx.Response(200, json={"id": "abc", "status": "completed", "result": {"model": "original", "scores": SCORES}}),
+        httpx.Response(200, json={"id": "abc", "status": "failed", "error": {"code": "analysis_failed", "message": "No."}}),
+    )
+    client = detoxify_sh.Detoxify("dtx_test", http_client=httpx.Client(transport=answers))
+
+    completed = client.get_result("abc")
+    assert completed.status == "completed" and completed.error is None
+    assert completed.result == detoxify_sh.AnalyzeResult(model="original", scores=detoxify_sh.Scores(**SCORES))
+    failed = client.get_result("abc")
+    assert failed.status == "failed" and failed.result is None
+    assert failed.error == detoxify_sh.ResultError(code="analysis_failed", message="No.")
+    with pytest.raises(AttributeError):
+        failed.status = "completed"  # type: ignore[misc]
+
+
+def test_refuses_a_call_that_names_no_environment_or_a_text_or_an_id_that_is_not_a_str_before_sending() -> None:
+    client = detoxify_sh.Detoxify("dtx_test", http_client=httpx.Client(transport=nothing_sent()))
+
+    for attempt in (
+        lambda: client.submit("hello"),  # type: ignore[call-arg]
+        lambda: client.submit("hello", "production"),  # type: ignore[misc]
+        lambda: client.submit("hello", environment=""),
+        lambda: client.submit("hello", environment=None),  # type: ignore[arg-type]
+        lambda: client.submit(5, environment="production"),  # type: ignore[arg-type]
+        lambda: client.submit_large("hello"),  # type: ignore[call-arg]
+        lambda: client.submit_large("hello", environment=7),  # type: ignore[arg-type]
+        lambda: client.get_result(""),
+        lambda: client.get_result(None),  # type: ignore[arg-type]
+        lambda: client.wait_for_result(5),  # type: ignore[arg-type]
+    ):
+        with pytest.raises(TypeError):
+            attempt()
+
+    async def run() -> None:
+        later = detoxify_sh.AsyncDetoxify("dtx_test", http_client=httpx.AsyncClient(transport=nothing_sent()))
+        for make in (
+            lambda: later.submit("hello", environment=""),
+            lambda: later.submit_large(5, environment="production"),  # type: ignore[arg-type]
+            lambda: later.get_result(""),
+            lambda: later.wait_for_result(""),
+        ):
+            with pytest.raises(TypeError):
+                await make()
+
+    asyncio.run(run())
+
+
+def test_the_environment_is_never_read_from_the_process(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DETOXIFY_ENVIRONMENT", "production")
+    client = detoxify_sh.Detoxify("dtx_test", http_client=httpx.Client(transport=nothing_sent()))
+    with pytest.raises(TypeError):
+        client.submit("hello")  # type: ignore[call-arg]
+
+
+def test_client_mode_has_no_asynchronous_calls() -> None:
+    client = detoxify_sh.Detoxify(publishable_key="dtxp_test", http_client=httpx.Client(transport=nothing_sent()))
+    for attempt in (
+        lambda: client.submit("hello", environment="production"),
+        lambda: client.submit_large("hello", environment="production"),
+        lambda: client.get_result("abc"),
+        lambda: client.wait_for_result("abc"),
+    ):
+        assert configuration(attempt).code == "invalid_configuration"
+
+
+def test_says_how_long_it_waited_when_it_gives_up() -> None:
+    delays: list[float] = []
+    seen: list[httpx.Request] = []
+    client = detoxify_sh.Detoxify(
+        "dtx_test", http_client=httpx.Client(transport=transport(pending(), seen=seen)), sleep=delays.append
+    )
+
+    with pytest.raises(detoxify_sh.DetoxifyError) as raised:
+        client.wait_for_result("abc", timeout=1)
+    assert type(raised.value) is detoxify_sh.DetoxifyError
+    assert (raised.value.code, raised.value.status) == ("wait_timeout", None)
+    assert "0.5 seconds" in str(raised.value)
+    assert (delays, len(seen)) == ([0.5], 2)
+
+    # A wait that lands exactly on the limit is still made; no time at all is one ask.
+    del delays[:], seen[:]
+    with pytest.raises(detoxify_sh.DetoxifyError, match="1.5 seconds"):
+        client.wait_for_result("abc", timeout=1.5)
+    assert (delays, len(seen)) == ([0.5, 1.0], 3)
+    del delays[:], seen[:]
+    with pytest.raises(detoxify_sh.DetoxifyError, match="after 0 seconds"):
+        client.wait_for_result("abc", timeout=0)
+    assert (delays, len(seen)) == ([], 1)
+
+
+def test_waits_a_minute_unless_told() -> None:
+    delays: list[float] = []
+    client = detoxify_sh.Detoxify(
+        "dtx_test", http_client=httpx.Client(transport=transport(pending())), sleep=delays.append
+    )
+    with pytest.raises(detoxify_sh.DetoxifyError, match="57.5 seconds"):
+        client.wait_for_result("abc")
+    assert detoxify_sh.DEFAULT_WAIT_TIMEOUT == 60
+    assert delays == [0.5, 1, 2, 4] + [5] * 10
+
+
+def test_the_async_wait_stops_when_its_task_is_cancelled() -> None:
+    seen: list[httpx.Request] = []
+
+    async def run() -> None:
+        waiting = asyncio.Event()
+
+        async def sleep(seconds: float) -> None:
+            waiting.set()
+            await asyncio.Event().wait()
+
+        http = httpx.AsyncClient(transport=transport(pending(), seen=seen))
+        async with detoxify_sh.AsyncDetoxify("dtx_test", http_client=http, sleep=sleep) as client:
+            task = asyncio.ensure_future(client.wait_for_result("abc"))
+            await waiting.wait()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+    asyncio.run(run())
+    assert len(seen) == 1
+
+
+def test_plan_required_is_a_permission_error() -> None:
+    refused = httpx.Response(
+        403, json={"error": {"code": "plan_required", "message": "No.", "help_url": "https://console.example.test/plan/"}}
+    )
+    client = detoxify_sh.Detoxify("dtx_test", http_client=httpx.Client(transport=transport(refused)))
+    with pytest.raises(detoxify_sh.PermissionDeniedError) as raised:
+        client.submit("hello", environment="production")
+    assert raised.value.help_url == "https://console.example.test/plan/"

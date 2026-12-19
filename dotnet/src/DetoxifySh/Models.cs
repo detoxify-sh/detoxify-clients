@@ -197,4 +197,132 @@ namespace DetoxifySh
         /// <summary>Names the key by its id only: the key itself is a credential, and this ends up in logs.</summary>
         public override string ToString() => $"PublishableKey {{ Id = {Id}, ExpiresAt = {ExpiresAt} }}";
     }
+
+    /// <summary>What <see cref="IDetoxifyClient.SubmitAsync"/> answers with: where the result will be.</summary>
+    public sealed class Submission
+    {
+        /// <summary>Creates a submission.</summary>
+        public Submission(string id, string status, string environment)
+        {
+            Id = id;
+            Status = status;
+            Environment = environment;
+        }
+
+        /// <summary>The result's id: what <see cref="IDetoxifyClient.GetResultAsync"/> takes, and what a webhook's delivery names.</summary>
+        public string Id { get; }
+
+        /// <summary>Always <c>pending</c>: the text has been taken, not scored.</summary>
+        public string Status { get; }
+
+        /// <summary>The environment whose webhooks are sent the result.</summary>
+        public string Environment { get; }
+
+        /// <inheritdoc />
+        public override string ToString() => $"Submission {{ Id = {Id}, Status = {Status}, Environment = {Environment} }}";
+    }
+
+    /// <summary>Where the result of an asynchronous call stands.</summary>
+    public enum AsyncResultStatus
+    {
+        /// <summary><c>pending</c>: not scored yet.</summary>
+        Pending,
+
+        /// <summary><c>completed</c>: scored; <see cref="AsyncResult.Result"/> has the scores.</summary>
+        Completed,
+
+        /// <summary><c>failed</c>: it could not be scored; <see cref="AsyncResult.Error"/> says why.</summary>
+        Failed,
+    }
+
+    /// <summary>Why a text could not be scored: one of the API's error codes, and its meaning.</summary>
+    public sealed class ResultError
+    {
+        /// <summary>Creates the reason.</summary>
+        public ResultError(string code, string message)
+        {
+            Code = code;
+            Message = message;
+        }
+
+        /// <summary>The API's stable error code, such as <c>analysis_timeout</c>.</summary>
+        public string Code { get; }
+
+        /// <summary>What it means, for people. It may change: branch on the code.</summary>
+        public string Message { get; }
+
+        /// <inheritdoc />
+        public override string ToString() => $"ResultError {{ Code = {Code}, Message = {Message} }}";
+    }
+
+    /// <summary>
+    /// The result of an asynchronous call, as <see cref="IDetoxifyClient.GetResultAsync"/> finds it:
+    /// not scored yet, scored, or failed. Tell them apart by <see cref="Status"/>.
+    /// </summary>
+    public sealed class AsyncResult
+    {
+        /// <summary>Creates a result.</summary>
+        public AsyncResult(string id, AsyncResultStatus status, AnalyzeResult? result = null, ResultError? error = null)
+        {
+            Id = id;
+            Status = status;
+            Result = result;
+            Error = error;
+        }
+
+        /// <summary>The result's id.</summary>
+        public string Id { get; }
+
+        /// <summary>Pending, completed or failed.</summary>
+        public AsyncResultStatus Status { get; }
+
+        /// <summary>What analyze would have answered, when completed; otherwise null.</summary>
+        public AnalyzeResult? Result { get; }
+
+        /// <summary>Why it could not be scored, when failed; otherwise null.</summary>
+        public ResultError? Error { get; }
+
+        /// <inheritdoc />
+        public override string ToString() => $"AsyncResult {{ Id = {Id}, Status = {Status} }}";
+    }
+
+    /// <summary>What a webhook's delivery says happened: a result is ready, or the call could not be scored.</summary>
+    public sealed class WebhookEvent
+    {
+        /// <summary>Creates an event.</summary>
+        public WebhookEvent(string id, string type, string created, string environment, string resultId, AnalyzeResult? result = null, ResultError? error = null)
+        {
+            Id = id;
+            Type = type;
+            Created = created;
+            Environment = environment;
+            ResultId = resultId;
+            Result = result;
+            Error = error;
+        }
+
+        /// <summary>This delivery's id, the same on every retry: drop one you have already handled.</summary>
+        public string Id { get; }
+
+        /// <summary><c>analysis.completed</c> or <c>analysis.failed</c>; or a type newer than this client, as sent.</summary>
+        public string Type { get; }
+
+        /// <summary>When the result was ready, ISO 8601, as the API wrote it.</summary>
+        public string Created { get; }
+
+        /// <summary>The environment the call named.</summary>
+        public string Environment { get; }
+
+        /// <summary>The id the call was answered with (<see cref="Submission.Id"/>).</summary>
+        public string ResultId { get; }
+
+        /// <summary>The scores, on <c>analysis.completed</c>: what analyze would have answered. Otherwise null.</summary>
+        public AnalyzeResult? Result { get; }
+
+        /// <summary>Why, on <c>analysis.failed</c>. Otherwise null.</summary>
+        public ResultError? Error { get; }
+
+        /// <inheritdoc />
+        public override string ToString() => $"WebhookEvent {{ Id = {Id}, Type = {Type}, ResultId = {ResultId} }}";
+    }
 }

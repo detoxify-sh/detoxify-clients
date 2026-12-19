@@ -100,3 +100,61 @@ public struct Scores: Sendable, Hashable, Codable {
         case sexualExplicit = "sexual_explicit"
     }
 }
+
+/// What `DetoxifyClient.submit(_:environment:model:)` answers with: where the result will be.
+public struct Submission: Sendable, Hashable, Codable {
+    /// The result's id: what `getResult(_:)` takes, and what a webhook's delivery names.
+    public var id: String
+    /// Always `pending`: the text has been taken, not scored.
+    public var status: String
+    public var environment: String
+
+    public init(id: String, status: String, environment: String) {
+        self.id = id
+        self.status = status
+        self.environment = environment
+    }
+}
+
+/// The result of an asynchronous call, as `DetoxifyClient.getResult(_:)` finds it: not scored
+/// yet, scored, or failed.
+public enum AsyncResult: Sendable, Hashable {
+    /// Not scored yet.
+    case pending(id: String)
+    /// Scored: `result` is what `analyze` would have answered.
+    case completed(id: String, result: AnalyzeResult)
+    /// It could not be scored: one of the API's error codes, and its meaning.
+    case failed(id: String, code: String, message: String)
+
+    /// The result's id, whatever its state.
+    public var id: String {
+        switch self {
+        case .pending(let id), .completed(let id, _), .failed(let id, _, _): id
+        }
+    }
+}
+
+extension AsyncResult: Decodable {
+    /// As the API writes it: `id` and `status`, with `result` when completed and `error`
+    /// when failed. A completed one without a result, a failed one without an error and any
+    /// other status are not a result.
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let id = try container.decode(String.self, forKey: .id)
+        switch try container.decode(String.self, forKey: .status) {
+        case "pending":
+            self = .pending(id: id)
+        case "completed":
+            self = .completed(
+                id: id, result: try container.decode(AnalyzeResult.self, forKey: .result))
+        case "failed":
+            let error = try container.decode(FailureBody.self, forKey: .error)
+            self = .failed(id: id, code: error.code, message: error.message)
+        default:
+            throw DecodingError.dataCorruptedError(
+                forKey: .status, in: container, debugDescription: "Not a result's status.")
+        }
+    }
+
+    private enum CodingKeys: String, CodingKey { case id, status, result, error }
+}

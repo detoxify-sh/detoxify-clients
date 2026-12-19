@@ -144,6 +144,8 @@ private func ok(_: StubProtocol.Seen) -> (status: Int, headers: [String: String]
         #expect(DetoxifyError.kind(for: "payload_too_large") == .invalidRequest)
         #expect(DetoxifyError.kind(for: "key_not_allowed") == .permissionDenied)
         #expect(DetoxifyError.kind(for: "model_not_allowed") == .permissionDenied)
+        #expect(DetoxifyError.kind(for: "plan_required") == .permissionDenied)
+        #expect(DetoxifyError.kind(for: "not_found") == .other)
         #expect(DetoxifyError.kind(for: "anonymous_quota_exceeded") == .quotaExceeded)
         #expect(DetoxifyError.kind(for: "internal_error") == .serviceUnavailable)
         #expect(DetoxifyError.kind(for: "brand_new_code") == .other)

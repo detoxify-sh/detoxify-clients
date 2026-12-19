@@ -87,9 +87,29 @@ class TestConformance < Minitest::Test
     named = entry.fetch("call", {}).slice("model").transform_keys(&:to_sym)
     case entry["method"]
     when "createPublishableKey" then client.create_publishable_key(**params_of(entry))
+    when "submit" then client.submit(text_of(entry), environment: entry.fetch("environment"), **named)
+    when "submitLarge" then client.submit_large(text_of(entry), environment: entry.fetch("environment"), **named)
+    when "getResult" then client.get_result(entry.fetch("id"))
+    when "waitForResult" then client.wait_for_result(entry.fetch("id"), **wait_of(entry))
     when "analyzeSegments" then client.analyze_segments(text_of(entry), **named)
     else client.analyze(text_of(entry), **named)
     end
+  end
+
+  # How long a case's wait may take, when it says: the client's own default otherwise.
+  def wait_of(entry)
+    entry.key?("waitTimeoutMs") ? { timeout: entry["waitTimeoutMs"] / 1000.0 } : {}
+  end
+
+  def plain_submission(submission)
+    { "id" => submission.id, "status" => submission.status, "environment" => submission.environment }
+  end
+
+  def plain_async(found)
+    plain = { "id" => found.id, "status" => found.status }
+    plain["result"] = plain(found.result) if found.result
+    plain["error"] = { "code" => found.error.code, "message" => found.error.message } if found.error
+    plain
   end
 
   PARAMS = {
@@ -145,10 +165,19 @@ class TestConformance < Minitest::Test
     requests = JSON.parse(http("GET", "/_requests/#{entry['name']}").body)
     assert_equal expected["attempts"], requests.length unless expected["attempts"].nil?
     minting = entry["method"] == "createPublishableKey"
+    fetching = %w[getResult waitForResult].include?(entry["method"])
     requests.each do |request|
-      assert_equal "POST", request["method"]
-      assert_equal minting ? "/v1/publishable-keys" : "/v1/analyze", request["path"]
-      assert_match(%r{\Aapplication/json}, request["headers"]["content-type"])
+      if fetching
+        # A GET for the id as one segment of the path, with the key, and nothing in a body.
+        assert_equal "GET", request["method"]
+        assert_equal expected.fetch("request", {}).fetch("path") { "/v1/results/#{entry['id']}" }, request["path"]
+        assert_equal "", request["body"]
+        assert_nil request["headers"]["content-type"]
+      else
+        assert_equal "POST", request["method"]
+        assert_equal minting ? "/v1/publishable-keys" : "/v1/analyze", request["path"]
+        assert_match(%r{\Aapplication/json}, request["headers"]["content-type"])
+      end
       assert_match USER_AGENT, request["headers"]["user-agent"]
       # This client signs no device proofs, so it must never send one.
       assert_nil request["headers"]["dpop"]
@@ -156,7 +185,11 @@ class TestConformance < Minitest::Test
     if expected.key?("authorizations")
       assert_equal expected["authorizations"], requests.map { |request| request["headers"]["authorization"] }
     end
-    minting ? check_mint_bodies(expected, requests) : check_texts(entry, requests)
+    if minting
+      check_mint_bodies(expected, requests)
+    elsif !fetching
+      check_texts(entry, requests)
+    end
     return unless expected.fetch("request", {}).key?("authorization")
 
     want = expected["request"]["authorization"]
@@ -174,9 +207,14 @@ class TestConformance < Minitest::Test
     # The model in force: the call's, else the client's, else none, and then none is sent.
     model = entry.fetch("call", {})["model"] || entry.fetch("client")["model"]
     bodies = requests.map { |request| JSON.parse(request["body"]) }
+    submitting = %w[submit submitLarge].include?(entry["method"])
+    assert_equal expected["request"]["body"], bodies[0] if expected.fetch("request", {}).key?("body")
+    # An environment is sent by submit, the one the call named, and by nothing else.
+    assert_equal requests.map { submitting ? entry["environment"] : nil }, bodies.map { |body| body["environment"] }
+    keys = ["text", *("model" if model), *("environment" if submitting)].sort
     assert_equal expected.fetch("models") { requests.map { model } }, bodies.map { |body| body["model"] }
     sent = bodies.map do |body|
-      assert_equal model ? %w[model text] : ["text"], body.keys.sort
+      assert_equal keys, body.keys.sort
       # Compared with ==, not assert_equal, whose message would print both long texts.
       assert body["text"] == text, "a request's text is not the case's" unless expected.key?("segments")
       body["text"]
@@ -209,6 +247,15 @@ class TestConformance < Minitest::Test
       elsif expected.key?("publishableKey")
         assert_kind_of DetoxifySh::PublishableKey, outcome
         assert_equal expected["publishableKey"], plain_key(outcome)
+      elsif expected.key?("submission")
+        assert_kind_of DetoxifySh::Submission, outcome
+        assert_equal expected["submission"], plain_submission(outcome)
+      elsif expected.key?("submissions")
+        assert_kind_of Array, outcome
+        assert_equal expected["submissions"], outcome.map { |submission| plain_submission(submission) }
+      elsif expected.key?("asyncResult")
+        assert_kind_of DetoxifySh::AsyncResult, outcome
+        assert_equal expected["asyncResult"], plain_async(outcome)
       elsif expected.key?("result")
         assert_kind_of DetoxifySh::AnalyzeResult, outcome
         assert_equal expected["result"], plain(outcome)

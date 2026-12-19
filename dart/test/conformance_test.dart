@@ -92,6 +92,10 @@ void main() {
         var keyFetches = 0;
         final deviceKey = options['deviceKey'] == true ? newDeviceKey() : null;
         final params = (entry['params'] as Map<String, Object?>?) ?? const {};
+        // For submit and submitLarge; for getResult and waitForResult.
+        final environment = entry['environment'] as String?;
+        final resultId = entry['id'] as String?;
+        final waitTimeoutMs = entry['waitTimeoutMs'] as int?;
         final baseUrl = entry['connect'] == 'refused'
             ? 'http://127.0.0.1:${await _closedPort()}'
             : '$server/case/$name';
@@ -155,6 +159,24 @@ void main() {
                     in await client.analyzeSegments(text, model: callModel))
                   result.toJson()
               ];
+            case 'submit':
+              outcome = (await client.submit(text,
+                      environment: environment!, model: callModel))
+                  .toJson();
+            case 'submitLarge':
+              outcome = [
+                for (final submission in await client.submitLarge(text,
+                    environment: environment!, model: callModel))
+                  submission.toJson()
+              ];
+            case 'getResult':
+              outcome = (await client.getResult(resultId!)).toJson();
+            case 'waitForResult':
+              outcome = (await (waitTimeoutMs == null
+                      ? client.waitForResult(resultId!)
+                      : client.waitForResult(resultId!,
+                          timeout: Duration(milliseconds: waitTimeoutMs))))
+                  .toJson();
             default:
               outcome = (await client.analyze(text, model: callModel)).toJson();
           }
@@ -172,6 +194,9 @@ void main() {
               outcome,
               equals(expected['results'] ??
                   expected['publishableKey'] ??
+                  expected['submission'] ??
+                  expected['submissions'] ??
+                  expected['asyncResult'] ??
                   expected['result']));
         } else {
           expect(outcome, isA<DetoxifyException>(),
@@ -261,6 +286,31 @@ void main() {
             for (final proof in proofs) (proof as Map<String, Object?>)['jti']
           }, hasLength(deviceProofs));
         }
+        if (entry['method'] == 'getResult' ||
+            entry['method'] == 'waitForResult') {
+          // A GET for the id as one segment of the path, with the key, and nothing in a body.
+          expect(
+              [
+                for (final (index, recorded) in requests.indexed)
+                  {
+                    'method': recorded['method'],
+                    'path': recorded['path'],
+                    'body': recorded['body'],
+                    'userAgent':
+                        userAgent.hasMatch('${headersOf[index]['user-agent']}'),
+                  }
+              ],
+              equals([
+                for (final _ in requests)
+                  {
+                    'method': 'GET',
+                    'path': request?['path'] ?? '/v1/results/$resultId',
+                    'body': '',
+                    'userAgent': true,
+                  }
+              ]));
+          return;
+        }
         final sent = [
           for (final recorded in requests)
             jsonDecode(recorded['body'] as String) as Map<String, Object?>
@@ -287,6 +337,11 @@ void main() {
           }
           return;
         }
+        final submitting =
+            entry['method'] == 'submit' || entry['method'] == 'submitLarge';
+        if (request != null && request.containsKey('body') && sent.isNotEmpty) {
+          expect(sent.first, equals(request['body']));
+        }
         // With segments listed, each request carries one of them, checked below; otherwise
         // every request carries the case's text.
         final segments = (expected['segments'] as List<Object?>?)?.cast<int>();
@@ -311,6 +366,9 @@ void main() {
                 'body': {
                   'text': segments == null ? text : sent[index]['text'],
                   if (model != null) 'model': model,
+                  // An environment is sent by submit, the one the call named, and by
+                  // nothing else.
+                  if (submitting) 'environment': environment,
                 },
               }));
         }

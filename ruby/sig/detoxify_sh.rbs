@@ -42,6 +42,59 @@ module DetoxifySh
     attr_reader label: String?
   end
 
+  class Submission
+    attr_reader id: String
+    attr_reader status: String
+    attr_reader environment: String
+    def initialize: (id: String, status: String, environment: String) -> void
+  end
+
+  class Failure
+    attr_reader code: String
+    attr_reader message: String
+    def initialize: (code: String, message: String) -> void
+  end
+
+  class AsyncResult
+    attr_reader id: String
+    attr_reader status: String
+    attr_reader result: AnalyzeResult?
+    attr_reader error: Failure?
+    def initialize: (id: String, status: String, ?result: AnalyzeResult?, ?error: Failure?) -> void
+    def pending?: () -> bool
+    def completed?: () -> bool
+    def failed?: () -> bool
+    def to_h: () -> Hash[Symbol, untyped]
+            | [K, V] () { (Symbol, untyped) -> [K, V] } -> Hash[K, V]
+  end
+
+  DEFAULT_WAIT_TIMEOUT: Integer
+
+  class WebhookEvent
+    attr_reader id: String
+    attr_reader type: String
+    attr_reader created: String
+    attr_reader environment: String
+    attr_reader result_id: String
+    attr_reader result: AnalyzeResult?
+    attr_reader error: Failure?
+    def initialize: (id: String, type: String, created: String, environment: String, result_id: String, ?result: AnalyzeResult?, ?error: Failure?) -> void
+    def to_h: () -> Hash[Symbol, untyped]
+            | [K, V] () { (Symbol, untyped) -> [K, V] } -> Hash[K, V]
+  end
+
+  DEFAULT_WEBHOOK_TOLERANCE: Integer
+
+  # The headers of a request, other than in a Hash: anything that answers `[]` with a
+  # header by its name.
+  interface _WebhookHeaders
+    def []: (String name) -> untyped
+  end
+
+  def self.result_id: (String text, ?String? model) -> String
+  def self.verify_webhook: (String secret, Hash[untyped, untyped] | _WebhookHeaders headers, String body, ?tolerance: Numeric, ?now: Numeric?) -> WebhookEvent
+  def self.read_failure: (untyped data) -> Failure?
+
   class DetoxifyError < StandardError
     attr_reader code: String?
     attr_reader status: Integer?
@@ -164,5 +217,9 @@ module DetoxifySh
     def create_publishable_key: (?expires_in: Integer?, ?allowed_origins: Array[String]?, ?device_key: String?, ?max_units: Integer?, ?label: String?) -> PublishableKey
     def analyze: (String text, ?model: String?) -> AnalyzeResult
     def analyze_segments: (String text, ?model: String?) -> Array[AnalyzeResult]
+    def submit: (String text, environment: String, ?model: String?) -> Submission
+    def submit_large: (String text, environment: String, ?model: String?) -> Array[Submission]
+    def get_result: (String id) -> AsyncResult
+    def wait_for_result: (String id, ?timeout: Numeric) -> AsyncResult
   end
 end

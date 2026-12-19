@@ -109,6 +109,7 @@ final class StubProtocol: URLProtocol, @unchecked Sendable {
         var headers: [String: String]
         var body: Data
         var timeoutInterval: TimeInterval = 0
+        var method: String = ""
     }
 
     typealias Handler =
@@ -134,7 +135,7 @@ final class StubProtocol: URLProtocol, @unchecked Sendable {
         let url = request.url!
         let request = Seen(
             url: url, headers: request.allHTTPHeaderFields ?? [:], body: Self.body(of: request),
-            timeoutInterval: request.timeoutInterval)
+            timeoutInterval: request.timeoutInterval, method: request.httpMethod ?? "")
         let host = url.host ?? ""
         Self.seen.withValue { $0[host, default: []].append(request) }
         do {

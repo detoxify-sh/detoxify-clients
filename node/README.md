@@ -178,6 +178,92 @@ Each segment is a request of its own: it is charged, retried and cached as one. 
 fails, its error is thrown and the rest are not sent. With `splitLongTexts: false` a long text is
 sent whole and the API refuses it with an `InvalidRequestError`.
 
+## Asynchronous calls and webhooks
+
+`analyze` waits for the scores. `submit` does not: it hands the text over and returns at once
+with the id its result will have. When the text has been scored, every webhook you gave that
+environment in the console is sent the result. Asynchronous calls need a paid plan and your API
+key (server mode), and cost what the same `analyze` costs, once scored.
+
+```js
+const { id } = await detoxify.submit("You are a wonderful person", {
+  environment: "production",
+});
+```
+
+`environment` is one of your account's environments; `model` can be named too. Nothing is read
+from or kept in the cache. `submit` sends the text whole, so one longer than the model takes is
+refused by the API. For those, `submitLarge` cuts the text as `analyze` does and returns a list,
+one submission for each segment, each with its own id and its own delivery. If a segment is
+refused its error is thrown and the rest are not sent; the ones already taken stay taken.
+
+### Fetching a result
+
+```js
+const result = await detoxify.getResult(id);
+
+if (result.status === "completed") console.log(result.result.scores.toxicity);
+else if (result.status === "failed") console.log(result.error.code);
+// Otherwise it is "pending": not scored yet.
+```
+
+A result is kept for three days after your last call for it. After that, or for an id that is
+not yours, `getResult` throws a `DetoxifyError` whose `code` is `not_found`. Fetching is free.
+
+With no webhook to receive it (a script, a test), wait for it:
+
+```js
+const result = await detoxify.waitForResult(id, { timeoutMs: 30_000 });
+```
+
+It asks at once, then after half a second, doubling to five seconds between asks, and returns
+the result once it is `completed` or `failed`. If the waits would pass `timeoutMs` (60 seconds
+unless you say) it throws a `DetoxifyError` whose `code` is `wait_timeout`; the result may
+still come.
+
+### Receiving a webhook
+
+Each delivery is signed with the webhook's secret (`whsec_…`, shown once in the console when
+you add the webhook). `verifyWebhook` checks the signature and the delivery's age, and returns
+what it says. Give it the body exactly as it arrived, before any JSON parsing:
+
+```js
+import { DetoxifyError, verifyWebhook } from "detoxify-sh";
+
+app.post("/webhooks/detoxify", express.raw({ type: "application/json" }), async (req, res) => {
+  let event;
+
+  try {
+    event = await verifyWebhook(process.env.DETOXIFY_WEBHOOK_SECRET, req.headers, req.body);
+  } catch (error) {
+    if (error instanceof DetoxifyError && error.code === "invalid_webhook") {
+      return res.sendStatus(400);
+    }
+    throw error;
+  }
+
+  res.sendStatus(204); // Answer within 10 seconds; do the work afterwards.
+
+  if (event.type === "analysis.completed") {
+    console.log(event.resultId, event.result.scores.toxicity);
+  } else if (event.type === "analysis.failed") {
+    console.log(event.resultId, event.error.code);
+  }
+});
+```
+
+`event.id` is the same on every retry of a delivery, so drop one you have already handled.
+`event.resultId` is the id `submit` answered with. It never carries the text. To find the text
+without keeping the ids you were given, compute the id from the text:
+
+```js
+import { resultId } from "detoxify-sh";
+
+const id = await resultId(text); // or resultId(text, "unbiased")
+```
+
+`resultId` and `verifyWebhook` need no client and no key, and work wherever there is Web Crypto.
+
 ## Errors
 
 Everything the client throws is a `DetoxifyError`, with:
@@ -191,16 +277,16 @@ Everything the client throws is a `DetoxifyError`, with:
 
 Catch a subclass to handle one kind of problem:
 
-| Class                     | When                                                                         |
-| ------------------------- | ---------------------------------------------------------------------------- |
-| `InvalidRequestError`     | The text is empty or too long (`invalid_request`, `payload_too_large`).      |
-| `AuthenticationError`     | The key was not accepted, or a publishable key has expired.                  |
-| `PermissionDeniedError`   | A publishable key used where it is not locked to, or a model the plan lacks. |
-| `QuotaExceededError`      | The month, the anonymous day or a publishable key's units are used up.       |
-| `AccountSuspendedError`   | Unpaid usage must be paid first. See `helpUrl`.                              |
-| `RateLimitError`          | Too many requests in a short time.                                           |
-| `ServiceUnavailableError` | The service could not answer right now.                                      |
-| `NetworkError`            | The API could not be reached, or did not answer in time.                     |
+| Class                     | When                                                                                                                                        |
+| ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| `InvalidRequestError`     | The text is empty or too long (`invalid_request`, `payload_too_large`).                                                                     |
+| `AuthenticationError`     | The key was not accepted, or a publishable key has expired.                                                                                 |
+| `PermissionDeniedError`   | A publishable key used where it is not locked to, or a model or an asynchronous call the plan lacks (`model_not_allowed`, `plan_required`). |
+| `QuotaExceededError`      | The month, the anonymous day or a publishable key's units are used up.                                                                      |
+| `AccountSuspendedError`   | Unpaid usage must be paid first. See `helpUrl`.                                                                                             |
+| `RateLimitError`          | Too many requests in a short time.                                                                                                          |
+| `ServiceUnavailableError` | The service could not answer right now.                                                                                                     |
+| `NetworkError`            | The API could not be reached, or did not answer in time.                                                                                    |
 
 ```js
 import { QuotaExceededError } from "detoxify-sh";

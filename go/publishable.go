@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"net/http"
 	"strings"
 	"time"
 )
@@ -140,7 +141,9 @@ func (c *Client) CreatePublishableKey(
 	if err != nil {
 		return nil, err
 	}
-	return call(ctx, c, "/v1/publishable-keys", body, readPublishableKey)
+	return call(ctx, c,
+		apiRequest{method: http.MethodPost, path: "/v1/publishable-keys", body: body, ok: http.StatusOK},
+		readPublishableKey)
 }
 
 // readPublishableKey decodes a mint's 200, or returns nil if it lacks any field the contract

@@ -37,7 +37,19 @@ interface Case {
     model?: string;
   };
   call?: { model?: string };
-  method?: "analyze" | "analyzeSegments" | "createPublishableKey";
+  method?:
+    | "analyze"
+    | "analyzeSegments"
+    | "createPublishableKey"
+    | "submit"
+    | "submitLarge"
+    | "getResult"
+    | "waitForResult";
+  /** For submit and submitLarge. */
+  environment?: string;
+  /** For getResult and waitForResult. */
+  id?: string;
+  waitTimeoutMs?: number;
   params?: detoxify.CreatePublishableKeyOptions;
   text?: string;
   repeat?: { unit: string; times: number }[];
@@ -45,6 +57,9 @@ interface Case {
     result?: unknown;
     results?: unknown[];
     publishableKey?: unknown;
+    submission?: unknown;
+    submissions?: unknown[];
+    asyncResult?: unknown;
     keyFetches?: number;
     authorizations?: string[];
     deviceProofs?: number;
@@ -53,7 +68,12 @@ interface Case {
     error?: Expected;
     attempts: number | null;
     delays?: (number | "backoff")[];
-    request?: { authorization?: string | null; body?: unknown };
+    request?: {
+      authorization?: string | null;
+      body?: unknown;
+      method?: string;
+      path?: string;
+    };
   };
 }
 
@@ -138,11 +158,22 @@ describe("conformance", () => {
         },
       });
 
-      return entry.method === "createPublishableKey"
-        ? client.createPublishableKey(entry.params)
-        : entry.method === "analyzeSegments"
-          ? client.analyzeSegments(text, entry.call)
-          : client.analyze(text, entry.call);
+      switch (entry.method) {
+        case "createPublishableKey":
+          return client.createPublishableKey(entry.params);
+        case "analyzeSegments":
+          return client.analyzeSegments(text, entry.call);
+        case "submit":
+          return client.submit(text, { ...entry.call, environment: entry.environment! });
+        case "submitLarge":
+          return client.submitLarge(text, { ...entry.call, environment: entry.environment! });
+        case "getResult":
+          return client.getResult(entry.id!);
+        case "waitForResult":
+          return client.waitForResult(entry.id!, { timeoutMs: entry.waitTimeoutMs });
+        default:
+          return client.analyze(text, entry.call);
+      }
     })().then(
       (result) => ({ result }),
       (error: unknown) => ({ error }),
@@ -182,7 +213,13 @@ describe("conformance", () => {
       expectedError
         ? { error: { ...expectedError, isA: true, leaksKey: false } }
         : {
-            result: entry.expect.results ?? entry.expect.publishableKey ?? entry.expect.result,
+            result:
+              entry.expect.results ??
+              entry.expect.publishableKey ??
+              entry.expect.submission ??
+              entry.expect.submissions ??
+              entry.expect.asyncResult ??
+              entry.expect.result,
           },
     );
 
@@ -257,8 +294,40 @@ describe("conformance", () => {
       return;
     }
 
+    if (entry.method === "getResult" || entry.method === "waitForResult") {
+      // A GET for the id as one segment of the path, with the key, and nothing in a body.
+      expect(
+        requests.map((request) => ({
+          body: request.body,
+          method: request.method,
+          path: request.path,
+          userAgent: new RegExp(userAgent).test(request.headers["user-agent"] ?? ""),
+        })),
+      ).toEqual(
+        requests.map(() => ({
+          body: "",
+          method: "GET",
+          path: entry.expect.request?.path ?? `/v1/results/${entry.id}`,
+          userAgent: true,
+        })),
+      );
+
+      return;
+    }
+
+    const submitting = entry.method === "submit" || entry.method === "submitLarge";
     const bodies = requests.map(
-      (request) => JSON.parse(request.body) as { text: string; model?: string },
+      (request) =>
+        JSON.parse(request.body) as { text: string; model?: string; environment?: string },
+    );
+
+    if (entry.expect.request?.body !== undefined) {
+      expect(bodies[0]).toEqual(entry.expect.request.body);
+    }
+
+    // An environment is sent by submit, the one the call named, and by nothing else.
+    expect(bodies.map((body) => body.environment)).toEqual(
+      requests.map(() => (submitting ? entry.environment : undefined)),
     );
     const sent = bodies.map((body) => body.text);
     // The model in force: the call's, else the client's, else none, and then none is sent.
@@ -281,7 +350,11 @@ describe("conformance", () => {
         path: "/v1/analyze",
         json: true,
         userAgent: true,
-        keys: model === undefined ? ["text"] : ["text", "model"],
+        keys: [
+          "text",
+          ...(model === undefined ? [] : ["model"]),
+          ...(submitting ? ["environment"] : []),
+        ],
       })),
     );
 

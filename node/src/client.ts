@@ -162,7 +162,57 @@ export interface AnalyzeOptions {
   signal?: AbortSignal;
 }
 
+/** How `submit` and `submitLarge` are told where a result goes. */
+export interface SubmitOptions extends AnalyzeOptions {
+  /**
+   * One of your account's environments (`production`, say): the webhooks you gave that
+   * environment in the console are the ones sent the result.
+   */
+  environment: string;
+}
+
+/** What `submit` answers with: where the result will be. */
+export interface Submission {
+  /** The result's id: what `getResult` takes, and what a webhook's delivery names. */
+  id: string;
+  /** Always `pending`: the text has been taken, not scored. */
+  status: string;
+  environment: string;
+}
+
+/**
+ * The result of an asynchronous call, as `getResult` finds it: not scored yet, scored, or
+ * failed. Tell them apart by `status`.
+ */
+export type AsyncResult =
+  | { id: string; status: "pending" }
+  | {
+      id: string;
+      status: "completed";
+      /** What `analyze` would have answered. */
+      result: AnalyzeResult;
+    }
+  | {
+      id: string;
+      status: "failed";
+      /** Why it could not be scored: one of the API's error codes, and its meaning. */
+      error: { code: string; message: string };
+    };
+
+export interface WaitOptions {
+  /** How long the waits between asks may add up to, in milliseconds. Default 60000. */
+  timeoutMs?: number;
+  /** Cancels the wait. */
+  signal?: AbortSignal;
+}
+
 export const DEFAULT_BASE_URL = "https://api.detoxify.sh";
+/** How long `waitForResult` waits for a result unless told otherwise. */
+export const DEFAULT_WAIT_TIMEOUT_MS = 60_000;
+
+/** The waits between `waitForResult`'s asks: half a second, doubling, never over five. */
+const FIRST_WAIT_SECONDS = 0.5;
+const LONGEST_WAIT_SECONDS = 5;
 
 const API_KEY_PREFIX = "dtx_";
 const PUBLISHABLE_KEY_PREFIX = "dtxp_";
@@ -337,11 +387,154 @@ export class Detoxify {
     if (options.label !== undefined) body.label = options.label;
 
     return this.#call(
-      "/v1/publishable-keys",
-      JSON.stringify(body),
+      { body: JSON.stringify(body), method: "POST", ok: 200, path: "/v1/publishable-keys" },
       readPublishableKey,
       callOptions,
     );
+  }
+
+  /**
+   * Server mode. Hands a text over to be scored later, and returns at once with the id its
+   * result will have. When it is scored, the webhooks of `environment` are each sent the
+   * result (check a delivery with `verifyWebhook`); `getResult` and `waitForResult` fetch
+   * it by the id. Needs a paid plan. Costs what `analyze` costs, once it is scored.
+   *
+   * The text is sent whole: one longer than the model takes is refused by the API
+   * (`InvalidRequestError`). Use `submitLarge` for those. Nothing is read from or kept in
+   * the cache.
+   */
+  async submit(text: string, options: SubmitOptions): Promise<Submission> {
+    const { environment, model } = this.#submitting(text, options);
+
+    return this.#submitOne(text, environment, model, options);
+  }
+
+  /**
+   * `submit` for a text of any length: a text longer than the model takes is sent in
+   * segments, cut as `analyze` cuts it, and each segment is a submission of its own, with
+   * its own id and its own delivery. One submission per segment, in order; always a list.
+   *
+   * Segments are sent one after another. The first error is thrown and nothing more is
+   * sent, but the segments already taken stay taken: they are scored, charged and
+   * delivered.
+   */
+  async submitLarge(text: string, options: SubmitOptions): Promise<Submission[]> {
+    const { environment, model } = this.#submitting(text, options);
+    const submissions: Submission[] = [];
+
+    for (const segment of segmentsOf(text, maxTextLengthOf(model))) {
+      submissions.push(await this.#submitOne(segment, environment, model, options));
+    }
+
+    return submissions;
+  }
+
+  /**
+   * Server mode. The result of an asynchronous call, by the id `submit` answered with:
+   * `pending`, `completed` with the scores, or `failed` with why. A failed result is
+   * returned, not thrown. An id that is not yours, or is no longer kept (three days after
+   * your last call for it), throws a `DetoxifyError` of code `not_found`. Free.
+   */
+  async getResult(id: string, options: AnalyzeOptions = {}): Promise<AsyncResult> {
+    this.#serverOnly("fetch a result");
+
+    if (typeof id !== "string" || id === "") {
+      throw new TypeError("getResult() takes the result's id, as a string.");
+    }
+
+    return this.#call(
+      { method: "GET", ok: 200, path: `/v1/results/${pathSegment(id)}` },
+      readAsyncResult,
+      options,
+    );
+  }
+
+  /**
+   * Server mode. Asks for a result until it is no longer pending, and returns it:
+   * `completed` or `failed`. It asks at once, then after half a second, then after twice
+   * as long each time up to five seconds. If the waits would add up to more than
+   * `timeoutMs`, it throws a `DetoxifyError` of code `wait_timeout`: the result may still
+   * come, so ask again later or rely on your webhook.
+   */
+  async waitForResult(
+    id: string,
+    options: WaitOptions = {},
+  ): Promise<Exclude<AsyncResult, { status: "pending" }>> {
+    const limit = (options.timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS) / 1000;
+    let waited = 0;
+
+    for (let wait = FIRST_WAIT_SECONDS; ; wait = Math.min(wait * 2, LONGEST_WAIT_SECONDS)) {
+      const result = await this.getResult(id, options);
+
+      if (result.status !== "pending") return result;
+
+      if (waited + wait > limit) {
+        throw new DetoxifyError(
+          `The result was still pending after ${waited} seconds of waiting.`,
+          { code: "wait_timeout", status: null },
+        );
+      }
+
+      options.signal?.throwIfAborted();
+      await this.#sleep(wait * 1000);
+      options.signal?.throwIfAborted();
+      waited += wait;
+    }
+  }
+
+  /** What `submit` and `submitLarge` check before sending anything. */
+  #submitting(
+    text: string,
+    options: SubmitOptions,
+  ): { environment: string; model: string | undefined } {
+    this.#serverOnly("make an asynchronous call");
+
+    if (typeof text !== "string") {
+      throw new TypeError("submit() takes the text to analyze, as a string.");
+    }
+
+    const environment = (options as SubmitOptions | undefined)?.environment;
+
+    if (typeof environment !== "string" || environment === "") {
+      throw new TypeError(
+        'submit() takes the environment whose webhooks get the result: { environment: "production" }.',
+      );
+    }
+
+    return { environment, model: checkedModel(options.model) ?? this.model };
+  }
+
+  #submitOne(
+    text: string,
+    environment: string,
+    model: string | undefined,
+    options: AnalyzeOptions,
+  ): Promise<Submission> {
+    return this.#call(
+      {
+        body: JSON.stringify(
+          model === undefined ? { text, environment } : { text, model, environment },
+        ),
+        method: "POST",
+        // Taken, to be answered later. Scores at once (a 200) are not what was asked for.
+        ok: 202,
+        path: "/v1/analyze",
+      },
+      readSubmission,
+      options,
+    );
+  }
+
+  /**
+   * Asynchronous calls and their results are a server's: the API refuses a publishable
+   * key for them, so a client in client mode says so before sending anything.
+   */
+  #serverOnly(what: string): void {
+    if (this.mode !== "server") {
+      throw configurationError(
+        `A client in client mode cannot ${what}: do it on your server, with your API key.`,
+      );
+    }
   }
 
   /**
@@ -405,9 +598,13 @@ export class Detoxify {
     if (cached) return copyOf(cached);
 
     const result = await this.#call(
-      "/v1/analyze",
-      // No model named is no `model` sent: the request it always was.
-      JSON.stringify(model === undefined ? { text } : { text, model }),
+      {
+        // No model named is no `model` sent: the request it always was.
+        body: JSON.stringify(model === undefined ? { text } : { text, model }),
+        method: "POST",
+        ok: 200,
+        path: "/v1/analyze",
+      },
       readResult,
       options,
     );
@@ -456,8 +653,7 @@ export class Detoxify {
 
   /** One call to the API: its attempts, the waits between them, and one change of key. */
   async #call<T>(
-    path: string,
-    body: string,
+    request: ApiRequest,
     read: (json: unknown) => T | null,
     options: AnalyzeOptions,
   ): Promise<T> {
@@ -465,7 +661,7 @@ export class Detoxify {
 
     for (let retry = 0; ;) {
       const credential = await this.#credential();
-      const outcome = await this.#attempt(path, body, read, credential, options.signal);
+      const outcome = await this.#attempt(request, read, credential, options.signal);
 
       if ("result" in outcome) return outcome.result;
 
@@ -533,16 +729,15 @@ export class Detoxify {
   }
 
   async #attempt<T>(
-    path: string,
-    body: string,
+    request: ApiRequest,
     read: (json: unknown) => T | null,
     credential: string | null,
     signal: AbortSignal | undefined,
   ): Promise<{ result: T } | { error: DetoxifyError; retry: boolean }> {
     signal?.throwIfAborted();
-    const url = `${this.baseUrl}${path}`;
+    const url = `${this.baseUrl}${request.path}`;
     // Signed before the timer starts: it is ours to do, not the API's to answer.
-    const headers = await this.#headers(url, credential);
+    const headers = await this.#headers(url, credential, request);
     const controller = new AbortController();
     const onAbort = () => controller.abort(signal?.reason);
     let timedOut = false;
@@ -559,9 +754,9 @@ export class Detoxify {
 
     try {
       const response = await this.#fetch(url, {
-        method: "POST",
+        method: request.method,
         headers,
-        body,
+        ...(request.body === undefined ? {} : { body: request.body }),
         signal: controller.signal,
       });
 
@@ -588,7 +783,9 @@ export class Detoxify {
 
     const json = parseJson(text);
 
-    if (status === 200) {
+    // The one status that is this call's answer. Any other 2xx is not: scores in answer to
+    // `submit`, or a 202 in answer to `analyze`, falls through to "unexpected" below.
+    if (status === request.ok) {
       const result = read(json);
 
       return result ? { result } : { error: unexpected(status, retryAfter), retry: false };
@@ -612,12 +809,16 @@ export class Detoxify {
     };
   }
 
-  async #headers(url: string, credential: string | null): Promise<Record<string, string>> {
+  async #headers(
+    url: string,
+    credential: string | null,
+    request: ApiRequest,
+  ): Promise<Record<string, string>> {
     const runtime = (globalThis as { process?: { version?: string } }).process?.version;
 
     return {
       accept: "application/json",
-      "content-type": "application/json",
+      ...(request.body === undefined ? {} : { "content-type": "application/json" }),
       // Not from a web page: a browser sends its own, and asking to set it would add a
       // header the API's cross-origin rules have no need to allow.
       ...(inBrowser()
@@ -629,7 +830,7 @@ export class Detoxify {
       ...(credential && this.#deviceKey
         ? {
             dpop: await deviceProof(this.#deviceKey, {
-              method: "POST",
+              method: request.method,
               publishableKey: credential,
               url,
             }),
@@ -637,6 +838,58 @@ export class Detoxify {
         : {}),
     };
   }
+}
+
+/** One request to the API: what is sent, and the status that is its answer. */
+interface ApiRequest {
+  method: "GET" | "POST";
+  path: string;
+  body?: string;
+  ok: 200 | 202;
+}
+
+/**
+ * An id as one segment of a path, whatever it holds: every byte but letters, digits and
+ * `-._~` percent-encoded, so no id can name another path.
+ */
+const pathSegment = (id: string) =>
+  encodeURIComponent(id).replace(
+    /[!'()*]/g,
+    (character) => `%${character.charCodeAt(0).toString(16).toUpperCase()}`,
+  );
+
+function readSubmission(json: unknown): Submission | null {
+  if (
+    !isObject(json) ||
+    typeof json.id !== "string" ||
+    typeof json.status !== "string" ||
+    typeof json.environment !== "string"
+  ) {
+    return null;
+  }
+
+  return { environment: json.environment, id: json.id, status: json.status };
+}
+
+function readAsyncResult(json: unknown): AsyncResult | null {
+  if (!isObject(json) || typeof json.id !== "string") return null;
+
+  if (json.status === "pending") return { id: json.id, status: "pending" };
+
+  if (json.status === "completed") {
+    const result = readResult(json.result);
+
+    return result ? { id: json.id, result, status: "completed" } : null;
+  }
+
+  const error = json.error;
+
+  return json.status === "failed" &&
+    isObject(error) &&
+    typeof error.code === "string" &&
+    typeof error.message === "string"
+    ? { error: { code: error.code, message: error.message }, id: json.id, status: "failed" }
+    : null;
 }
 
 /** A model's name as given, or undefined for none; anything else is a mistake in the setup. */

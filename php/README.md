@@ -176,12 +176,118 @@ Each segment is a request of its own: it is charged, retried and cached as one. 
 fails, its exception is thrown and the rest are not sent. With `splitLongTexts: false` a long text
 is sent whole and the API refuses it with an `InvalidRequestException`.
 
+## Asynchronous calls and webhooks
+
+`analyze` waits for the scores. `submit` does not: it hands the text over and returns at once
+with the id its result will have. When the text has been scored, every webhook you gave that
+environment in the console is sent the result. Asynchronous calls need a paid plan and your API
+key (server mode), and cost what the same `analyze` costs, once scored.
+
+```php
+$submission = $detoxify->submit('You are a wonderful person', 'production');
+$submission->id; // the result's id
+```
+
+The second argument is one of your account's environments; `model:` can be named too. Nothing
+is read from or kept in the cache. `submit` sends the text whole, so one longer than the model
+takes is refused by the API. For those, `submitLarge` cuts the text as `analyze` does and
+returns a list, one `Submission` for each segment, each with its own id and its own delivery. If
+a segment is refused its exception is thrown and the rest are not sent; the ones already taken
+stay taken.
+
+### Fetching a result
+
+```php
+use DetoxifySh\AsyncResult;
+
+$result = $detoxify->getResult($submission->id);
+
+if ($result->status === AsyncResult::COMPLETED) {
+    echo $result->result->scores->toxicity, "\n";
+} elseif ($result->status === AsyncResult::FAILED) {
+    echo $result->error->code, "\n";
+}
+// Otherwise it is AsyncResult::PENDING: not scored yet.
+```
+
+`$result` is null unless the status is `completed`, and `$error` is null unless it is `failed`.
+A failed result is returned, not thrown. A result is kept for three days after your last call
+for it. After that, or for an id that is not yours, `getResult` throws a `DetoxifyException`
+whose `$errorCode` is `not_found`. Fetching is free.
+
+With no webhook to receive it (a script, a test), wait for it:
+
+```php
+$result = $detoxify->waitForResult($submission->id, timeout: 30.0); // seconds
+```
+
+It asks at once, then after half a second, doubling to five seconds between asks, and returns
+the result once it is `completed` or `failed`. If the waits would pass `timeout` (60 seconds
+unless you say) it throws a `DetoxifyException` whose `$errorCode` is `wait_timeout`; the
+result may still come.
+
+### Receiving a webhook
+
+Each delivery is signed with the webhook's secret (`whsec_…`, shown once in the console when
+you add the webhook). `Webhooks::verifyWebhook` checks the signature and the delivery's age, and
+returns what it says. Give it the body exactly as it arrived, before any JSON parsing. In
+Laravel:
+
+```php
+use DetoxifySh\Exception\DetoxifyException;
+use DetoxifySh\Webhooks;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Route;
+
+Route::post('/webhooks/detoxify', function (Request $request) {
+    try {
+        $event = Webhooks::verifyWebhook(
+            config('services.detoxify.webhook_secret'),
+            $request->headers->all(),
+            $request->getContent(), // the raw body
+        );
+    } catch (DetoxifyException $e) {
+        if ($e->errorCode === 'invalid_webhook') {
+            return response()->noContent(400);
+        }
+        throw $e;
+    }
+
+    // Answer within 10 seconds; do the work afterwards.
+    dispatch(function () use ($event) {
+        if ($event->type === 'analysis.completed') {
+            logger()->info("{$event->resultId} {$event->result->scores->toxicity}");
+        } elseif ($event->type === 'analysis.failed') {
+            logger()->info("{$event->resultId} {$event->error->code}");
+        }
+    })->afterResponse();
+
+    return response()->noContent(); // 204
+});
+```
+
+Without a framework, the headers are `getallheaders()` and the body is
+`file_get_contents('php://input')`. `$headers` takes names in any case, each with a string or a
+list of strings, so PSR-7's `getHeaders()` works too. `tolerance:` sets how old a delivery may
+be, in seconds (300 unless you say).
+
+`$event->id` is the same on every retry of a delivery, so drop one you have already handled.
+`$event->resultId` is the id `submit` answered with. It never carries the text. To find the text
+without keeping the ids you were given, compute the id from the text:
+
+```php
+$id = Webhooks::resultId($text); // or Webhooks::resultId($text, 'unbiased')
+```
+
+`Webhooks::resultId` and `Webhooks::verifyWebhook` are static: they need no client and no key.
+
 ## Errors
 
 Everything the client throws is a `DetoxifySh\Exception\DetoxifyException`, with:
 
 - `$errorCode`: the API's stable error code (`getCode()` is PHP's own, always 0), or
-  `invalid_configuration` for a client set up in a way it refuses;
+  `invalid_configuration` for a client set up in a way it refuses, `invalid_webhook` for a
+  delivery that is not genuine, `wait_timeout` for a result that did not come in time;
 - `$status`: the HTTP status, or null when nothing was sent or nothing came back;
 - `getMessage()`: for people, and it may change;
 - `$details`: per-field problems, on `invalid_request`;
@@ -192,16 +298,16 @@ Text that is not valid UTF-8 throws `InvalidArgumentException` before any call.
 
 Catch a subclass, in `DetoxifySh\Exception`, to handle one kind of problem:
 
-| Class                         | When                                                                         |
-| ----------------------------- | ---------------------------------------------------------------------------- |
-| `InvalidRequestException`     | The text is empty or too long (`invalid_request`, `payload_too_large`).      |
-| `AuthenticationException`     | The key was not accepted, or a publishable key has expired.                  |
-| `PermissionDeniedException`   | A publishable key from the wrong origin or device, or a model off your plan. |
-| `QuotaExceededException`      | The month, the anonymous day or a publishable key's units are used up.       |
-| `AccountSuspendedException`   | Unpaid usage must be paid first. See `$helpUrl`.                             |
-| `RateLimitException`          | Too many requests in a short time.                                           |
-| `ServiceUnavailableException` | The service could not answer right now.                                      |
-| `NetworkException`            | The API could not be reached, or did not answer in time.                     |
+| Class                         | When                                                                                                                                        |
+| ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| `InvalidRequestException`     | The text is empty or too long (`invalid_request`, `payload_too_large`).                                                                     |
+| `AuthenticationException`     | The key was not accepted, or a publishable key has expired.                                                                                 |
+| `PermissionDeniedException`   | A publishable key from the wrong origin or device, or a model or an asynchronous call off your plan (`model_not_allowed`, `plan_required`). |
+| `QuotaExceededException`      | The month, the anonymous day or a publishable key's units are used up.                                                                      |
+| `AccountSuspendedException`   | Unpaid usage must be paid first. See `$helpUrl`.                                                                                            |
+| `RateLimitException`          | Too many requests in a short time.                                                                                                          |
+| `ServiceUnavailableException` | The service could not answer right now.                                                                                                     |
+| `NetworkException`            | The API could not be reached, or did not answer in time.                                                                                    |
 
 ```php
 use DetoxifySh\Exception\QuotaExceededException;

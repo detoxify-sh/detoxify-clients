@@ -207,12 +207,115 @@ Each segment is a request of its own: it is charged, retried and cached as one. 
 fails, its error is raised and the rest are not sent. With `split_long_texts=False` a long text
 is sent whole and the API refuses it with an `InvalidRequestError`.
 
+## Asynchronous calls and webhooks
+
+`analyze` waits for the scores. `submit` does not: it hands the text over and returns at once
+with the id its result will have. When the text has been scored, every webhook you gave that
+environment in the console is sent the result. Asynchronous calls need a paid plan and your API
+key (server mode), and cost what the same `analyze` costs, once scored.
+
+```python
+submission = detoxify.submit("You are a wonderful person", environment="production")
+submission.id  # the id its result will have
+```
+
+`environment` is one of your account's environments, and must be named; `model` can be named
+too. Nothing is read from or kept in the cache. `submit` sends the text whole, so one longer than
+the model takes is refused by the API. For those, `submit_large` cuts the text as `analyze` does
+and returns a list, one submission for each segment, each with its own id and its own delivery.
+If a segment is refused its error is raised and the rest are not sent; the ones already taken
+stay taken.
+
+`AsyncDetoxify` has all of these too: `await detoxify.submit(text, environment="production")`.
+
+### Fetching a result
+
+```python
+result = detoxify.get_result(submission.id)
+
+if result.status == "completed":
+    print(result.result.scores.toxicity)
+elif result.status == "failed":
+    print(result.error.code)
+# Otherwise it is "pending": not scored yet.
+```
+
+A result is kept for three days after your last call for it. After that, or for an id that is
+not yours, `get_result` raises a `DetoxifyError` whose `code` is `not_found`. Fetching is free.
+
+With no webhook to receive it (a script, a test), wait for it:
+
+```python
+result = detoxify.wait_for_result(submission.id, timeout=30)
+```
+
+It asks at once, then after half a second, doubling to five seconds between asks, and returns
+the result once it is `completed` or `failed`. If the waits would pass `timeout` (60 seconds
+unless you say) it raises a `DetoxifyError` whose `code` is `wait_timeout`; the result may still
+come.
+
+### Receiving a webhook
+
+Each delivery is signed with the webhook's secret (`whsec_…`, shown once in the console when
+you add the webhook). `verify_webhook` checks the signature and the delivery's age, and returns
+what it says. Give it the body exactly as it arrived, before any JSON parsing. With Flask:
+
+```python
+import os
+
+from flask import Flask, request
+
+from detoxify_sh import DetoxifyError, verify_webhook
+
+app = Flask(__name__)
+
+
+@app.post("/webhooks/detoxify")
+def detoxify_webhook():
+    try:
+        event = verify_webhook(
+            os.environ["DETOXIFY_WEBHOOK_SECRET"], request.headers, request.get_data()
+        )
+    except DetoxifyError as error:
+        if error.code == "invalid_webhook":
+            return "", 400
+        raise
+
+    # Answer within 10 seconds: hand the event to a queue or a thread, and do the work there.
+    jobs.put(event)
+    return "", 204
+
+
+def work(event):
+    if event.type == "analysis.completed":
+        print(event.result_id, event.result.scores.toxicity)
+    elif event.type == "analysis.failed":
+        print(event.result_id, event.error.code)
+```
+
+`headers` can be whatever your framework has: a dict, Flask's, Django's or Starlette's
+`request.headers`, `http.server`'s `self.headers`, or ASGI's list of pairs. The body can be bytes
+or a str. `tolerance` is how old a delivery may be, in seconds (300 unless you say).
+
+`event.id` is the same on every retry of a delivery, so drop one you have already handled.
+`event.result_id` is the id `submit` answered with. It never carries the text. To find the text
+without keeping the ids you were given, compute the id from the text:
+
+```python
+from detoxify_sh import result_id
+
+id = result_id(text)  # or result_id(text, "unbiased")
+```
+
+`result_id` and `verify_webhook` need no client and no key.
+
 ## Errors
 
 Everything the client raises is a `DetoxifyError`, with:
 
 - `code`: the API's stable error code (`invalid_configuration` for a client set up in a way it
-  refuses, found before anything is sent);
+  refuses, found before anything is sent; `invalid_webhook` from `verify_webhook`; `wait_timeout`
+  from `wait_for_result`);
 - `status`: the HTTP status;
 - `str(error)`: for people, and it may change;
 - `details`: per-field problems, on `invalid_request`;
@@ -221,16 +324,16 @@ Everything the client raises is a `DetoxifyError`, with:
 
 Catch a subclass to handle one kind of problem:
 
-| Class                     | When                                                                        |
-| ------------------------- | --------------------------------------------------------------------------- |
-| `InvalidRequestError`     | The text is empty or too long (`invalid_request`, `payload_too_large`).     |
-| `AuthenticationError`     | The key was not accepted, or a publishable key has expired.                 |
-| `PermissionDeniedError`   | A publishable key used where it is not allowed, or a model your plan lacks. |
-| `QuotaExceededError`      | The month, the anonymous day or a publishable key's units are used up.      |
-| `AccountSuspendedError`   | Unpaid usage must be paid first. See `help_url`.                            |
-| `RateLimitError`          | Too many requests in a short time.                                          |
-| `ServiceUnavailableError` | The service could not answer right now.                                     |
-| `NetworkError`            | The API could not be reached, or did not answer in time.                    |
+| Class                     | When                                                                                                                                       |
+| ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| `InvalidRequestError`     | The text is empty or too long (`invalid_request`, `payload_too_large`).                                                                    |
+| `AuthenticationError`     | The key was not accepted, or a publishable key has expired.                                                                                |
+| `PermissionDeniedError`   | A publishable key used where it is not allowed, or a model or an asynchronous call your plan lacks (`model_not_allowed`, `plan_required`). |
+| `QuotaExceededError`      | The month, the anonymous day or a publishable key's units are used up.                                                                     |
+| `AccountSuspendedError`   | Unpaid usage must be paid first. See `help_url`.                                                                                           |
+| `RateLimitError`          | Too many requests in a short time.                                                                                                         |
+| `ServiceUnavailableError` | The service could not answer right now.                                                                                                    |
+| `NetworkError`            | The API could not be reached, or did not answer in time.                                                                                   |
 
 ```python
 from detoxify_sh import QuotaExceededError

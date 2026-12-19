@@ -1,0 +1,658 @@
+{
+  "$comment": [
+    "What every client must do with no request at all: compute the id a text's result has, and check that a webhook delivery is genuine. Every client checks itself against this file in its own tests, and a test ties the file to the API's contract.",
+    "whitespace: the code points the API treats as whitespace when it cleans a text (JavaScript's). A client lists them itself: no language's own idea of whitespace, or of trimming, is the same set.",
+    "Cleaning a text: every whitespace code point is removed from both ends, and each run of them inside becomes one space (U+0020). The API cleans every text this way before it measures, scores or names it.",
+    "resultId(text, model): the SHA-256, in lower-case hex, of the UTF-8 bytes of the model's name, one zero byte (U+0000), and the cleaned text. The model is 'original' when none is given (null here), and any other name is used as given, known to the client or not. It is the id submit answers with for that text and model, and needs no client, key or mode. resultIds lists text, model and id.",
+    "A delivery is a POST with a JSON body and three headers: webhook-id, webhook-timestamp (seconds since 1970, decimal digits) and webhook-signature. The signature is 'v1=' and the HMAC-SHA256, in lower-case hex, keyed by the UTF-8 bytes of the webhook's secret exactly as given (its 'whsec_' prefix included), of: the id, a full stop, the timestamp as it was sent, a full stop, and the body's bytes exactly as received. signatures lists secret, id, timestamp, body and signature.",
+    "verifyWebhook(secret, headers, body), with options for the tolerance in seconds (300 when not given) and for the present time, so a test can set it (now here, seconds since 1970). It needs no client, key or mode. Header names are matched whatever their case. All three headers must be there. The timestamp must be decimal digits only, and no further than the tolerance from now, before or after (exactly the tolerance is still good). The signature header is one or more entries separated by spaces; entries that do not start 'v1=' are ignored, and the delivery is genuine when any 'v1=' entry equals the expected signature, compared in constant time.",
+    "Only then is the body parsed. It must be a JSON object with strings id, type, created, environment and result_id. The answer is the event: {id, type, created, environment, resultId, result, error}. result is {model, scores}, read by the rule every result is read by (cases.json), when the body has one that passes it, and absent otherwise; error is {code, message} when the body has one with both as strings, and absent otherwise. type is returned as it was sent, known to the client or not.",
+    "Anything else is an error of code invalid_webhook (class DetoxifyError, status null), whose message says which check failed and never holds the secret or the expected signature. verifications lists, for each case, secret, headers, body, now and toleranceSeconds when it is not the default; valid; and the event when valid, or problem (for people; not compared) when not."
+  ],
+  "whitespace": [
+    9, 10, 11, 12, 13, 32, 160, 5760, 8192, 8193, 8194, 8195, 8196, 8197, 8198, 8199, 8200, 8201,
+    8202, 8232, 8233, 8239, 8287, 12288, 65279
+  ],
+  "resultIds": [
+    {
+      "name": "plain",
+      "text": "You are a wonderful person",
+      "model": null,
+      "id": "5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570"
+    },
+    {
+      "name": "the default model, named",
+      "text": "You are a wonderful person",
+      "model": "original",
+      "id": "5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570"
+    },
+    {
+      "name": "another model",
+      "text": "You are a wonderful person",
+      "model": "unbiased",
+      "id": "da3b2eb600e428be1146c218121150644246e52c2fe5ac2b5364526bc0468f8e"
+    },
+    {
+      "name": "padding and runs",
+      "text": "  You   are a\twonderful\r\n person \n",
+      "model": null,
+      "id": "5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570"
+    },
+    {
+      "name": "every whitespace character in one run",
+      "text": "a\t\n\u000b\f\r                  　﻿b",
+      "model": null,
+      "id": "0426404adbdd317058c04fd90e776cb00b32a2bb40bb9dfd098060c59120a550"
+    },
+    {
+      "name": "each whitespace character alone",
+      "text": "x\tx\nx\u000bx\fx\rx x x x x x x x x x x x x x x x x x x　x﻿y",
+      "model": null,
+      "id": "a535ef41619fea02b3f2f07ab2bf5c7ffb6b0afabe6ee4e6690399781b3e8bc6"
+    },
+    {
+      "name": "whitespace at both ends",
+      "text": "　﻿ hello   ",
+      "model": null,
+      "id": "71c69a1b88eed89f6d376c7069c8e0dac2ac871ea9b7fe0075467e3a57cddef0"
+    },
+    {
+      "name": "not whitespace: zero width space, next line, mongolian vowel separator",
+      "text": "a​bc᠎d",
+      "model": null,
+      "id": "d342eafc4327f9c25805f0b02a5f2b563f7b994353a8654ad7e8423846b8c017"
+    },
+    {
+      "name": "accents and astral characters",
+      "text": "Café 😀  你好",
+      "model": "multilingual",
+      "id": "69bc6aaca5215a1541f5705276440bce5dd6045a60b5ca526b13b7883d19b06b"
+    },
+    {
+      "name": "a model the client does not know",
+      "text": "hello",
+      "model": "some-future-model",
+      "id": "a8d48409beaf9e94f3e3eeee4b1e4aee8791976f6cc7ac430b97b45e0845e7ae"
+    },
+    {
+      "name": "nothing left after cleaning",
+      "text": " \t\n ",
+      "model": null,
+      "id": "105ae3c7f6425da7e89e74013c5fec1353270e5085621840a2f95039a5d6448b"
+    },
+    {
+      "name": "empty",
+      "text": "",
+      "model": null,
+      "id": "105ae3c7f6425da7e89e74013c5fec1353270e5085621840a2f95039a5d6448b"
+    }
+  ],
+  "signatures": [
+    {
+      "secret": "whsec_conformance_0123456789abcdefghijklmnopqrstuvw",
+      "id": "dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10",
+      "timestamp": 1798804800,
+      "body": "{\"id\":\"dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10\",\"type\":\"analysis.completed\",\"created\":\"2027-01-01T12:00:00.000Z\",\"environment\":\"production\",\"result_id\":\"5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570\",\"result\":{\"model\":\"original\",\"scores\":{\"toxicity\":0.0007,\"severe_toxicity\":0.0001,\"obscene\":0.0002,\"threat\":0.00014,\"insult\":0.00018,\"identity_attack\":0.00014}}}",
+      "signature": "v1=b6e1c119dcc2265345634491fefc4196035850e4fffb70f299698fcd39c3bcc8"
+    },
+    {
+      "secret": "whsec_conformance_0123456789abcdefghijklmnopqrstuvw",
+      "id": "dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10",
+      "timestamp": 1798804800,
+      "body": "{\"id\":\"dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10\",\"type\":\"analysis.failed\",\"created\":\"2027-01-01T12:00:00.000Z\",\"environment\":\"development\",\"result_id\":\"5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570\",\"error\":{\"code\":\"analysis_timeout\",\"message\":\"The analysis timed out. Retry.\"}}",
+      "signature": "v1=f67c835220286f99e7a4638173a33bed7b68f1f500e8f797f1e058a4f896f4ab"
+    },
+    {
+      "secret": "whsec_other",
+      "id": "dlv_1",
+      "timestamp": 1,
+      "body": "",
+      "signature": "v1=2ee5e9523b35a1a1cb382cf0795072923021b5da323cbd15a6b8b2c2428ca8ae"
+    },
+    {
+      "secret": "a secret of more than sixty-four bytes, which HMAC hashes before it uses it as a key: éèê",
+      "id": "dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10",
+      "timestamp": 1798804800,
+      "body": "{\"id\":\"dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10\",\"type\":\"analysis.failed\",\"created\":\"2027-01-01T12:00:00.000Z\",\"environment\":\"production\",\"result_id\":\"5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570\",\"error\":{\"code\":\"analysis_failed\",\"message\":\"Échec 😀 — réessayez\"}}",
+      "signature": "v1=c73f95118bee8c3a7955a5772c616d4fb5deed48473dabb1d096d65cdc79b55b"
+    }
+  ],
+  "verifications": [
+    {
+      "name": "completed",
+      "secret": "whsec_conformance_0123456789abcdefghijklmnopqrstuvw",
+      "headers": {
+        "webhook-id": "dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10",
+        "webhook-timestamp": "1798804800",
+        "webhook-signature": "v1=b6e1c119dcc2265345634491fefc4196035850e4fffb70f299698fcd39c3bcc8"
+      },
+      "body": "{\"id\":\"dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10\",\"type\":\"analysis.completed\",\"created\":\"2027-01-01T12:00:00.000Z\",\"environment\":\"production\",\"result_id\":\"5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570\",\"result\":{\"model\":\"original\",\"scores\":{\"toxicity\":0.0007,\"severe_toxicity\":0.0001,\"obscene\":0.0002,\"threat\":0.00014,\"insult\":0.00018,\"identity_attack\":0.00014}}}",
+      "now": 1798804802,
+      "valid": true,
+      "event": {
+        "id": "dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10",
+        "type": "analysis.completed",
+        "created": "2027-01-01T12:00:00.000Z",
+        "environment": "production",
+        "resultId": "5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570",
+        "result": {
+          "model": "original",
+          "scores": {
+            "toxicity": 0.0007,
+            "severe_toxicity": 0.0001,
+            "obscene": 0.0002,
+            "threat": 0.00014,
+            "insult": 0.00018,
+            "identity_attack": 0.00014
+          }
+        }
+      }
+    },
+    {
+      "name": "failed",
+      "secret": "whsec_conformance_0123456789abcdefghijklmnopqrstuvw",
+      "headers": {
+        "webhook-id": "dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10",
+        "webhook-timestamp": "1798804800",
+        "webhook-signature": "v1=f67c835220286f99e7a4638173a33bed7b68f1f500e8f797f1e058a4f896f4ab"
+      },
+      "body": "{\"id\":\"dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10\",\"type\":\"analysis.failed\",\"created\":\"2027-01-01T12:00:00.000Z\",\"environment\":\"development\",\"result_id\":\"5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570\",\"error\":{\"code\":\"analysis_timeout\",\"message\":\"The analysis timed out. Retry.\"}}",
+      "now": 1798804800,
+      "valid": true,
+      "event": {
+        "id": "dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10",
+        "type": "analysis.failed",
+        "created": "2027-01-01T12:00:00.000Z",
+        "environment": "development",
+        "resultId": "5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570",
+        "error": {
+          "code": "analysis_timeout",
+          "message": "The analysis timed out. Retry."
+        }
+      }
+    },
+    {
+      "name": "header names in any case",
+      "secret": "whsec_conformance_0123456789abcdefghijklmnopqrstuvw",
+      "headers": {
+        "Webhook-Id": "dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10",
+        "WEBHOOK-TIMESTAMP": "1798804800",
+        "webhook-Signature": "v1=b6e1c119dcc2265345634491fefc4196035850e4fffb70f299698fcd39c3bcc8"
+      },
+      "body": "{\"id\":\"dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10\",\"type\":\"analysis.completed\",\"created\":\"2027-01-01T12:00:00.000Z\",\"environment\":\"production\",\"result_id\":\"5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570\",\"result\":{\"model\":\"original\",\"scores\":{\"toxicity\":0.0007,\"severe_toxicity\":0.0001,\"obscene\":0.0002,\"threat\":0.00014,\"insult\":0.00018,\"identity_attack\":0.00014}}}",
+      "now": 1798804800,
+      "valid": true,
+      "event": {
+        "id": "dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10",
+        "type": "analysis.completed",
+        "created": "2027-01-01T12:00:00.000Z",
+        "environment": "production",
+        "resultId": "5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570",
+        "result": {
+          "model": "original",
+          "scores": {
+            "toxicity": 0.0007,
+            "severe_toxicity": 0.0001,
+            "obscene": 0.0002,
+            "threat": 0.00014,
+            "insult": 0.00018,
+            "identity_attack": 0.00014
+          }
+        }
+      }
+    },
+    {
+      "name": "other headers beside them",
+      "secret": "whsec_conformance_0123456789abcdefghijklmnopqrstuvw",
+      "headers": {
+        "webhook-id": "dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10",
+        "webhook-timestamp": "1798804800",
+        "webhook-signature": "v1=b6e1c119dcc2265345634491fefc4196035850e4fffb70f299698fcd39c3bcc8",
+        "content-type": "application/json",
+        "x-forwarded-for": "203.0.113.7"
+      },
+      "body": "{\"id\":\"dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10\",\"type\":\"analysis.completed\",\"created\":\"2027-01-01T12:00:00.000Z\",\"environment\":\"production\",\"result_id\":\"5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570\",\"result\":{\"model\":\"original\",\"scores\":{\"toxicity\":0.0007,\"severe_toxicity\":0.0001,\"obscene\":0.0002,\"threat\":0.00014,\"insult\":0.00018,\"identity_attack\":0.00014}}}",
+      "now": 1798804800,
+      "valid": true,
+      "event": {
+        "id": "dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10",
+        "type": "analysis.completed",
+        "created": "2027-01-01T12:00:00.000Z",
+        "environment": "production",
+        "resultId": "5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570",
+        "result": {
+          "model": "original",
+          "scores": {
+            "toxicity": 0.0007,
+            "severe_toxicity": 0.0001,
+            "obscene": 0.0002,
+            "threat": 0.00014,
+            "insult": 0.00018,
+            "identity_attack": 0.00014
+          }
+        }
+      }
+    },
+    {
+      "name": "a list of signatures, one of them ours",
+      "secret": "whsec_conformance_0123456789abcdefghijklmnopqrstuvw",
+      "headers": {
+        "webhook-id": "dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10",
+        "webhook-timestamp": "1798804800",
+        "webhook-signature": "v2=abcdef v1=0000000000000000000000000000000000000000000000000000000000000000 v1=b6e1c119dcc2265345634491fefc4196035850e4fffb70f299698fcd39c3bcc8"
+      },
+      "body": "{\"id\":\"dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10\",\"type\":\"analysis.completed\",\"created\":\"2027-01-01T12:00:00.000Z\",\"environment\":\"production\",\"result_id\":\"5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570\",\"result\":{\"model\":\"original\",\"scores\":{\"toxicity\":0.0007,\"severe_toxicity\":0.0001,\"obscene\":0.0002,\"threat\":0.00014,\"insult\":0.00018,\"identity_attack\":0.00014}}}",
+      "now": 1798804800,
+      "valid": true,
+      "event": {
+        "id": "dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10",
+        "type": "analysis.completed",
+        "created": "2027-01-01T12:00:00.000Z",
+        "environment": "production",
+        "resultId": "5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570",
+        "result": {
+          "model": "original",
+          "scores": {
+            "toxicity": 0.0007,
+            "severe_toxicity": 0.0001,
+            "obscene": 0.0002,
+            "threat": 0.00014,
+            "insult": 0.00018,
+            "identity_attack": 0.00014
+          }
+        }
+      }
+    },
+    {
+      "name": "unicode in the body, signed as its bytes",
+      "secret": "whsec_conformance_0123456789abcdefghijklmnopqrstuvw",
+      "headers": {
+        "webhook-id": "dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10",
+        "webhook-timestamp": "1798804800",
+        "webhook-signature": "v1=7007ca85c76b061158a48f6cd52c03eff817c0f88eb21235b98f41c05810a099"
+      },
+      "body": "{\"id\":\"dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10\",\"type\":\"analysis.failed\",\"created\":\"2027-01-01T12:00:00.000Z\",\"environment\":\"production\",\"result_id\":\"5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570\",\"error\":{\"code\":\"analysis_failed\",\"message\":\"Échec 😀 — réessayez\"}}",
+      "now": 1798804800,
+      "valid": true,
+      "event": {
+        "id": "dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10",
+        "type": "analysis.failed",
+        "created": "2027-01-01T12:00:00.000Z",
+        "environment": "production",
+        "resultId": "5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570",
+        "error": {
+          "code": "analysis_failed",
+          "message": "Échec 😀 — réessayez"
+        }
+      }
+    },
+    {
+      "name": "a type this client does not know",
+      "secret": "whsec_conformance_0123456789abcdefghijklmnopqrstuvw",
+      "headers": {
+        "webhook-id": "dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10",
+        "webhook-timestamp": "1798804800",
+        "webhook-signature": "v1=cf7590af6337150d8a05b346eda24491b1609ac11fcad7c378ffceb112c6cc8c"
+      },
+      "body": "{\"id\":\"dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10\",\"type\":\"analysis.future\",\"created\":\"2027-01-01T12:00:00.000Z\",\"environment\":\"production\",\"result_id\":\"5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570\",\"extra\":true}",
+      "now": 1798804800,
+      "valid": true,
+      "event": {
+        "id": "dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10",
+        "type": "analysis.future",
+        "created": "2027-01-01T12:00:00.000Z",
+        "environment": "production",
+        "resultId": "5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570"
+      }
+    },
+    {
+      "name": "exactly as old as allowed",
+      "secret": "whsec_conformance_0123456789abcdefghijklmnopqrstuvw",
+      "headers": {
+        "webhook-id": "dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10",
+        "webhook-timestamp": "1798804800",
+        "webhook-signature": "v1=b6e1c119dcc2265345634491fefc4196035850e4fffb70f299698fcd39c3bcc8"
+      },
+      "body": "{\"id\":\"dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10\",\"type\":\"analysis.completed\",\"created\":\"2027-01-01T12:00:00.000Z\",\"environment\":\"production\",\"result_id\":\"5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570\",\"result\":{\"model\":\"original\",\"scores\":{\"toxicity\":0.0007,\"severe_toxicity\":0.0001,\"obscene\":0.0002,\"threat\":0.00014,\"insult\":0.00018,\"identity_attack\":0.00014}}}",
+      "now": 1798805100,
+      "valid": true,
+      "event": {
+        "id": "dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10",
+        "type": "analysis.completed",
+        "created": "2027-01-01T12:00:00.000Z",
+        "environment": "production",
+        "resultId": "5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570",
+        "result": {
+          "model": "original",
+          "scores": {
+            "toxicity": 0.0007,
+            "severe_toxicity": 0.0001,
+            "obscene": 0.0002,
+            "threat": 0.00014,
+            "insult": 0.00018,
+            "identity_attack": 0.00014
+          }
+        }
+      }
+    },
+    {
+      "name": "exactly as far ahead as allowed",
+      "secret": "whsec_conformance_0123456789abcdefghijklmnopqrstuvw",
+      "headers": {
+        "webhook-id": "dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10",
+        "webhook-timestamp": "1798804800",
+        "webhook-signature": "v1=b6e1c119dcc2265345634491fefc4196035850e4fffb70f299698fcd39c3bcc8"
+      },
+      "body": "{\"id\":\"dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10\",\"type\":\"analysis.completed\",\"created\":\"2027-01-01T12:00:00.000Z\",\"environment\":\"production\",\"result_id\":\"5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570\",\"result\":{\"model\":\"original\",\"scores\":{\"toxicity\":0.0007,\"severe_toxicity\":0.0001,\"obscene\":0.0002,\"threat\":0.00014,\"insult\":0.00018,\"identity_attack\":0.00014}}}",
+      "now": 1798804500,
+      "valid": true,
+      "event": {
+        "id": "dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10",
+        "type": "analysis.completed",
+        "created": "2027-01-01T12:00:00.000Z",
+        "environment": "production",
+        "resultId": "5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570",
+        "result": {
+          "model": "original",
+          "scores": {
+            "toxicity": 0.0007,
+            "severe_toxicity": 0.0001,
+            "obscene": 0.0002,
+            "threat": 0.00014,
+            "insult": 0.00018,
+            "identity_attack": 0.00014
+          }
+        }
+      }
+    },
+    {
+      "name": "a tolerance of one's own",
+      "secret": "whsec_conformance_0123456789abcdefghijklmnopqrstuvw",
+      "headers": {
+        "webhook-id": "dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10",
+        "webhook-timestamp": "1798804800",
+        "webhook-signature": "v1=b6e1c119dcc2265345634491fefc4196035850e4fffb70f299698fcd39c3bcc8"
+      },
+      "body": "{\"id\":\"dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10\",\"type\":\"analysis.completed\",\"created\":\"2027-01-01T12:00:00.000Z\",\"environment\":\"production\",\"result_id\":\"5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570\",\"result\":{\"model\":\"original\",\"scores\":{\"toxicity\":0.0007,\"severe_toxicity\":0.0001,\"obscene\":0.0002,\"threat\":0.00014,\"insult\":0.00018,\"identity_attack\":0.00014}}}",
+      "now": 1798807800,
+      "valid": true,
+      "event": {
+        "id": "dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10",
+        "type": "analysis.completed",
+        "created": "2027-01-01T12:00:00.000Z",
+        "environment": "production",
+        "resultId": "5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570",
+        "result": {
+          "model": "original",
+          "scores": {
+            "toxicity": 0.0007,
+            "severe_toxicity": 0.0001,
+            "obscene": 0.0002,
+            "threat": 0.00014,
+            "insult": 0.00018,
+            "identity_attack": 0.00014
+          }
+        }
+      },
+      "toleranceSeconds": 3600
+    },
+    {
+      "name": "too old",
+      "secret": "whsec_conformance_0123456789abcdefghijklmnopqrstuvw",
+      "headers": {
+        "webhook-id": "dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10",
+        "webhook-timestamp": "1798804800",
+        "webhook-signature": "v1=b6e1c119dcc2265345634491fefc4196035850e4fffb70f299698fcd39c3bcc8"
+      },
+      "body": "{\"id\":\"dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10\",\"type\":\"analysis.completed\",\"created\":\"2027-01-01T12:00:00.000Z\",\"environment\":\"production\",\"result_id\":\"5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570\",\"result\":{\"model\":\"original\",\"scores\":{\"toxicity\":0.0007,\"severe_toxicity\":0.0001,\"obscene\":0.0002,\"threat\":0.00014,\"insult\":0.00018,\"identity_attack\":0.00014}}}",
+      "now": 1798805101,
+      "valid": false,
+      "problem": "the timestamp is too old"
+    },
+    {
+      "name": "too far ahead",
+      "secret": "whsec_conformance_0123456789abcdefghijklmnopqrstuvw",
+      "headers": {
+        "webhook-id": "dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10",
+        "webhook-timestamp": "1798804800",
+        "webhook-signature": "v1=b6e1c119dcc2265345634491fefc4196035850e4fffb70f299698fcd39c3bcc8"
+      },
+      "body": "{\"id\":\"dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10\",\"type\":\"analysis.completed\",\"created\":\"2027-01-01T12:00:00.000Z\",\"environment\":\"production\",\"result_id\":\"5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570\",\"result\":{\"model\":\"original\",\"scores\":{\"toxicity\":0.0007,\"severe_toxicity\":0.0001,\"obscene\":0.0002,\"threat\":0.00014,\"insult\":0.00018,\"identity_attack\":0.00014}}}",
+      "now": 1798804499,
+      "valid": false,
+      "problem": "the timestamp is in the future"
+    },
+    {
+      "name": "too old for a tolerance of one's own",
+      "secret": "whsec_conformance_0123456789abcdefghijklmnopqrstuvw",
+      "headers": {
+        "webhook-id": "dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10",
+        "webhook-timestamp": "1798804800",
+        "webhook-signature": "v1=b6e1c119dcc2265345634491fefc4196035850e4fffb70f299698fcd39c3bcc8"
+      },
+      "body": "{\"id\":\"dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10\",\"type\":\"analysis.completed\",\"created\":\"2027-01-01T12:00:00.000Z\",\"environment\":\"production\",\"result_id\":\"5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570\",\"result\":{\"model\":\"original\",\"scores\":{\"toxicity\":0.0007,\"severe_toxicity\":0.0001,\"obscene\":0.0002,\"threat\":0.00014,\"insult\":0.00018,\"identity_attack\":0.00014}}}",
+      "now": 1798804811,
+      "valid": false,
+      "problem": "the timestamp is too old",
+      "toleranceSeconds": 10
+    },
+    {
+      "name": "another secret",
+      "secret": "whsec_someone_elses",
+      "headers": {
+        "webhook-id": "dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10",
+        "webhook-timestamp": "1798804800",
+        "webhook-signature": "v1=b6e1c119dcc2265345634491fefc4196035850e4fffb70f299698fcd39c3bcc8"
+      },
+      "body": "{\"id\":\"dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10\",\"type\":\"analysis.completed\",\"created\":\"2027-01-01T12:00:00.000Z\",\"environment\":\"production\",\"result_id\":\"5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570\",\"result\":{\"model\":\"original\",\"scores\":{\"toxicity\":0.0007,\"severe_toxicity\":0.0001,\"obscene\":0.0002,\"threat\":0.00014,\"insult\":0.00018,\"identity_attack\":0.00014}}}",
+      "now": 1798804800,
+      "valid": false,
+      "problem": "the signature does not match"
+    },
+    {
+      "name": "the body changed",
+      "secret": "whsec_conformance_0123456789abcdefghijklmnopqrstuvw",
+      "headers": {
+        "webhook-id": "dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10",
+        "webhook-timestamp": "1798804800",
+        "webhook-signature": "v1=b6e1c119dcc2265345634491fefc4196035850e4fffb70f299698fcd39c3bcc8"
+      },
+      "body": "{\"id\":\"dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10\",\"type\":\"analysis.completed\",\"created\":\"2027-01-01T12:00:00.000Z\",\"environment\":\"production\",\"result_id\":\"5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570\",\"result\":{\"model\":\"original\",\"scores\":{\"toxicity\":0.0007,\"severe_toxicity\":0.0001,\"obscene\":0.0002,\"threat\":0.00014,\"insult\":0.00018,\"identity_attack\":0.00014}}} ",
+      "now": 1798804800,
+      "valid": false,
+      "problem": "the signature does not match"
+    },
+    {
+      "name": "the id changed",
+      "secret": "whsec_conformance_0123456789abcdefghijklmnopqrstuvw",
+      "headers": {
+        "webhook-id": "dlv_another",
+        "webhook-timestamp": "1798804800",
+        "webhook-signature": "v1=b6e1c119dcc2265345634491fefc4196035850e4fffb70f299698fcd39c3bcc8"
+      },
+      "body": "{\"id\":\"dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10\",\"type\":\"analysis.completed\",\"created\":\"2027-01-01T12:00:00.000Z\",\"environment\":\"production\",\"result_id\":\"5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570\",\"result\":{\"model\":\"original\",\"scores\":{\"toxicity\":0.0007,\"severe_toxicity\":0.0001,\"obscene\":0.0002,\"threat\":0.00014,\"insult\":0.00018,\"identity_attack\":0.00014}}}",
+      "now": 1798804800,
+      "valid": false,
+      "problem": "the signature does not match"
+    },
+    {
+      "name": "the timestamp changed",
+      "secret": "whsec_conformance_0123456789abcdefghijklmnopqrstuvw",
+      "headers": {
+        "webhook-id": "dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10",
+        "webhook-timestamp": "1798804801",
+        "webhook-signature": "v1=b6e1c119dcc2265345634491fefc4196035850e4fffb70f299698fcd39c3bcc8"
+      },
+      "body": "{\"id\":\"dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10\",\"type\":\"analysis.completed\",\"created\":\"2027-01-01T12:00:00.000Z\",\"environment\":\"production\",\"result_id\":\"5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570\",\"result\":{\"model\":\"original\",\"scores\":{\"toxicity\":0.0007,\"severe_toxicity\":0.0001,\"obscene\":0.0002,\"threat\":0.00014,\"insult\":0.00018,\"identity_attack\":0.00014}}}",
+      "now": 1798804800,
+      "valid": false,
+      "problem": "the signature does not match"
+    },
+    {
+      "name": "a timestamp that is not digits",
+      "secret": "whsec_conformance_0123456789abcdefghijklmnopqrstuvw",
+      "headers": {
+        "webhook-id": "dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10",
+        "webhook-timestamp": "1798804800.0",
+        "webhook-signature": "v1=12280b5078ad1ee082bc89cb449feda5a696dde0952fefa77928ec3662f3ee64"
+      },
+      "body": "{\"id\":\"dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10\",\"type\":\"analysis.completed\",\"created\":\"2027-01-01T12:00:00.000Z\",\"environment\":\"production\",\"result_id\":\"5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570\",\"result\":{\"model\":\"original\",\"scores\":{\"toxicity\":0.0007,\"severe_toxicity\":0.0001,\"obscene\":0.0002,\"threat\":0.00014,\"insult\":0.00018,\"identity_attack\":0.00014}}}",
+      "now": 1798804800,
+      "valid": false,
+      "problem": "the timestamp is not a whole number"
+    },
+    {
+      "name": "a timestamp with a sign",
+      "secret": "whsec_conformance_0123456789abcdefghijklmnopqrstuvw",
+      "headers": {
+        "webhook-id": "dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10",
+        "webhook-timestamp": "+1798804800",
+        "webhook-signature": "v1=bffefe89c6eae63b87bdf10c9af25ecb39f24eabf20ff596b23bfbffd52c753e"
+      },
+      "body": "{\"id\":\"dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10\",\"type\":\"analysis.completed\",\"created\":\"2027-01-01T12:00:00.000Z\",\"environment\":\"production\",\"result_id\":\"5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570\",\"result\":{\"model\":\"original\",\"scores\":{\"toxicity\":0.0007,\"severe_toxicity\":0.0001,\"obscene\":0.0002,\"threat\":0.00014,\"insult\":0.00018,\"identity_attack\":0.00014}}}",
+      "now": 1798804800,
+      "valid": false,
+      "problem": "the timestamp is not a whole number"
+    },
+    {
+      "name": "no id",
+      "secret": "whsec_conformance_0123456789abcdefghijklmnopqrstuvw",
+      "headers": {
+        "webhook-timestamp": "1798804800",
+        "webhook-signature": "v1=b6e1c119dcc2265345634491fefc4196035850e4fffb70f299698fcd39c3bcc8"
+      },
+      "body": "{\"id\":\"dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10\",\"type\":\"analysis.completed\",\"created\":\"2027-01-01T12:00:00.000Z\",\"environment\":\"production\",\"result_id\":\"5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570\",\"result\":{\"model\":\"original\",\"scores\":{\"toxicity\":0.0007,\"severe_toxicity\":0.0001,\"obscene\":0.0002,\"threat\":0.00014,\"insult\":0.00018,\"identity_attack\":0.00014}}}",
+      "now": 1798804800,
+      "valid": false,
+      "problem": "a header is missing"
+    },
+    {
+      "name": "no timestamp",
+      "secret": "whsec_conformance_0123456789abcdefghijklmnopqrstuvw",
+      "headers": {
+        "webhook-id": "dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10",
+        "webhook-signature": "v1=b6e1c119dcc2265345634491fefc4196035850e4fffb70f299698fcd39c3bcc8"
+      },
+      "body": "{\"id\":\"dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10\",\"type\":\"analysis.completed\",\"created\":\"2027-01-01T12:00:00.000Z\",\"environment\":\"production\",\"result_id\":\"5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570\",\"result\":{\"model\":\"original\",\"scores\":{\"toxicity\":0.0007,\"severe_toxicity\":0.0001,\"obscene\":0.0002,\"threat\":0.00014,\"insult\":0.00018,\"identity_attack\":0.00014}}}",
+      "now": 1798804800,
+      "valid": false,
+      "problem": "a header is missing"
+    },
+    {
+      "name": "no signature",
+      "secret": "whsec_conformance_0123456789abcdefghijklmnopqrstuvw",
+      "headers": {
+        "webhook-id": "dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10",
+        "webhook-timestamp": "1798804800"
+      },
+      "body": "{\"id\":\"dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10\",\"type\":\"analysis.completed\",\"created\":\"2027-01-01T12:00:00.000Z\",\"environment\":\"production\",\"result_id\":\"5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570\",\"result\":{\"model\":\"original\",\"scores\":{\"toxicity\":0.0007,\"severe_toxicity\":0.0001,\"obscene\":0.0002,\"threat\":0.00014,\"insult\":0.00018,\"identity_attack\":0.00014}}}",
+      "now": 1798804800,
+      "valid": false,
+      "problem": "a header is missing"
+    },
+    {
+      "name": "a signature without its version",
+      "secret": "whsec_conformance_0123456789abcdefghijklmnopqrstuvw",
+      "headers": {
+        "webhook-id": "dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10",
+        "webhook-timestamp": "1798804800",
+        "webhook-signature": "b6e1c119dcc2265345634491fefc4196035850e4fffb70f299698fcd39c3bcc8"
+      },
+      "body": "{\"id\":\"dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10\",\"type\":\"analysis.completed\",\"created\":\"2027-01-01T12:00:00.000Z\",\"environment\":\"production\",\"result_id\":\"5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570\",\"result\":{\"model\":\"original\",\"scores\":{\"toxicity\":0.0007,\"severe_toxicity\":0.0001,\"obscene\":0.0002,\"threat\":0.00014,\"insult\":0.00018,\"identity_attack\":0.00014}}}",
+      "now": 1798804800,
+      "valid": false,
+      "problem": "no v1 signature"
+    },
+    {
+      "name": "a signature of another version only",
+      "secret": "whsec_conformance_0123456789abcdefghijklmnopqrstuvw",
+      "headers": {
+        "webhook-id": "dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10",
+        "webhook-timestamp": "1798804800",
+        "webhook-signature": "v2=b6e1c119dcc2265345634491fefc4196035850e4fffb70f299698fcd39c3bcc8"
+      },
+      "body": "{\"id\":\"dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10\",\"type\":\"analysis.completed\",\"created\":\"2027-01-01T12:00:00.000Z\",\"environment\":\"production\",\"result_id\":\"5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570\",\"result\":{\"model\":\"original\",\"scores\":{\"toxicity\":0.0007,\"severe_toxicity\":0.0001,\"obscene\":0.0002,\"threat\":0.00014,\"insult\":0.00018,\"identity_attack\":0.00014}}}",
+      "now": 1798804800,
+      "valid": false,
+      "problem": "no v1 signature"
+    },
+    {
+      "name": "a signature cut short",
+      "secret": "whsec_conformance_0123456789abcdefghijklmnopqrstuvw",
+      "headers": {
+        "webhook-id": "dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10",
+        "webhook-timestamp": "1798804800",
+        "webhook-signature": "v1=b6e1c119dcc2265345634491fefc419603585"
+      },
+      "body": "{\"id\":\"dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10\",\"type\":\"analysis.completed\",\"created\":\"2027-01-01T12:00:00.000Z\",\"environment\":\"production\",\"result_id\":\"5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570\",\"result\":{\"model\":\"original\",\"scores\":{\"toxicity\":0.0007,\"severe_toxicity\":0.0001,\"obscene\":0.0002,\"threat\":0.00014,\"insult\":0.00018,\"identity_attack\":0.00014}}}",
+      "now": 1798804800,
+      "valid": false,
+      "problem": "the signature does not match"
+    },
+    {
+      "name": "a signature in upper case",
+      "secret": "whsec_conformance_0123456789abcdefghijklmnopqrstuvw",
+      "headers": {
+        "webhook-id": "dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10",
+        "webhook-timestamp": "1798804800",
+        "webhook-signature": "v1=B6E1C119DCC2265345634491FEFC4196035850E4FFFB70F299698FCD39C3BCC8"
+      },
+      "body": "{\"id\":\"dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10\",\"type\":\"analysis.completed\",\"created\":\"2027-01-01T12:00:00.000Z\",\"environment\":\"production\",\"result_id\":\"5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570\",\"result\":{\"model\":\"original\",\"scores\":{\"toxicity\":0.0007,\"severe_toxicity\":0.0001,\"obscene\":0.0002,\"threat\":0.00014,\"insult\":0.00018,\"identity_attack\":0.00014}}}",
+      "now": 1798804800,
+      "valid": false,
+      "problem": "the signature does not match"
+    },
+    {
+      "name": "an empty signature",
+      "secret": "whsec_conformance_0123456789abcdefghijklmnopqrstuvw",
+      "headers": {
+        "webhook-id": "dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10",
+        "webhook-timestamp": "1798804800",
+        "webhook-signature": ""
+      },
+      "body": "{\"id\":\"dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10\",\"type\":\"analysis.completed\",\"created\":\"2027-01-01T12:00:00.000Z\",\"environment\":\"production\",\"result_id\":\"5e672d85eeb8040a91c8143468406b20ccb793bf2a2a599832d03ce30aa6e570\",\"result\":{\"model\":\"original\",\"scores\":{\"toxicity\":0.0007,\"severe_toxicity\":0.0001,\"obscene\":0.0002,\"threat\":0.00014,\"insult\":0.00018,\"identity_attack\":0.00014}}}",
+      "now": 1798804800,
+      "valid": false,
+      "problem": "no v1 signature"
+    },
+    {
+      "name": "genuine, and not JSON",
+      "secret": "whsec_conformance_0123456789abcdefghijklmnopqrstuvw",
+      "headers": {
+        "webhook-id": "dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10",
+        "webhook-timestamp": "1798804800",
+        "webhook-signature": "v1=d939a7542f6729d5221e5790d9ddbb26650fc1bcba628cdae2055d9d8313b08e"
+      },
+      "body": "not json",
+      "now": 1798804800,
+      "valid": false,
+      "problem": "the body is not an event"
+    },
+    {
+      "name": "genuine, and not an event",
+      "secret": "whsec_conformance_0123456789abcdefghijklmnopqrstuvw",
+      "headers": {
+        "webhook-id": "dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10",
+        "webhook-timestamp": "1798804800",
+        "webhook-signature": "v1=15ec2b9471d6848f518532084d7cc6441933b77ee4a57763e272ccc7a3731fe7"
+      },
+      "body": "{\"id\":\"dlv_1\"}",
+      "now": 1798804800,
+      "valid": false,
+      "problem": "the body is not an event"
+    },
+    {
+      "name": "genuine, and a JSON array",
+      "secret": "whsec_conformance_0123456789abcdefghijklmnopqrstuvw",
+      "headers": {
+        "webhook-id": "dlv_2f1c9a70-6d4e-4b8a-9c1e-5a7b3d2e8f10",
+        "webhook-timestamp": "1798804800",
+        "webhook-signature": "v1=b4390af70421b46a22734e787f4b4e43d4bff62d0291e1e0d9f3e52e05df4c4c"
+      },
+      "body": "[]",
+      "now": 1798804800,
+      "valid": false,
+      "problem": "the body is not an event"
+    }
+  ]
+}

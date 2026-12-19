@@ -15,6 +15,9 @@
 // A text longer than one request takes (MaxTextLength) is sent in segments (see
 // WithSplitLongTexts and AnalyzeSegments).
 //
+// A text can also be handed over to be scored later (Submit), its result fetched by id
+// (GetResult, WaitForResult) or sent to your webhook (VerifyWebhook checks a delivery).
+//
 // The API has more than one model. WithModel names one for every call and Model for one
 // call; with neither, the API's default model ("original") scores the text.
 //
@@ -189,7 +192,7 @@ func WithModel(name string) Option {
 	return func(s *settings) { s.model = name }
 }
 
-// An AnalyzeOption changes one call of Analyze or AnalyzeSegments.
+// An AnalyzeOption changes one call of Analyze, AnalyzeSegments, Submit or SubmitLarge.
 type AnalyzeOption func(*analyzeSettings)
 
 type analyzeSettings struct {
@@ -461,7 +464,9 @@ func (c *Client) analyzeOne(ctx context.Context, text, model string) (*AnalyzeRe
 	if err != nil {
 		return nil, err
 	}
-	result, err := call(ctx, c, "/v1/analyze", body, readResult)
+	result, err := call(ctx, c,
+		apiRequest{method: http.MethodPost, path: "/v1/analyze", body: body, ok: http.StatusOK},
+		readResult)
 	if err != nil {
 		return nil, err
 	}
@@ -481,12 +486,23 @@ func memoryKey(text, model string) string {
 	return strconv.Itoa(len(model)) + ":" + model + text
 }
 
+// apiRequest is one request to the API: what is sent, and the status that is its answer.
+type apiRequest struct {
+	method string
+	path   string
+	// nil for a request with no body, which then names no content type either.
+	body []byte
+	// The one status that is this call's answer. Any other 2xx is not: scores in answer to
+	// Submit, or a 202 in answer to Analyze, is an unexpected response.
+	ok int
+}
+
 // call makes one call to the API: its attempts, the waits between them, and one change of
 // publishable key. It is a function because a method cannot have a type parameter.
 func call[T any](
-	ctx context.Context, c *Client, path string, body []byte, read func([]byte) *T,
+	ctx context.Context, c *Client, request apiRequest, read func([]byte) *T,
 ) (*T, error) {
-	address := c.baseURL + path
+	address := c.baseURL + request.path
 	refreshed := false
 	for retry := 0; ; {
 		credential, err := c.credential(ctx)
@@ -497,13 +513,13 @@ func call[T any](
 		if credential != "" && c.deviceKey != nil {
 			// A new proof for each attempt, retries included. Signed before the attempt's
 			// timer starts: it is ours to do, not the API's to answer.
-			proof, err = c.deviceKey.proof(http.MethodPost, address, credential, c.now())
+			proof, err = c.deviceKey.proof(request.method, address, credential, c.now())
 			if err != nil {
 				return nil, fmt.Errorf("detoxify: signing the request with the device key: %w", err)
 			}
 		}
 
-		result, failure, retryable := attempt(ctx, c, address, body, credential, proof, read)
+		result, failure, retryable := attempt(ctx, c, address, request, credential, proof, read)
 		if result != nil {
 			return result, nil
 		}
@@ -539,7 +555,7 @@ func call[T any](
 // attempt makes one request. It returns the result, or the error and whether a retry may
 // succeed.
 func attempt[T any](
-	ctx context.Context, c *Client, address string, body []byte, credential, proof string,
+	ctx context.Context, c *Client, address string, sending apiRequest, credential, proof string,
 	read func([]byte) *T,
 ) (*T, *Error, bool) {
 	// The timeout covers reading the body too, so a server that sends headers and then stalls
@@ -547,15 +563,21 @@ func attempt[T any](
 	attemptCtx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
 
-	request, err := http.NewRequestWithContext(
-		attemptCtx, http.MethodPost, address, bytes.NewReader(body))
+	// A nil reader, not a reader of nothing: only then is no body sent at all.
+	var body io.Reader
+	if sending.body != nil {
+		body = bytes.NewReader(sending.body)
+	}
+	request, err := http.NewRequestWithContext(attemptCtx, sending.method, address, body)
 	if err != nil {
 		// A base URL that cannot be parsed is the caller's mistake and fails the same way
 		// every time.
 		return nil, &Error{Message: "The base URL is not valid.", cause: err}, false
 	}
 	request.Header.Set("Accept", "application/json")
-	request.Header.Set("Content-Type", "application/json")
+	if sending.body != nil {
+		request.Header.Set("Content-Type", "application/json")
+	}
 	request.Header.Set("User-Agent", c.userAgent)
 	if credential != "" {
 		request.Header.Set("Authorization", "Bearer "+credential)
@@ -581,7 +603,7 @@ func attempt[T any](
 	status := response.StatusCode
 	retryAfter, retryAfterGiven := parseRetryAfter(response.Header.Get("Retry-After"), c.now())
 
-	if status == http.StatusOK {
+	if status == sending.ok {
 		if result := read(raw); result != nil {
 			return result, nil, false
 		}

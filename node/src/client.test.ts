@@ -314,6 +314,104 @@ describe("the cache", () => {
   });
 });
 
+describe("asynchronous calls", () => {
+  const accepted = (id: string) =>
+    new Response(JSON.stringify({ environment: "production", id, status: "pending" }), {
+      status: 202,
+    });
+
+  it("never answer submit from the cache, and never fill it", async () => {
+    const sent: string[] = [];
+    const client = new Detoxify({
+      apiKey: "dtx_test",
+      fetch: async (_: unknown, init?: RequestInit) => {
+        const body = JSON.parse(String(init!.body)) as { environment?: string };
+
+        sent.push(body.environment ?? "none");
+
+        return body.environment ? accepted("a".repeat(64)) : ok();
+      },
+    });
+
+    // A result in the cache is not an answer to submit: the call must reach the API.
+    await client.analyze("hello");
+    await client.submit("hello", { environment: "production" });
+    await client.submit("hello", { environment: "production" });
+    expect(sent).toEqual(["none", "production", "production"]);
+
+    // And a submission is not a result: analyze of a text only submitted still asks.
+    await client.submit("another", { environment: "production" });
+    await client.analyze("another");
+    expect(sent.slice(3)).toEqual(["production", "none"]);
+  });
+
+  it("send a GET with no body and no content type for a result", async () => {
+    const requests: RequestInit[] = [];
+    const client = new Detoxify({
+      apiKey: "dtx_test",
+      fetch: async (_: unknown, init?: RequestInit) => {
+        requests.push(init!);
+
+        return new Response(JSON.stringify({ id: "abc", status: "pending" }));
+      },
+    });
+
+    expect(await client.getResult("abc")).toEqual({ id: "abc", status: "pending" });
+    expect(requests[0]!.method).toBe("GET");
+    expect(requests[0]!.body).toBeUndefined();
+    expect(requests[0]!.headers).not.toHaveProperty("content-type");
+    expect(requests[0]!.headers).toHaveProperty("authorization", "Bearer dtx_test");
+  });
+
+  it("refuse a call that names no environment, a text or an id that is not a string, before sending", async () => {
+    const client = new Detoxify({
+      apiKey: "dtx_test",
+      fetch: async () => {
+        throw new Error("nothing should be sent");
+      },
+    });
+
+    for (const attempt of [
+      () => client.submit("hello", {} as never),
+      () => client.submit("hello", undefined as never),
+      () => client.submit("hello", { environment: "" }),
+      () => client.submit(5 as never, { environment: "production" }),
+      () => client.submitLarge("hello", { environment: 7 } as never),
+      () => client.getResult(""),
+      () => client.getResult(undefined as never),
+    ]) {
+      await expect(attempt()).rejects.toThrow(TypeError);
+    }
+  });
+
+  it("stop waiting when the caller cancels", async () => {
+    const controller = new AbortController();
+    const client = new Detoxify({
+      apiKey: "dtx_test",
+      fetch: async () => new Response(JSON.stringify({ id: "abc", status: "pending" })),
+      sleep: async () => controller.abort(new Error("enough")),
+    });
+
+    await expect(client.waitForResult("abc", { signal: controller.signal })).rejects.toThrow(
+      "enough",
+    );
+  });
+
+  it("say how long it waited when it gives up", async () => {
+    const client = new Detoxify({
+      apiKey: "dtx_test",
+      fetch: async () => new Response(JSON.stringify({ id: "abc", status: "pending" })),
+      sleep: async () => {},
+    });
+
+    await expect(client.waitForResult("abc", { timeoutMs: 1_000 })).rejects.toMatchObject({
+      code: "wait_timeout",
+      message: expect.stringContaining("0.5 seconds"),
+      status: null,
+    });
+  });
+});
+
 describe("client mode", () => {
   const expired = () =>
     new Response(

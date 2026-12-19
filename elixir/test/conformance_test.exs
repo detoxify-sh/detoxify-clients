@@ -110,6 +110,24 @@ defmodule DetoxifySh.ConformanceTest do
           "analyzeSegments" ->
             DetoxifySh.analyze_segments(client, text, call)
 
+          "submit" ->
+            DetoxifySh.submit(client, text, entry["environment"], call)
+
+          "submitLarge" ->
+            DetoxifySh.submit_large(client, text, entry["environment"], call)
+
+          "getResult" ->
+            DetoxifySh.get_result(client, entry["id"])
+
+          "waitForResult" ->
+            wait = entry["waitTimeoutMs"]
+
+            DetoxifySh.wait_for_result(
+              client,
+              entry["id"],
+              if(wait, do: [timeout: wait], else: [])
+            )
+
           _ ->
             DetoxifySh.analyze(client, text, call)
         end
@@ -129,6 +147,15 @@ defmodule DetoxifySh.ConformanceTest do
 
           "analyzeSegments" ->
             assert Enum.map(result, &as_json/1) == expect["results"]
+
+          "submit" ->
+            assert as_json(result) == expect["submission"]
+
+          "submitLarge" ->
+            assert Enum.map(result, &as_json/1) == expect["submissions"]
+
+          method when method in ["getResult", "waitForResult"] ->
+            assert as_json(result) == expect["asyncResult"]
 
           _ ->
             assert as_json(result) == expect["result"]
@@ -195,9 +222,11 @@ defmodule DetoxifySh.ConformanceTest do
     # No device key is ever given to this client, so nothing may be signed.
     assert Enum.filter(requests, &Map.has_key?(&1["headers"], "dpop")) == []
 
-    if entry["method"] == "createPublishableKey",
-      do: check_mint(requests, expect),
-      else: check_analyze(requests, entry, text)
+    case entry["method"] do
+      "createPublishableKey" -> check_mint(requests, expect)
+      method when method in ["getResult", "waitForResult"] -> check_fetch(requests, entry)
+      _ -> check_analyze(requests, entry, text)
+    end
   end
 
   defp shape(request) do
@@ -218,10 +247,28 @@ defmodule DetoxifySh.ConformanceTest do
     end
   end
 
+  # A GET for the id as one segment of the path, with the key, and nothing in a body.
+  defp check_fetch(requests, entry) do
+    path = get_in(entry, ["expect", "request", "path"]) || "/v1/results/#{entry["id"]}"
+
+    for request <- requests do
+      assert request |> shape() |> Map.put(:body, request["body"]) ==
+               %{method: "GET", path: path, json: false, user_agent: true, body: ""}
+    end
+  end
+
   defp check_analyze(requests, entry, text) do
     expect = entry["expect"]
     bodies = for request <- requests, do: Jason.decode!(request["body"])
     sent = for body <- bodies, do: body["text"]
+    # An environment is sent by submit, the one the call named, and by nothing else.
+    environment = if entry["method"] in ["submit", "submitLarge"], do: entry["environment"]
+
+    case expect["request"] do
+      %{"body" => body} -> assert hd(bodies) == body
+      _ -> :ok
+    end
+
     # The model in force: the call's, else the client's, else none, and then none is sent.
     model = entry["call"]["model"] || entry["client"]["model"]
 
@@ -230,13 +277,18 @@ defmodule DetoxifySh.ConformanceTest do
 
     for {request, body} <- Enum.zip(requests, bodies) do
       expected = %{"text" => if(expect["segments"], do: body["text"], else: text)}
+      expected = if model, do: Map.put(expected, "model", model), else: expected
 
       assert Map.put(shape(request), :body, body) == %{
                method: "POST",
                path: "/v1/analyze",
                json: true,
                user_agent: true,
-               body: if(model, do: Map.put(expected, "model", model), else: expected)
+               body:
+                 if(environment,
+                   do: Map.put(expected, "environment", environment),
+                   else: expected
+                 )
              }
     end
 
@@ -296,6 +348,21 @@ defmodule DetoxifySh.ConformanceTest do
       for {field, score} <- Map.from_struct(scores), score != nil, into: %{}, do: {field, score}
 
     %{"model" => model, "scores" => as_json(present)}
+  end
+
+  defp as_json(%DetoxifySh.Submission{} = submission) do
+    %{
+      "id" => submission.id,
+      "status" => submission.status,
+      "environment" => submission.environment
+    }
+  end
+
+  # Only what its status has: a result when completed, an error when failed.
+  defp as_json(%DetoxifySh.AsyncResult{id: id, status: status, result: result, error: error}) do
+    %{"id" => id, "status" => Atom.to_string(status)}
+    |> Map.merge(if(result, do: %{"result" => as_json(result)}, else: %{}))
+    |> Map.merge(if(error, do: %{"error" => as_json(error)}, else: %{}))
   end
 
   defp as_json(%DetoxifySh.PublishableKey{} = key) do

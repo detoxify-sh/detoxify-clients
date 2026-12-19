@@ -54,6 +54,12 @@ type conformanceCase struct {
 		Model string `json:"model"`
 	} `json:"call"`
 	Method string `json:"method"`
+	// For submit and submitLarge.
+	Environment string `json:"environment"`
+	// For getResult and waitForResult.
+	ID            string `json:"id"`
+	WaitTimeoutMs *int   `json:"waitTimeoutMs"`
+
 	Params struct {
 		ExpiresIn      int      `json:"expiresIn"`
 		AllowedOrigins []string `json:"allowedOrigins"`
@@ -70,6 +76,9 @@ type conformanceCase struct {
 		Result         *AnalyzeResult             `json:"result"`
 		Results        []AnalyzeResult            `json:"results"`
 		PublishableKey *expectedKey               `json:"publishableKey"`
+		Submission     *Submission                `json:"submission"`
+		Submissions    []Submission               `json:"submissions"`
+		AsyncResult    *AsyncResult               `json:"asyncResult"`
 		KeyFetches     *int                       `json:"keyFetches"`
 		Authorizations []string                   `json:"authorizations"`
 		DeviceProofs   *int                       `json:"deviceProofs"`
@@ -327,6 +336,28 @@ func TestConformance(t *testing.T) {
 					}
 				}
 				wanted = entry.Expect.PublishableKey
+			case "submit":
+				var submission Submission
+				submission, err = New(options...).
+					Submit(context.Background(), text, entry.Environment, callOptions...)
+				got, wanted = &submission, entry.Expect.Submission
+			case "submitLarge":
+				got, err = New(options...).
+					SubmitLarge(context.Background(), text, entry.Environment, callOptions...)
+				wanted = entry.Expect.Submissions
+			case "getResult":
+				var result AsyncResult
+				result, err = New(options...).GetResult(context.Background(), entry.ID)
+				got, wanted = &result, entry.Expect.AsyncResult
+			case "waitForResult":
+				var waitOptions []WaitOption
+				if entry.WaitTimeoutMs != nil {
+					waitOptions = append(waitOptions,
+						WaitTimeout(time.Duration(*entry.WaitTimeoutMs)*time.Millisecond))
+				}
+				var result AsyncResult
+				result, err = New(options...).WaitForResult(context.Background(), entry.ID, waitOptions...)
+				got, wanted = &result, entry.Expect.AsyncResult
 			default:
 				t.Fatalf("this runner has no method %q", entry.Method)
 			}
@@ -400,6 +431,39 @@ func TestConformance(t *testing.T) {
 				return
 			}
 
+			if entry.Method == "getResult" || entry.Method == "waitForResult" {
+				// A GET for the id as one segment of the path, with the key, and nothing in a body.
+				wantPath := "/v1/results/" + entry.ID
+				if raw, ok := entry.Expect.Request["path"]; ok {
+					json.Unmarshal(raw, &wantPath)
+				}
+				for i, request := range requests {
+					agent, _ := request.Headers["user-agent"].(string)
+					_, typed := request.Headers["content-type"]
+					switch {
+					case request.Method != "GET" || request.Path != wantPath:
+						t.Errorf("request %d: %s %s, want GET %s", i, request.Method, request.Path, wantPath)
+					case request.Body != "" || typed:
+						t.Errorf("request %d: a body %q or a content type, want neither", i, request.Body)
+					case !userAgent.MatchString(agent):
+						t.Errorf("request %d: user-agent %q does not match %s", i, agent, file.UserAgent)
+					}
+				}
+				return
+			}
+
+			submitting := entry.Method == "submit" || entry.Method == "submitLarge"
+			if raw, ok := entry.Expect.Request["body"]; ok {
+				var want, first any
+				json.Unmarshal(raw, &want)
+				if len(requests) > 0 {
+					json.Unmarshal([]byte(requests[0].Body), &first)
+				}
+				if !reflect.DeepEqual(first, want) {
+					t.Errorf("the first request's body is not exactly %s", raw)
+				}
+			}
+
 			// The model in force: the call's, else the client's, else none, and then none is sent.
 			model := entry.Call.Model
 			if model == "" {
@@ -424,6 +488,10 @@ func TestConformance(t *testing.T) {
 				if wantModel != "" {
 					wantBody["model"] = wantModel
 				}
+				// An environment is sent by submit, the one the call named, and by nothing else.
+				if submitting {
+					wantBody["environment"] = entry.Environment
+				}
 				// With segments listed, what each request's text must be is checked below.
 				wantText := text
 				if fields, ok := body.(map[string]any); ok && entry.Expect.Segments != nil {
@@ -443,8 +511,8 @@ func TestConformance(t *testing.T) {
 					t.Errorf("request %d: user-agent %q does not match %s", i, agent, file.UserAgent)
 				}
 				if wantBody["text"] = wantText; !reflect.DeepEqual(body, wantBody) {
-					t.Errorf("request %d: body is not exactly %v, the text and the model expected",
-						i, keysOf(wantBody))
+					t.Errorf("request %d: body is not exactly %v, with the text, the model and the "+
+						"environment expected", i, keysOf(wantBody))
 				}
 			}
 			if want := entry.Expect.Models; want != nil && len(requests) != len(want) {
@@ -469,8 +537,10 @@ func TestConformance(t *testing.T) {
 // keysOf names a body's fields, without the text, which may be very long.
 func keysOf(body map[string]any) []string {
 	keys := []string{"text"}
-	if _, named := body["model"]; named {
-		keys = append(keys, "model")
+	for _, key := range []string{"model", "environment"} {
+		if _, named := body[key]; named {
+			keys = append(keys, key)
+		}
 	}
 	return keys
 }

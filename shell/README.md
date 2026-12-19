@@ -5,7 +5,7 @@ from one command. It is one POSIX shell script that needs only `curl` and the st
 utilities, and runs on macOS, Linux and Windows (Git Bash, MSYS2 or WSL).
 
 ```sh
-curl -fsSLO https://raw.githubusercontent.com/detoxify-sh/detoxify-clients/refs/tags/shell/v2.0.2/shell/detoxify.sh
+curl -fsSLO https://raw.githubusercontent.com/detoxify-sh/detoxify-clients/refs/tags/shell/v2.1.0/shell/detoxify.sh
 chmod +x detoxify.sh
 ```
 
@@ -237,6 +237,108 @@ Each segment is a request of its own: it is charged, retried and cached as one. 
 fails, its error is reported and the rest are not sent. With `--no-split` a long text is sent
 whole and the API refuses it as an invalid request.
 
+## Asynchronous calls and webhooks
+
+Without `--environment` the command waits for the scores. With it, the text is handed over and
+the command prints at once the id its result will have. When the text has been scored, every
+webhook you gave that environment in the console is sent the result. Asynchronous calls need a
+paid plan and your API key (server mode), and cost what the same call costs when it waits, once
+scored.
+
+```sh
+detoxify.sh --environment production "You are a wonderful person"
+```
+
+```json
+{ "id": "46e149a6…", "status": "pending", "environment": "production" }
+```
+
+`--environment` (or `-e`) names one of your account's environments; `--model` can be given too.
+Nothing is read from or kept in the cache. The text is sent whole, so one longer than the model
+takes is refused by the API. With `--split` a long text is cut as it is for scoring and the
+command prints a list, one submission for each part, each with its own id and its own delivery.
+If a part is refused the run ends with its error and the rest are not sent; the parts already
+taken stay taken. There is no environment variable for `--environment`: a call is asynchronous
+only when the command says so.
+
+### Fetching a result
+
+```sh
+detoxify.sh --result "$id"
+```
+
+prints one of
+
+```json
+{ "id": "46e149a6…", "status": "pending" }
+{ "id": "46e149a6…", "status": "completed", "result": { "model": "original", "scores": { "toxicity": 0.0007 } } }
+{ "id": "46e149a6…", "status": "failed", "error": { "code": "analysis_timeout", "message": "…" } }
+```
+
+each with exit status 0: a result that is pending or failed is still the answer. `--threshold`
+counts only against a completed result's scores. A result is kept for three days after your last
+call for it; after that, or for an id that is not yours, the command fails with the code
+`not_found` (status 10). Fetching is free.
+
+With no webhook to receive it (a script, a test), wait for it:
+
+```sh
+detoxify.sh --result "$id" --wait        # up to 60 seconds of waiting
+detoxify.sh --result "$id" --wait=30
+detoxify.sh --environment production --wait "$comment"   # hand over, then wait
+```
+
+It asks at once, then after half a second, doubling to five seconds between asks, and prints the
+result once it is completed or failed. If the waits would pass the limit it fails with the code
+`wait_timeout` (status 10); the result may still come. `--wait` takes its seconds only with `=`.
+
+### Receiving a webhook
+
+Each delivery is signed with the webhook's secret (`whsec_…`, shown once in the console when
+you add the webhook). `--verify-webhook` checks the signature and the delivery's age, and prints
+what it says. Give it the three headers as options and the body, exactly as it arrived, on
+standard input (or with `--file`). The secret is read from `DETOXIFY_WEBHOOK_SECRET`, or from a
+file named with `--webhook-secret-file`; it is never an option, where other users of the machine
+could read it.
+
+```sh
+export DETOXIFY_WEBHOOK_SECRET=whsec_…
+
+if event=$(detoxify.sh --verify-webhook \
+  --webhook-id "$HTTP_WEBHOOK_ID" \
+  --webhook-timestamp "$HTTP_WEBHOOK_TIMESTAMP" \
+  --webhook-signature "$HTTP_WEBHOOK_SIGNATURE" <body); then
+  printf '%s\n' "$event" >>deliveries.jsonl # genuine: answer 2xx
+else
+  echo "not ours" >&2 # answer 400
+fi
+```
+
+```json
+{
+  "id": "dlv_2f1c9a70…",
+  "type": "analysis.completed",
+  "created": "2027-01-01T12:00:03.000Z",
+  "environment": "production",
+  "result_id": "46e149a6…",
+  "result": { "model": "original", "scores": { "toxicity": 0.0007 } }
+}
+```
+
+A delivery that is not genuine, is older than `--tolerance` seconds (300), or is not an event
+fails with the code `invalid_webhook` (status 10). `id` is the same on every retry of a delivery,
+so drop one you have already handled. `result_id` is the id `--environment` printed. A delivery
+never carries the text. To find the text without keeping the ids you were given, compute the id
+from the text:
+
+```sh
+detoxify.sh --result-id "$comment"          # {"id":"46e149a6…"}
+detoxify.sh --result-id --model unbiased -f comment.txt
+```
+
+`--result-id` and `--verify-webhook` call nobody and need no key. They need one of `sha256sum`,
+`shasum` or `openssl`, as the cache does.
+
 ## Errors
 
 An error prints nothing on standard output. On standard error it prints one line of JSON, or
@@ -258,8 +360,9 @@ with `--table` a few lines for reading:
 
 - `kind`: the kind of problem, as in the table below;
 - `code`: the API's stable error code; `invalid_configuration` for settings the script
-  refuses (an API key in client mode, say), found before anything is sent; null for a network
-  problem or a failed key command;
+  refuses (an API key in client mode, say), found before anything is sent; `invalid_webhook`
+  for a delivery `--verify-webhook` finds is not genuine; `wait_timeout` when `--wait` ran out of
+  time; null for a network problem or a failed key command;
 - `status`: the HTTP status (null if no response arrived);
 - `message`: for people, and it may change;
 - `details`: per-field problems, on `invalid_request`;
@@ -268,21 +371,21 @@ with `--table` a few lines for reading:
 
 Each kind of problem has its own exit status:
 
-| Status | Kind                 | When                                                                    |
-| ------ | -------------------- | ----------------------------------------------------------------------- |
-| 0      |                      | The text was scored.                                                    |
-| 1      |                      | A score reached `--threshold`.                                          |
-| 2      |                      | The command was used wrongly; nothing was sent.                         |
-| 10     | `Detoxify`           | Any other error, such as a code newer than this script.                 |
-| 11     | `InvalidRequest`     | The text is empty or too long (`invalid_request`, `payload_too_large`). |
-| 12     | `Authentication`     | The key was not accepted, or a publishable key has expired.             |
-| 13     | `QuotaExceeded`      | The month, the anonymous day or a publishable key's units are used up.  |
-| 14     | `AccountSuspended`   | Unpaid usage must be paid first. See `help_url`.                        |
-| 15     | `RateLimit`          | Too many requests in a short time.                                      |
-| 16     | `ServiceUnavailable` | The service could not answer right now.                                 |
-| 17     | `Network`            | The API could not be reached, or did not answer in time.                |
-| 18     | `PermissionDenied`   | A key used where it is not allowed, or a model the plan does not have.  |
-| 19     | `KeyCommand`         | The publishable key command failed; nothing was sent.                   |
+| Status | Kind                 | When                                                                                                                                  |
+| ------ | -------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
+| 0      |                      | The text was scored.                                                                                                                  |
+| 1      |                      | A score reached `--threshold`.                                                                                                        |
+| 2      |                      | The command was used wrongly; nothing was sent.                                                                                       |
+| 10     | `Detoxify`           | Any other error, such as a code newer than this script.                                                                               |
+| 11     | `InvalidRequest`     | The text is empty or too long (`invalid_request`, `payload_too_large`).                                                               |
+| 12     | `Authentication`     | The key was not accepted, or a publishable key has expired.                                                                           |
+| 13     | `QuotaExceeded`      | The month, the anonymous day or a publishable key's units are used up.                                                                |
+| 14     | `AccountSuspended`   | Unpaid usage must be paid first. See `help_url`.                                                                                      |
+| 15     | `RateLimit`          | Too many requests in a short time.                                                                                                    |
+| 16     | `ServiceUnavailable` | The service could not answer right now.                                                                                               |
+| 17     | `Network`            | The API could not be reached, or did not answer in time.                                                                              |
+| 18     | `PermissionDenied`   | A key used where it is not allowed, or a model or an asynchronous call the plan does not have (`model_not_allowed`, `plan_required`). |
+| 19     | `KeyCommand`         | The publishable key command failed; nothing was sent.                                                                                 |
 
 ```sh
 ./detoxify.sh --quiet "$comment"

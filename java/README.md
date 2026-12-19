@@ -10,11 +10,11 @@ Maven:
 <dependency>
   <groupId>sh.detoxify</groupId>
   <artifactId>detoxify-client</artifactId>
-  <version>2.0.2</version>
+  <version>2.1.0</version>
 </dependency>
 ```
 
-Gradle: `implementation("sh.detoxify:detoxify-client:2.0.2")`.
+Gradle: `implementation("sh.detoxify:detoxify-client:2.1.0")`.
 
 ```java
 import sh.detoxify.client.AnalyzeResult;
@@ -34,6 +34,9 @@ thresholds. `getToxicity()` is a `double`; the other five are a `Double`, null f
 does not return them (see [Models](#models)).
 
 Without blocking: `detoxify.analyzeAsync(text)` returns a `CompletableFuture<AnalyzeResult>`.
+
+To hand a text over and be sent its scores later, see
+[Asynchronous calls and webhooks](#asynchronous-calls-and-webhooks).
 
 ## Configuration
 
@@ -242,13 +245,114 @@ Each segment is a request of its own: it is charged, retried and cached as one. 
 fails, its error is thrown and the rest are not sent. With `.splitLongTexts(false)` a long text is
 sent whole and the API refuses it with an `InvalidRequestException`.
 
+## Asynchronous calls and webhooks
+
+`analyze` waits for the scores. `submit` does not: it hands the text over and returns at once
+with the id its result will have. When the text has been scored, every webhook you gave that
+environment in the console is sent the result. Asynchronous calls need a paid plan and your API
+key (server mode), and cost what the same `analyze` costs, once scored.
+
+```java
+Submission submission = detoxify.submit("You are a wonderful person", "production");
+String id = submission.getId();
+```
+
+The second argument is one of your account's environments; a third can name a model
+(`AnalyzeOptions.model("unbiased")`). Nothing is read from or kept in the cache. `submit` sends
+the text whole, so one longer than the model takes is refused by the API. For those,
+`submitLarge` cuts the text as `analyze` does and returns a `List<Submission>`, one submission
+for each segment, each with its own id and its own delivery. If a segment is refused its error
+is thrown and the rest are not sent; the ones already taken stay taken.
+
+Without blocking: `submitAsync` and `submitLargeAsync` return a `CompletableFuture`, as do
+`getResultAsync` and `waitForResultAsync` below.
+
+### Fetching a result
+
+```java
+AsyncResult result = detoxify.getResult(id);
+
+if (result.getStatus() == AsyncResult.Status.COMPLETED) {
+  System.out.println(result.getResult().getScores().getToxicity());
+} else if (result.getStatus() == AsyncResult.Status.FAILED) {
+  System.out.println(result.getError().getCode());
+}
+// Otherwise it is PENDING: not scored yet.
+```
+
+A result is kept for three days after your last call for it. After that, or for an id that is
+not yours, `getResult` throws a `DetoxifyException` whose code is `not_found`. Fetching is free.
+
+With no webhook to receive it (a script, a test), wait for it:
+
+```java
+AsyncResult result = detoxify.waitForResult(id, Duration.ofSeconds(30));
+```
+
+It asks at once, then after half a second, doubling to five seconds between asks, and returns
+the result once it is `COMPLETED` or `FAILED`. If the waits would pass the time you give (60
+seconds unless you say) it throws a `DetoxifyException` whose code is `wait_timeout`; the result
+may still come. Cancelling the future `waitForResultAsync` returns stops the asking.
+
+### Receiving a webhook
+
+Each delivery is signed with the webhook's secret (`whsec_…`, shown once in the console when
+you add the webhook). `Webhooks.verify` checks the signature and the delivery's age, and returns
+what it says. Give it the body exactly as it arrived, before any JSON parsing. In Spring:
+
+```java
+import sh.detoxify.client.DetoxifyException;
+import sh.detoxify.client.WebhookEvent;
+import sh.detoxify.client.Webhooks;
+
+@PostMapping("/webhooks/detoxify")
+ResponseEntity<Void> detoxifyWebhook(
+    @RequestHeader Map<String, String> headers, @RequestBody byte[] body) {
+  WebhookEvent event;
+
+  try {
+    event = Webhooks.verify(System.getenv("DETOXIFY_WEBHOOK_SECRET"), headers, body);
+  } catch (DetoxifyException e) {
+    if ("invalid_webhook".equals(e.getCode())) return ResponseEntity.badRequest().build();
+    throw e;
+  }
+
+  // Answer within 10 seconds; do the work afterwards.
+  executor.execute(
+      () -> {
+        if ("analysis.completed".equals(event.getType())) {
+          System.out.println(event.getResultId() + " " + event.getResult().getScores().getToxicity());
+        } else if ("analysis.failed".equals(event.getType())) {
+          System.out.println(event.getResultId() + " " + event.getError().getCode());
+        }
+      });
+  return ResponseEntity.noContent().build();
+}
+```
+
+The headers are a `Map` from each name, in any case, to a string or to a list of strings, so
+`HttpExchange.getRequestHeaders()` and `HttpHeaders.map()` can be passed as they are. The body
+is a `byte[]` or a `String`. A fourth and a fifth argument set how old a delivery may be (five
+minutes unless you say) and what the time is, for tests.
+
+`event.getId()` is the same on every retry of a delivery, so drop one you have already handled.
+`event.getResultId()` is the id `submit` answered with. It never carries the text. To find the
+text without keeping the ids you were given, compute the id from the text:
+
+```java
+String id = Webhooks.resultId(text); // or Webhooks.resultId(text, "unbiased")
+```
+
+`Webhooks.resultId` and `Webhooks.verify` are static, and need no client and no key.
+
 ## Errors
 
 Everything the client throws is an unchecked `DetoxifyException` (from `analyzeAsync`, the
 future fails with one). It has:
 
 - `getCode()`: the API's stable error code (`invalid_configuration` for a client set up in a way
-  it refuses, found before anything is sent);
+  it refuses, found before anything is sent; `invalid_webhook` from `Webhooks.verify`;
+  `wait_timeout` from `waitForResult`);
 - `getStatus()`: the HTTP status;
 - `getMessage()`: for people, and it may change;
 - `getDetails()`: per-field problems, on `invalid_request`;
@@ -257,16 +361,16 @@ future fails with one). It has:
 
 Catch a subclass to handle one kind of problem:
 
-| Class                         | When                                                                    |
-| ----------------------------- | ----------------------------------------------------------------------- |
-| `InvalidRequestException`     | The text is empty or too long (`invalid_request`, `payload_too_large`). |
-| `AuthenticationException`     | The key was not accepted, or a publishable key has expired.             |
-| `PermissionDeniedException`   | A publishable key off its origin or device, or a model your plan lacks. |
-| `QuotaExceededException`      | The month, the anonymous day or a publishable key's units are used up.  |
-| `AccountSuspendedException`   | Unpaid usage must be paid first. See `getHelpUrl()`.                    |
-| `RateLimitException`          | Too many requests in a short time.                                      |
-| `ServiceUnavailableException` | The service could not answer right now.                                 |
-| `NetworkException`            | The API could not be reached, or did not answer in time.                |
+| Class                         | When                                                                                                                                   |
+| ----------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| `InvalidRequestException`     | The text is empty or too long (`invalid_request`, `payload_too_large`).                                                                |
+| `AuthenticationException`     | The key was not accepted, or a publishable key has expired.                                                                            |
+| `PermissionDeniedException`   | A publishable key off its origin or device, or a model or an asynchronous call your plan lacks (`model_not_allowed`, `plan_required`). |
+| `QuotaExceededException`      | The month, the anonymous day or a publishable key's units are used up.                                                                 |
+| `AccountSuspendedException`   | Unpaid usage must be paid first. See `getHelpUrl()`.                                                                                   |
+| `RateLimitException`          | Too many requests in a short time.                                                                                                     |
+| `ServiceUnavailableException` | The service could not answer right now.                                                                                                |
+| `NetworkException`            | The API could not be reached, or did not answer in time.                                                                               |
 
 ```java
 try {

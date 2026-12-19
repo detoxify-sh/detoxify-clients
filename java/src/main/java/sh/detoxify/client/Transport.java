@@ -13,13 +13,14 @@ import java.util.concurrent.CompletableFuture;
  */
 interface Transport {
   /**
-   * Sends one POST. The future fails only when no response arrived; any response, whatever its
-   * status, completes it.
+   * Sends one request: a POST, or a GET, which has no body ({@code body} is then null). The
+   * future fails only when no response arrived; any response, whatever its status, completes
+   * it.
    */
-  CompletableFuture<Response> post(
-      URI url, Map<String, String> headers, String body, Duration timeout);
+  CompletableFuture<Response> send(
+      String method, URI url, Map<String, String> headers, String body, Duration timeout);
 
-  /** Whether a failure of {@link #post} means the API did not answer in time. */
+  /** Whether a failure of {@link #send} means the API did not answer in time. */
   boolean timedOut(Throwable failure);
 
   /** What came back: all the client reads of a response. */

@@ -108,7 +108,17 @@ def shown_result(result: detoxify_sh.AnalyzeResult) -> dict[str, Any]:
 
 
 def shown(result: Any) -> Any:
-    """What analyze or analyze_segments returned, as the cases write it."""
+    """What a call returned, as the cases write it."""
+    if isinstance(result, detoxify_sh.Submission):
+        return dataclasses.asdict(result)
+    if isinstance(result, detoxify_sh.AsyncResult):
+        # What a result does not have is None here and absent in the cases.
+        return {
+            "id": result.id,
+            "status": result.status,
+            **({} if result.result is None else {"result": shown_result(result.result)}),
+            **({} if result.error is None else {"error": dataclasses.asdict(result.error)}),
+        }
     if isinstance(result, detoxify_sh.PublishableKey):
         return {
             "id": result.id,
@@ -119,7 +129,24 @@ def shown(result: Any) -> Any:
             "maxUnits": result.max_units,
             "label": result.label,
         }
-    return [shown_result(each) for each in result] if isinstance(result, list) else shown_result(result)
+    return [shown(each) for each in result] if isinstance(result, list) else shown_result(result)
+
+
+def call(client: Any, case: dict[str, Any]) -> Any:
+    """The case's call, made: its result, or for the asyncio client the coroutine for it."""
+    method = case.get("method", "analyze")
+    if method == "createPublishableKey":
+        return client.create_publishable_key(**mint_options(case))
+    if method == "getResult":
+        return client.get_result(case["id"])
+    if method == "waitForResult":
+        wait = {"timeout": case["waitTimeoutMs"] / 1000} if "waitTimeoutMs" in case else {}
+        return client.wait_for_result(case["id"], **wait)
+    if method in ("submit", "submitLarge"):
+        send = client.submit if method == "submit" else client.submit_large
+        return send(text_of(case), environment=case["environment"], **call_options(case))
+    send = client.analyze_segments if method == "analyzeSegments" else client.analyze
+    return send(text_of(case), **call_options(case))
 
 
 def secrets_of(case: dict[str, Any]) -> list[str]:
@@ -133,12 +160,10 @@ def check(
 ) -> None:
     expected = case["expect"]
 
-    if "results" in expected:
-        assert outcome == {"result": expected["results"]}
-    elif "publishableKey" in expected:
-        assert outcome == {"result": expected["publishableKey"]}
-    elif "result" in expected:
-        assert outcome == {"result": expected["result"]}
+    answers = ("results", "publishableKey", "submission", "submissions", "asyncResult", "result")
+    answer = next((name for name in answers if name in expected), None)
+    if answer is not None:
+        assert outcome == {"result": expected[answer]}
     else:
         want = expected["error"]
         error = outcome["error"]
@@ -175,9 +200,27 @@ def check(
         assert [request["headers"].get("authorization") for request in requests] == expected["authorizations"]
     if "authorization" in expected.get("request", {}):
         assert requests[0]["headers"].get("authorization") == expected["request"]["authorization"]
+    for name in ("method", "path"):
+        if name in expected.get("request", {}):
+            assert requests[0][name] == expected["request"][name]
+    if case.get("method") in ("getResult", "waitForResult"):
+        # A GET for the id as one segment of the path, with the key, and nothing in a body.
+        for request in requests:
+            assert request["method"] == "GET"
+            assert request["path"] == expected.get("request", {}).get("path", f"/v1/results/{case['id']}")
+            assert request["body"] == ""
+            assert "content-type" not in request["headers"]
+            assert USER_AGENT.match(request["headers"]["user-agent"])
+            assert "dpop" not in request["headers"]
+        return
     text = text_of(case)
     sent = [json.loads(request["body"]) for request in requests]
     minting = case.get("method") == "createPublishableKey"
+    submitting = case.get("method") in ("submit", "submitLarge")
+    if not minting and "body" in expected.get("request", {}):
+        assert sent[0] == expected["request"]["body"]
+    # An environment is sent by submit, the one the call named, and by nothing else.
+    assert [body.get("environment") for body in sent] == [case["environment"] if submitting else None] * len(sent)
     # The model in force: the call's, else the client's, else none, and then none is sent.
     model = case.get("call", {}).get("model", case["client"].get("model"))
     if not minting:
@@ -192,7 +235,9 @@ def check(
         if minting:
             assert body == expected.get("request", {}).get("body", {})
             continue
-        assert sorted(body) == (["text"] if model is None else ["model", "text"])
+        assert sorted(body) == sorted(
+            ["text", *([] if model is None else ["model"]), *(["environment"] if submitting else [])]
+        )
         assert "segments" in expected or body["text"] == text
     if "segments" in expected:
         assert [units(body["text"]) for body in sent] == expected["segments"]
@@ -239,10 +284,7 @@ def test_sync(prepared: dict[str, Any], server_url: str) -> None:
     def run() -> dict[str, Any]:
         try:
             with detoxify_sh.Detoxify(**options(prepared, server_url, keys), sleep=delays.append) as client:
-                if prepared.get("method") == "createPublishableKey":
-                    return {"result": shown(client.create_publishable_key(**mint_options(prepared)))}
-                call = client.analyze_segments if prepared.get("method") == "analyzeSegments" else client.analyze
-                return {"result": shown(call(text_of(prepared), **call_options(prepared)))}
+                return {"result": shown(call(client, prepared))}
         except detoxify_sh.DetoxifyError as error:
             return {"error": error}
 
@@ -262,10 +304,7 @@ def test_async(prepared: dict[str, Any], server_url: str) -> None:
             async with detoxify_sh.AsyncDetoxify(
                 **options(prepared, server_url, keys and keys.later), sleep=record
             ) as client:
-                if prepared.get("method") == "createPublishableKey":
-                    return {"result": shown(await client.create_publishable_key(**mint_options(prepared)))}
-                call = client.analyze_segments if prepared.get("method") == "analyzeSegments" else client.analyze
-                return {"result": shown(await call(text_of(prepared), **call_options(prepared)))}
+                return {"result": shown(await call(client, prepared))}
         except detoxify_sh.DetoxifyError as error:
             return {"error": error}
 

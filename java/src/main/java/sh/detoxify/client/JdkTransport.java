@@ -20,12 +20,16 @@ final class JdkTransport implements Transport {
   }
 
   @Override
-  public CompletableFuture<Response> post(
-      URI url, Map<String, String> headers, String body, Duration timeout) {
+  public CompletableFuture<Response> send(
+      String method, URI url, Map<String, String> headers, String body, Duration timeout) {
     HttpRequest.Builder request =
         HttpRequest.newBuilder(url)
             .timeout(timeout)
-            .POST(HttpRequest.BodyPublishers.ofString(body, StandardCharsets.UTF_8));
+            .method(
+                method,
+                body == null
+                    ? HttpRequest.BodyPublishers.noBody()
+                    : HttpRequest.BodyPublishers.ofString(body, StandardCharsets.UTF_8));
 
     headers.forEach(request::header);
     return http.sendAsync(request.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8))

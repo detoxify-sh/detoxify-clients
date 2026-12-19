@@ -388,8 +388,9 @@ impl<C> Builder<C> {
         proof_url.set_fragment(None);
         let mut headers = HeaderMap::new();
 
+        // The content type is each request's own (`Settings::headers`): one without a body
+        // has none.
         headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
-        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         headers.insert(USER_AGENT, HeaderValue::from_static(USER_AGENT_VALUE));
         if let Some(key) = &key {
             let mut value = HeaderValue::from_str(&format!("Bearer {key}"))
@@ -527,6 +528,28 @@ impl Credential {
     }
 }
 
+/// One request to the API: how it is sent, and the one status that is its answer.
+pub(crate) struct ApiRequest {
+    pub(crate) method: reqwest::Method,
+    pub(crate) url: reqwest::Url,
+    /// JSON, or `None` for a request that has no body (and so no content type).
+    pub(crate) body: Option<Vec<u8>>,
+    /// The status whose body is what was asked for. Any other is an error, or unexpected.
+    pub(crate) ok: u16,
+}
+
+impl ApiRequest {
+    /// A JSON body sent to be answered at once, with a 200.
+    pub(crate) fn post(url: &reqwest::Url, body: Vec<u8>) -> Self {
+        Self {
+            method: reqwest::Method::POST,
+            url: url.clone(),
+            body: Some(body),
+            ok: 200,
+        }
+    }
+}
+
 /// What one attempt came to.
 pub(crate) enum Outcome<T> {
     Done(T),
@@ -607,10 +630,19 @@ impl Settings {
         }
     }
 
-    /// The headers one attempt adds to those every request carries: the publishable key, and
-    /// with a device key a proof signed for this attempt alone.
-    pub(crate) fn headers(&self, credential: Option<&Credential>) -> Result<HeaderMap, Error> {
+    /// The headers one attempt adds to those every request carries: the content type of a
+    /// request that has a body, the publishable key, and with a device key a proof signed for
+    /// this attempt alone.
+    pub(crate) fn headers(
+        &self,
+        request: &ApiRequest,
+        credential: Option<&Credential>,
+    ) -> Result<HeaderMap, Error> {
         let mut headers = HeaderMap::new();
+
+        if request.body.is_some() {
+            headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        }
         let Some(credential) = credential else {
             return Ok(headers);
         };
@@ -646,6 +678,77 @@ impl Settings {
         Ok(())
     }
 
+    /// Asynchronous calls and their results are a server's: the API refuses a publishable key
+    /// for them, so a client in client mode says so before sending anything.
+    fn server_only(&self, what: &str) -> Result<(), Error> {
+        if self.mode != Mode::Server {
+            return Err(Error::configuration(format!(
+                "A client in client mode cannot {what}: do it on your server, with your API key."
+            )));
+        }
+
+        Ok(())
+    }
+
+    /// What `submit` and `submit_large` check before sending anything, and the model in force.
+    pub(crate) fn submitting<'a>(
+        &'a self,
+        environment: &str,
+        options: &'a AnalyzeOptions,
+    ) -> Result<Option<&'a str>, Error> {
+        self.server_only("make an asynchronous call")?;
+        if environment.is_empty() {
+            return Err(Error::configuration(
+                "submit takes the environment whose webhooks get the result, such as                  \"production\".",
+            ));
+        }
+
+        self.model_of(options)
+    }
+
+    /// One text handed over to be scored later. Taken (a 202), to be answered later: scores
+    /// at once (a 200) are not what was asked for.
+    pub(crate) fn submission(
+        &self,
+        text: &str,
+        model: Option<&str>,
+        environment: &str,
+    ) -> ApiRequest {
+        let body = match model {
+            Some(model) => {
+                serde_json::json!({ "text": text, "model": model, "environment": environment })
+            }
+            None => serde_json::json!({ "text": text, "environment": environment }),
+        };
+
+        ApiRequest {
+            method: reqwest::Method::POST,
+            url: self.url.clone(),
+            body: Some(
+                serde_json::to_vec(&body).expect("a JSON object of strings always serializes"),
+            ),
+            ok: 202,
+        }
+    }
+
+    /// The request for a result by its id, or why this client may not make it.
+    pub(crate) fn result_request(&self, id: &str) -> Result<ApiRequest, Error> {
+        self.server_only("fetch a result")?;
+        if id.is_empty() {
+            return Err(Error::configuration(
+                "get_result takes the result's id, as submit answered with it.",
+            ));
+        }
+        let url = format!("{}/v1/results/{}", self.base_url, path_segment(id));
+
+        Ok(ApiRequest {
+            method: reqwest::Method::GET,
+            url: reqwest::Url::parse(&url).expect("the base URL parsed, and the id is escaped"),
+            body: None,
+            ok: 200,
+        })
+    }
+
     pub(crate) fn body(text: &str, model: Option<&str>) -> Vec<u8> {
         // No model named is no `model` sent: the request it always was.
         let body = match model {
@@ -656,8 +759,9 @@ impl Settings {
         serde_json::to_vec(&body).expect("a JSON object of strings always serializes")
     }
 
-    /// What a response means.
+    /// What a response means, to a request whose answer is the status `ok`.
     pub(crate) fn interpret<T: DeserializeOwned>(
+        ok: u16,
         status: u16,
         retry_after: Option<&HeaderValue>,
         body: &[u8],
@@ -667,7 +771,9 @@ impl Settings {
             .and_then(parse_retry_after);
         let json: Option<Value> = serde_json::from_slice(body).ok();
 
-        if status == 200 {
+        // A 200 in answer to `submit`, or a 202 in answer to `analyze`, is not what was asked
+        // for, and falls through to "unexpected" below.
+        if status == ok {
             // Fields beyond those the result has (the model and its scores) are ignored.
             return match json.and_then(|json| serde_json::from_value(json).ok()) {
                 Some(result) => Outcome::Done(result),
@@ -725,6 +831,22 @@ impl fmt::Debug for Settings {
             .field("split_long_texts", &self.split_long_texts)
             .finish()
     }
+}
+
+/// An id as one segment of a path, whatever it holds: every byte but letters, digits and
+/// `-._~` percent-encoded, so no id can name another path.
+fn path_segment(id: &str) -> String {
+    let mut segment = String::with_capacity(id.len());
+
+    for byte in id.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            segment.push(byte as char);
+        } else {
+            segment.push_str(&format!("%{byte:02X}"));
+        }
+    }
+
+    segment
 }
 
 /// The memory cache's key: one model's result for a text is never another's, and no model is
@@ -1023,6 +1145,7 @@ mod tests {
     #[test]
     fn backoff_doubles_within_its_jitter_and_retry_after_is_capped() {
         let busy = Settings::interpret::<AnalyzeResult>(
+            200,
             503,
             None,
             br#"{"error":{"code":"overloaded","message":"Busy."}}"#,
@@ -1043,6 +1166,7 @@ mod tests {
             }
         }
         let asked = Settings::interpret::<AnalyzeResult>(
+            200,
             429,
             Some(&HeaderValue::from_static("3600")),
             br#"{"error":{"code":"rate_limited","message":"Slow."}}"#,
@@ -1059,12 +1183,13 @@ mod tests {
         let fine = br#"{"model":"original","request_id":"x","scores":{"toxicity":0.1,"severe_toxicity":0,"obscene":0,"threat":0,"insult":0,"identity_attack":0,"new":1}}"#;
 
         assert!(matches!(
-            Settings::interpret::<AnalyzeResult>(200, None, fine),
+            Settings::interpret::<AnalyzeResult>(200, 200, None, fine),
             Outcome::Done(_)
         ));
         // The default model's answer is read like any other's: toxicity alone is a result.
         assert!(matches!(
             Settings::interpret::<AnalyzeResult>(
+                200,
                 200,
                 None,
                 br#"{"model":"original","scores":{"toxicity":0.4}}"#
@@ -1107,7 +1232,7 @@ mod tests {
             ),
         ] {
             let Outcome::Failed { error, retry } =
-                Settings::interpret::<AnalyzeResult>(status, None, body)
+                Settings::interpret::<AnalyzeResult>(200, status, None, body)
             else {
                 panic!("{status} is an error");
             };

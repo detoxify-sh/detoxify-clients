@@ -242,6 +242,130 @@ Each segment is a request of its own: it is charged, retried and cached as one. 
 fails, its error is returned and the rest are not sent. With `split_long_texts: false` a long
 text is sent whole and the API refuses it with a `DetoxifySh.InvalidRequestError`.
 
+## Asynchronous calls and webhooks
+
+`analyze/2` waits for the scores. `submit/3` does not: it hands the text over and returns at once
+with the id its result will have. When the text has been scored, every webhook you gave that
+environment in the console is sent the result. Asynchronous calls need a paid plan and your API
+key (server mode), and cost what the same `analyze/2` costs, once scored.
+
+```elixir
+{:ok, %DetoxifySh.Submission{id: id}} =
+  DetoxifySh.submit(client, "You are a wonderful person", "production")
+```
+
+The environment is one of your account's environments; `model:` can be named too. Nothing is read
+from or kept in the cache. `submit/3` sends the text whole, so one longer than the model takes is
+refused by the API. For those, `submit_large/3` cuts the text as `analyze/2` does and returns
+`{:ok, submissions}`, a list with one submission for each segment, each with its own id and its
+own delivery. If a segment is refused its error is returned and the rest are not sent; the ones
+already taken stay taken.
+
+### Fetching a result
+
+```elixir
+case DetoxifySh.get_result(client, id) do
+  {:ok, %DetoxifySh.AsyncResult{status: :completed, result: result}} ->
+    IO.puts(result.scores.toxicity)
+
+  {:ok, %DetoxifySh.AsyncResult{status: :failed, error: error}} ->
+    IO.puts(error.code)
+
+  # Not scored yet.
+  {:ok, %DetoxifySh.AsyncResult{status: :pending}} ->
+    :ok
+
+  {:error, error} ->
+    raise error
+end
+```
+
+A result is kept for three days after your last call for it. After that, or for an id that is
+not yours, `get_result/2` returns a `DetoxifySh.Error` whose `code` is `"not_found"`. Fetching is
+free.
+
+With no webhook to receive it (a script, a test), wait for it:
+
+```elixir
+{:ok, result} = DetoxifySh.wait_for_result(client, id, timeout: 30_000)
+```
+
+It asks at once, then after half a second, doubling to five seconds between asks, and returns
+the result once it is `:completed` or `:failed`. If the waits would pass `timeout` (in
+milliseconds, 60,000 unless you say) it returns a `DetoxifySh.Error` whose `code` is
+`"wait_timeout"`; the result may still come. The calling process sleeps between asks.
+
+`submit!/3`, `submit_large!/3`, `get_result!/2` and `wait_for_result!/3` return the value and
+raise the error instead.
+
+### Receiving a webhook
+
+Each delivery is signed with the webhook's secret (`whsec_…`, shown once in the console when
+you add the webhook). `DetoxifySh.verify_webhook/3` checks the signature and the delivery's age,
+and returns what it says. Give it the body exactly as it arrived, before any JSON parsing. In a
+Phoenix application `Plug.Parsers` reads a JSON body before a controller runs, so receive
+deliveries in a plug of your own, placed in the endpoint before `Plug.Parsers`:
+
+```elixir
+defmodule MyAppWeb.DetoxifyWebhook do
+  @behaviour Plug
+  import Plug.Conn
+
+  @impl true
+  def init(options), do: options
+
+  @impl true
+  def call(%Plug.Conn{method: "POST", request_path: "/webhooks/detoxify"} = conn, _options) do
+    # A delivery is small: one read holds all of it.
+    {:ok, body, conn} = read_body(conn)
+    secret = System.fetch_env!("DETOXIFY_WEBHOOK_SECRET")
+
+    case DetoxifySh.verify_webhook(secret, conn.req_headers, body) do
+      {:ok, event} ->
+        # Answer within 10 seconds; do the work afterwards.
+        Task.Supervisor.start_child(MyApp.TaskSupervisor, fn -> handle(event) end)
+        conn |> send_resp(204, "") |> halt()
+
+      {:error, %DetoxifySh.Error{code: "invalid_webhook"}} ->
+        conn |> send_resp(400, "") |> halt()
+
+      {:error, error} ->
+        raise error
+    end
+  end
+
+  def call(conn, _options), do: conn
+
+  defp handle(%DetoxifySh.WebhookEvent{type: "analysis.completed"} = event) do
+    IO.puts("#{event.result_id} #{event.result.scores.toxicity}")
+  end
+
+  defp handle(%DetoxifySh.WebhookEvent{type: "analysis.failed"} = event) do
+    IO.puts("#{event.result_id} #{event.error.code}")
+  end
+
+  defp handle(_event), do: :ok
+end
+```
+
+```elixir
+# lib/my_app_web/endpoint.ex
+plug MyAppWeb.DetoxifyWebhook
+plug Plug.Parsers, parsers: [:urlencoded, :multipart, :json], json_decoder: Jason
+```
+
+`event.id` is the same on every retry of a delivery, so drop one you have already handled.
+`event.result_id` is the id `submit/3` answered with. It never carries the text. To find the text
+without keeping the ids you were given, compute the id from the text:
+
+```elixir
+id = DetoxifySh.result_id(text) # or DetoxifySh.result_id(text, "unbiased")
+```
+
+`result_id/1` and `verify_webhook/3` need no client and no key. They are also
+`DetoxifySh.Webhooks.result_id/1` and `DetoxifySh.Webhooks.verify/3`, and `verify_webhook!/3`
+returns the event and raises the error.
+
 ## Errors
 
 `analyze/2`, `analyze_segments/2` and `create_publishable_key/2` return `{:error, exception}`,
@@ -249,7 +373,8 @@ and `analyze!/2`, `analyze_segments!/2` and `create_publishable_key!/2` raise it
 has:
 
 - `code`: the API's stable error code, or `"invalid_configuration"` for a client set up in a way
-  it refuses;
+  it refuses, `"invalid_webhook"` for a webhook delivery that is not genuine, `"wait_timeout"`
+  for a result still pending when the wait for it ran out;
 - `status`: the HTTP status;
 - `message`: for people, and it may change;
 - `details`: per-field problems, on `invalid_request`;
@@ -258,17 +383,17 @@ has:
 
 Match on the exception to handle one kind of problem:
 
-| Exception                            | When                                                                       |
-| ------------------------------------ | -------------------------------------------------------------------------- |
-| `DetoxifySh.InvalidRequestError`     | The text is empty or too long (`invalid_request`, `payload_too_large`).    |
-| `DetoxifySh.AuthenticationError`     | The key was not accepted, or a publishable key has expired.                |
-| `DetoxifySh.PermissionDeniedError`   | A publishable key used where it is not allowed, or a model the plan lacks. |
-| `DetoxifySh.QuotaExceededError`      | The month, the anonymous day or a publishable key's units are used up.     |
-| `DetoxifySh.AccountSuspendedError`   | Unpaid usage must be paid first. See `help_url`.                           |
-| `DetoxifySh.RateLimitError`          | Too many requests in a short time.                                         |
-| `DetoxifySh.ServiceUnavailableError` | The service could not answer right now.                                    |
-| `DetoxifySh.NetworkError`            | The API could not be reached, or did not answer in time.                   |
-| `DetoxifySh.Error`                   | Anything else, including codes newer than this client.                     |
+| Exception                            | When                                                                                                                                      |
+| ------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| `DetoxifySh.InvalidRequestError`     | The text is empty or too long (`invalid_request`, `payload_too_large`).                                                                   |
+| `DetoxifySh.AuthenticationError`     | The key was not accepted, or a publishable key has expired.                                                                               |
+| `DetoxifySh.PermissionDeniedError`   | A publishable key used where it is not allowed, or a model or an asynchronous call the plan lacks (`model_not_allowed`, `plan_required`). |
+| `DetoxifySh.QuotaExceededError`      | The month, the anonymous day or a publishable key's units are used up.                                                                    |
+| `DetoxifySh.AccountSuspendedError`   | Unpaid usage must be paid first. See `help_url`.                                                                                          |
+| `DetoxifySh.RateLimitError`          | Too many requests in a short time.                                                                                                        |
+| `DetoxifySh.ServiceUnavailableError` | The service could not answer right now.                                                                                                   |
+| `DetoxifySh.NetworkError`            | The API could not be reached, or did not answer in time.                                                                                  |
+| `DetoxifySh.Error`                   | Anything else, including codes newer than this client.                                                                                    |
 
 ```elixir
 case DetoxifySh.analyze(client, text) do

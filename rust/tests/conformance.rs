@@ -15,7 +15,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use detoxify_sh::{AnalyzeOptions, DeviceKey, Error, Mode, PublishableKey, PublishableKeyParams};
+use detoxify_sh::{
+    AnalyzeOptions, AsyncResult, DeviceKey, Error, Mode, PublishableKey, PublishableKeyParams,
+};
 use p256::ecdsa::signature::Signer;
 use p256::ecdsa::{Signature, SigningKey};
 use serde_json::{Value, json};
@@ -125,8 +127,15 @@ fn play(
         );
     }
     let text = text.as_str();
-    let by_segment = case["method"] == "analyzeSegments";
-    let minting = case["method"] == "createPublishableKey";
+    let method = case["method"].as_str().unwrap_or("analyze");
+    let by_segment = method == "analyzeSegments";
+    let minting = method == "createPublishableKey";
+    // An asynchronous call hands a text to an environment; a result is fetched by its id.
+    let submitting = matches!(method, "submit" | "submitLarge");
+    let fetching = matches!(method, "getResult" | "waitForResult");
+    let environment = case["environment"].as_str().unwrap_or_default();
+    let id = case["id"].as_str().unwrap_or_default();
+    let wait_timeout = case["waitTimeoutMs"].as_u64().map(Duration::from_millis);
     let params = PublishableKeyParams {
         expires_in: case["params"]["expiresIn"].as_u64(),
         allowed_origins: case["params"]["allowedOrigins"].as_array().map(|origins| {
@@ -231,6 +240,31 @@ fn play(
                 Ok(client) => runtime.block_on(async {
                     if minting {
                         client.create_publishable_key(params).await.map(minted)
+                    } else if method == "submit" {
+                        let submission = if case["call"].is_null() {
+                            client.submit(text, environment).await
+                        } else {
+                            client.submit_with(text, environment, call()).await
+                        };
+
+                        submission.map(|submission| json!(submission))
+                    } else if method == "submitLarge" {
+                        let submissions = if case["call"].is_null() {
+                            client.submit_large(text, environment).await
+                        } else {
+                            client.submit_large_with(text, environment, call()).await
+                        };
+
+                        submissions.map(|list| json!(list))
+                    } else if method == "getResult" {
+                        client.get_result(id).await.map(fetched)
+                    } else if method == "waitForResult" {
+                        let result = match wait_timeout {
+                            Some(timeout) => client.wait_for_result_with(id, timeout).await,
+                            None => client.wait_for_result(id).await,
+                        };
+
+                        result.map(fetched)
                     } else if case["call"].is_null() {
                         // A case with nothing to say for its call goes the short way.
                         if by_segment {
@@ -264,6 +298,31 @@ fn play(
                 Ok(client) => {
                     if minting {
                         client.create_publishable_key(params).map(minted)
+                    } else if method == "submit" {
+                        let submission = if case["call"].is_null() {
+                            client.submit(text, environment)
+                        } else {
+                            client.submit_with(text, environment, call())
+                        };
+
+                        submission.map(|submission| json!(submission))
+                    } else if method == "submitLarge" {
+                        let submissions = if case["call"].is_null() {
+                            client.submit_large(text, environment)
+                        } else {
+                            client.submit_large_with(text, environment, call())
+                        };
+
+                        submissions.map(|list| json!(list))
+                    } else if method == "getResult" {
+                        client.get_result(id).map(fetched)
+                    } else if method == "waitForResult" {
+                        let result = match wait_timeout {
+                            Some(timeout) => client.wait_for_result_with(id, timeout),
+                            None => client.wait_for_result(id),
+                        };
+
+                        result.map(fetched)
                     } else if case["call"].is_null() {
                         if by_segment {
                             client.analyze_segments(text).map(|list| json!(list))
@@ -292,12 +351,13 @@ fn play(
     // The outcome.
     match (&outcome, &expect["error"]) {
         (Ok(actual), Value::Null) => {
-            let expected = &expect[if minting {
-                "publishableKey"
-            } else if by_segment {
-                "results"
-            } else {
-                "result"
+            let expected = &expect[match method {
+                "createPublishableKey" => "publishableKey",
+                "analyzeSegments" => "results",
+                "submit" => "submission",
+                "submitLarge" => "submissions",
+                "getResult" | "waitForResult" => "asyncResult",
+                _ => "result",
             }];
 
             if !same(actual, expected) {
@@ -434,11 +494,31 @@ fn play(
         Value::Null => &options["model"],
         model => model,
     };
-    let path = if minting {
-        "/v1/publishable-keys"
+    // A result is fetched with a GET for its id, as one segment of the path.
+    let (verb, path) = if fetching {
+        let path = match expect["request"]["path"].as_str() {
+            Some(path) => path.to_string(),
+            None => format!("/v1/results/{id}"),
+        };
+
+        ("GET", path)
+    } else if minting {
+        ("POST", "/v1/publishable-keys".to_string())
     } else {
-        "/v1/analyze"
+        ("POST", "/v1/analyze".to_string())
     };
+
+    for (field, sent) in [("method", verb), ("path", path.as_str())] {
+        if expect["request"]
+            .get(field)
+            .is_some_and(|wanted| wanted != sent)
+        {
+            problems.push(format!(
+                "the case expects {field} {}, the runner {sent}",
+                expect["request"][field]
+            ));
+        }
+    }
 
     for (index, request) in requests.iter().enumerate() {
         let headers = &request["headers"];
@@ -447,11 +527,33 @@ fn play(
             .and_then(|body| serde_json::from_str(body).ok());
         let agent = headers["user-agent"].as_str().unwrap_or_default();
 
-        if request["method"] != "POST" || request["path"] != path {
+        if request["method"] != verb || request["path"] != path.as_str() {
             problems.push(format!(
                 "request {index}: {} {}",
                 request["method"], request["path"]
             ));
+        }
+        if !user_agent.is_match(agent) {
+            problems.push(format!("request {index}: user-agent {agent:?}"));
+        }
+        if fetching {
+            // With the key, and nothing in a body: so no content type either.
+            if request["body"]
+                .as_str()
+                .is_some_and(|body| !body.is_empty())
+            {
+                problems.push(format!("request {index}: a GET with a body"));
+            }
+            if !headers["content-type"].is_null() {
+                problems.push(format!(
+                    "request {index}: a GET with content-type {}",
+                    headers["content-type"]
+                ));
+            }
+            if headers["authorization"].is_null() {
+                problems.push(format!("request {index}: a GET without the key"));
+            }
+            continue;
         }
         if !headers["content-type"]
             .as_str()
@@ -462,9 +564,6 @@ fn play(
                 headers["content-type"]
             ));
         }
-        if !user_agent.is_match(agent) {
-            problems.push(format!("request {index}: user-agent {agent:?}"));
-        }
         if minting {
             // The body is exactly the params given, under the API's names.
             let wanted = expect["request"].get("body").cloned().unwrap_or(json!({}));
@@ -474,12 +573,22 @@ fn play(
             }
             continue;
         }
+        if index == 0 && !minting {
+            if let Some(wanted) = expect["request"].get("body") {
+                if !body.as_ref().is_some_and(|body| same(body, wanted)) {
+                    problems.push(format!("request {index}: body {}", request["body"]));
+                }
+            }
+        }
         // The body is exactly {text}, or exactly {text, model} when it names a model: the
-        // case's text, or with `segments` one piece of it.
+        // case's text, or with `segments` one piece of it. An environment is sent by submit,
+        // the one the call named, and by nothing else.
         match body.as_ref().and_then(Value::as_object) {
             Some(body)
-                if body.len() == 1 + usize::from(body.contains_key("model"))
+                if body.len()
+                    == 1 + usize::from(body.contains_key("model")) + usize::from(submitting)
                     && body.get("model").is_none_or(Value::is_string)
+                    && (!submitting || body.get("environment") == Some(&json!(environment)))
                     && body
                         .get("text")
                         .and_then(Value::as_str)
@@ -531,6 +640,20 @@ fn device_key() -> DeviceKey {
         Ok::<[u8; 64], Infallible>(signature.to_bytes().into())
     })
     .unwrap()
+}
+
+/// A fetched result as the cases state one: {id, status}, with the result when completed and
+/// the error when failed.
+fn fetched(result: AsyncResult) -> Value {
+    let mut stated = json!({ "id": result.id(), "status": result.status() });
+
+    match result {
+        AsyncResult::Pending { .. } => {}
+        AsyncResult::Completed { result, .. } => stated["result"] = json!(result),
+        AsyncResult::Failed { error, .. } => stated["error"] = json!(error),
+    }
+
+    stated
 }
 
 /// A minted key as the cases state one.

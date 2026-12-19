@@ -208,6 +208,96 @@ Each segment is a request of its own: it is charged, retried and cached as one. 
 fails, its error is thrown and the rest are not sent. With `SplitLongTexts` false a long text is
 sent whole and the API refuses it with an `InvalidRequestException`.
 
+## Asynchronous calls and webhooks
+
+`AnalyzeAsync` waits for the scores. `SubmitAsync` does not: it hands the text over and returns
+at once with the id its result will have. When the text has been scored, every webhook you gave
+that environment in the console is sent the result. Asynchronous calls need a paid plan and your
+API key (server mode), and cost what the same `AnalyzeAsync` costs, once scored.
+
+```csharp
+var submission = await detoxify.SubmitAsync("You are a wonderful person", "production");
+var id = submission.Id;
+```
+
+The environment is one of your account's environments; a model can be named too, with
+`AnalyzeOptions`. Nothing is read from or kept in the cache. `SubmitAsync` sends the text whole,
+so one longer than the model takes is refused by the API. For those, `SubmitLargeAsync` cuts the
+text as `AnalyzeAsync` does and returns a list, one submission for each segment, each with its
+own id and its own delivery. If a segment is refused its error is thrown and the rest are not
+sent; the ones already taken stay taken.
+
+### Fetching a result
+
+```csharp
+var result = await detoxify.GetResultAsync(id);
+
+if (result.Status == AsyncResultStatus.Completed) Console.WriteLine(result.Result!.Scores.Toxicity);
+else if (result.Status == AsyncResultStatus.Failed) Console.WriteLine(result.Error!.Code);
+// Otherwise it is AsyncResultStatus.Pending: not scored yet.
+```
+
+A result is kept for three days after your last call for it. After that, or for an id that is
+not yours, `GetResultAsync` throws a `DetoxifyException` whose `Code` is `not_found`. Fetching is
+free.
+
+With no webhook to receive it (a script, a test), wait for it:
+
+```csharp
+var result = await detoxify.WaitForResultAsync(id, TimeSpan.FromSeconds(30));
+```
+
+It asks at once, then after half a second, doubling to five seconds between asks, and returns
+the result once it is completed or failed. If the waits would pass the timeout (60 seconds
+unless you say) it throws a `DetoxifyException` whose `Code` is `wait_timeout`; the result may
+still come.
+
+### Receiving a webhook
+
+Each delivery is signed with the webhook's secret (`whsec_…`, shown once in the console when
+you add the webhook). `DetoxifyWebhooks.Verify` checks the signature and the delivery's age, and
+returns what it says. Give it the body exactly as it arrived, before any JSON parsing:
+
+```csharp
+app.MapPost("/webhooks/detoxify", async (HttpRequest request, IConfiguration configuration) =>
+{
+    using var raw = new MemoryStream();
+    await request.Body.CopyToAsync(raw);
+
+    WebhookEvent delivery;
+    try
+    {
+        delivery = DetoxifyWebhooks.Verify(configuration["Detoxify:WebhookSecret"]!, request.Headers, raw.ToArray());
+    }
+    catch (DetoxifyException e) when (e.Code == "invalid_webhook")
+    {
+        return Results.BadRequest();
+    }
+
+    // Answer within 10 seconds; do the work afterwards.
+    _ = Task.Run(() =>
+    {
+        if (delivery.Type == "analysis.completed") Console.WriteLine($"{delivery.ResultId} {delivery.Result!.Scores.Toxicity}");
+        else if (delivery.Type == "analysis.failed") Console.WriteLine($"{delivery.ResultId} {delivery.Error!.Code}");
+    });
+
+    return Results.NoContent();
+});
+```
+
+`Verify` takes the headers as ASP.NET Core holds them (`Request.Headers`), as `System.Net.Http`
+does, or as any pairs of name and value, and the body as bytes or as a string.
+
+`delivery.Id` is the same on every retry of a delivery, so drop one you have already handled.
+`delivery.ResultId` is the id `SubmitAsync` answered with. It never carries the text. To find the
+text without keeping the ids you were given, compute the id from the text:
+
+```csharp
+var id = DetoxifyWebhooks.ResultId(text); // or DetoxifyWebhooks.ResultId(text, "unbiased")
+```
+
+`DetoxifyWebhooks.ResultId` and `DetoxifyWebhooks.Verify` need no client and no key.
+
 ## Errors
 
 Everything the client throws is a `DetoxifyException`, with:
@@ -222,16 +312,16 @@ Everything the client throws is a `DetoxifyException`, with:
 
 Catch a subclass to handle one kind of problem:
 
-| Class                         | When                                                                                                                             |
-| ----------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
-| `InvalidRequestException`     | The text is empty or too long (`invalid_request`, `payload_too_large`).                                                          |
-| `AuthenticationException`     | The key was not accepted, or a publishable key has expired.                                                                      |
-| `PermissionDeniedException`   | A publishable key used from an origin or device it is not locked to, or a model the plan does not include (`model_not_allowed`). |
-| `QuotaExceededException`      | The month, the anonymous day or a publishable key's units are used up.                                                           |
-| `AccountSuspendedException`   | Unpaid usage must be paid first. See `HelpUrl`.                                                                                  |
-| `RateLimitException`          | Too many requests in a short time.                                                                                               |
-| `ServiceUnavailableException` | The service could not answer right now.                                                                                          |
-| `NetworkException`            | The API could not be reached, or did not answer in time.                                                                         |
+| Class                         | When                                                                                                                                                                      |
+| ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `InvalidRequestException`     | The text is empty or too long (`invalid_request`, `payload_too_large`).                                                                                                   |
+| `AuthenticationException`     | The key was not accepted, or a publishable key has expired.                                                                                                               |
+| `PermissionDeniedException`   | A publishable key used from an origin or device it is not locked to, or a model or an asynchronous call the plan does not include (`model_not_allowed`, `plan_required`). |
+| `QuotaExceededException`      | The month, the anonymous day or a publishable key's units are used up.                                                                                                    |
+| `AccountSuspendedException`   | Unpaid usage must be paid first. See `HelpUrl`.                                                                                                                           |
+| `RateLimitException`          | Too many requests in a short time.                                                                                                                                        |
+| `ServiceUnavailableException` | The service could not answer right now.                                                                                                                                   |
+| `NetworkException`            | The API could not be reached, or did not answer in time.                                                                                                                  |
 
 ## Retries
 

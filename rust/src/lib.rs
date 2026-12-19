@@ -19,6 +19,10 @@
 //! the API key: the server mints a short-lived publishable key
 //! ([`Detoxify::create_publishable_key`]) and the app uses it in [`Mode::Client`].
 //!
+//! A call that need not wait for its scores is [`Detoxify::submit`]: the result goes to your
+//! webhooks, where [`verify_webhook`] checks each delivery, or is fetched with
+//! [`Detoxify::get_result`].
+//!
 //! [`Detoxify`] is async and runs on Tokio. With the `blocking` feature,
 //! `detoxify_sh::blocking::Detoxify` does the same on the calling thread.
 #![forbid(unsafe_code)]
@@ -35,8 +39,10 @@ mod device;
 mod error;
 mod keys;
 mod lru;
+mod results;
 mod segments;
 mod store;
+mod webhooks;
 
 use serde::{Deserialize, Serialize};
 
@@ -47,8 +53,13 @@ pub use config::{
 pub use device::DeviceKey;
 pub use error::{ApiError, BoxError, CallbackError, Error, ErrorDetail, NetworkError};
 pub use keys::{Mode, PublishableKey, PublishableKeyParams};
+pub use results::{AsyncResult, DEFAULT_WAIT_TIMEOUT, ResultError, Submission};
 pub use segments::{MAX_TEXT_LENGTH, MAX_TEXT_LENGTHS};
 pub use store::{Cache, CacheFuture, CacheOperation, CacheStore, DEFAULT_CACHE_TIMEOUT, cache_key};
+pub use webhooks::{
+    DEFAULT_WEBHOOK_TOLERANCE, WebhookEvent, WebhookOptions, result_id, verify_webhook,
+    verify_webhook_with,
+};
 
 /// This client's version.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -130,7 +141,8 @@ pub struct Scores {
     pub sexual_explicit: Option<f64>,
 }
 
-/// What one call of `analyze_with` or `analyze_segments_with` may say for itself.
+/// What one call of `analyze_with`, `analyze_segments_with`, `submit_with` or
+/// `submit_large_with` may say for itself.
 ///
 /// ```no_run
 /// # async fn run(detoxify: detoxify_sh::Detoxify) -> Result<(), detoxify_sh::Error> {

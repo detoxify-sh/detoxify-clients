@@ -6,7 +6,10 @@ defmodule DetoxifySh.Error do
     * `:code` - the API's stable error code, a string (so a code newer than this client still
       arrives); `"unexpected_response"` when the answer was not the API's;
       `"invalid_configuration"` when the client was set up in a way it refuses (an API key in
-      client mode, say), which is found before anything is sent; `nil` for a network problem.
+      client mode, say), which is found before anything is sent; `"invalid_webhook"` when
+      `DetoxifySh.Webhooks.verify/4` finds a delivery is not genuine; `"wait_timeout"` when
+      `DetoxifySh.wait_for_result/3` gave up on a result still pending; `nil` for a network
+      problem.
     * `:status` - the HTTP status, or `nil` if no response arrived.
     * `:message` - for people, and it may change: match on the module or `:code`, not on it.
     * `:details` - per-field problems on `invalid_request`, as a list of
@@ -45,6 +48,7 @@ defmodule DetoxifySh.Error do
     "publishable_key_expired" => DetoxifySh.AuthenticationError,
     "key_not_allowed" => DetoxifySh.PermissionDeniedError,
     "model_not_allowed" => DetoxifySh.PermissionDeniedError,
+    "plan_required" => DetoxifySh.PermissionDeniedError,
     "publishable_key_exhausted" => DetoxifySh.QuotaExceededError,
     "quota_exceeded" => DetoxifySh.QuotaExceededError,
     "anonymous_quota_exceeded" => DetoxifySh.QuotaExceededError,
@@ -69,10 +73,17 @@ defmodule DetoxifySh.Error do
   # A mistake in how the client was set up, found before anything is sent. The message never
   # names the key that was refused.
   @spec configuration(String.t()) :: t()
-  def configuration(message) do
+  def configuration(message), do: local("invalid_configuration", message)
+
+  @doc false
+  # An error the client itself found, with no response behind it: a setup it refuses, a
+  # webhook delivery that is not genuine (`invalid_webhook`), a result still pending when the
+  # wait for it ran out (`wait_timeout`).
+  @spec local(String.t(), String.t()) :: t()
+  def local(code, message) do
     %__MODULE__{
       message: message,
-      code: "invalid_configuration",
+      code: code,
       status: nil,
       details: nil,
       help_url: nil,
@@ -98,8 +109,8 @@ defmodule DetoxifySh.PermissionDeniedError do
   @moduledoc """
   The key is genuine and may not be used this way (`key_not_allowed`): a publishable key from
   an origin or device it is not locked to, or used for anything but analyzing. Or the account
-  may not use the model it named (`model_not_allowed`): `:help_url` says where to get a plan
-  that may.
+  may not use the model it named (`model_not_allowed`) or make asynchronous calls
+  (`plan_required`): `:help_url` says where to get a plan that may.
   """
   defexception [:code, :status, :message, :details, :help_url, :retry_after]
 end

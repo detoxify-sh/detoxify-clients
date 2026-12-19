@@ -10,7 +10,9 @@ module DetoxifySh
   # `code` is the API's stable error code (a string, so a code newer than this client still
   # arrives); "unexpected_response" when the answer was not the API's; "invalid_configuration"
   # when the client was set up in a way it refuses (an API key in client mode, say), which is
-  # found before anything is sent; nil for a network problem. The message is for people and may change: branch on `code` or the class.
+  # found before anything is sent; "invalid_webhook" when `verify_webhook` finds a delivery is
+  # not genuine; "wait_timeout" when `wait_for_result` ran out of time; nil for a network
+  # problem. The message is for people and may change: branch on `code` or the class.
   class DetoxifyError < StandardError
     # The HTTP status, or nil if no response arrived.
     attr_reader :code, :status
@@ -43,7 +45,8 @@ module DetoxifySh
 
   # The key is genuine and may not be used this way (`key_not_allowed`): a publishable key
   # from an origin or device it is not locked to, or used for anything but analyzing. Or the
-  # account's plan does not include the model named (`model_not_allowed`): see `help_url`.
+  # account's plan does not have what was asked for: a model (`model_not_allowed`), or an
+  # asynchronous call (`plan_required`). `help_url` says where to get it.
   class PermissionDeniedError < DetoxifyError; end
 
   # The allowance is used up: the free plan's month, the day's calls without a key, or the
@@ -69,6 +72,7 @@ module DetoxifySh
     "publishable_key_expired" => AuthenticationError,
     "key_not_allowed" => PermissionDeniedError,
     "model_not_allowed" => PermissionDeniedError,
+    "plan_required" => PermissionDeniedError,
     "publishable_key_exhausted" => QuotaExceededError,
     "quota_exceeded" => QuotaExceededError,
     "anonymous_quota_exceeded" => QuotaExceededError,

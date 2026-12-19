@@ -553,6 +553,162 @@ final class ClientTest extends TestCase
         self::assertSame('publishable_key_expired', $error->errorCode);
     }
 
+    public function testSubmitIsNeverAnsweredFromTheCacheAndNeverFillsIt(): void
+    {
+        // A result in the cache is not an answer to submit: the call must reach the API. This
+        // case answers every request with scores, which to submit is an unexpected response.
+        self::control('DELETE', 'success');
+        $client = new Client('dtx_k', \conformanceServerUrl() . '/case/success');
+        $client->analyze('hello');
+        foreach ([1, 2] as $_) {
+            self::assertSame(
+                'unexpected_response',
+                self::refusal(static fn () => $client->submit('hello', 'production'))->errorCode,
+            );
+        }
+        self::assertEquals(
+            [['text' => 'hello'], ['text' => 'hello', 'environment' => 'production'], ['text' => 'hello', 'environment' => 'production']],
+            self::bodiesSent('success'),
+        );
+
+        // And a submission is not a result: analyze of a text only submitted still asks. This
+        // case answers every request with a 202, which to analyze is an unexpected response.
+        self::control('DELETE', 'submit_success');
+        $client = new Client('dtx_k', \conformanceServerUrl() . '/case/submit_success');
+        $first = $client->submit('another', 'production');
+        self::assertSame('pending', $first->status);
+        self::assertSame('production', $first->environment);
+        self::assertEquals($first, $client->submit('another', 'production'));
+        self::assertSame(
+            'unexpected_response',
+            self::refusal(static fn () => $client->analyze('another'))->errorCode,
+        );
+        self::assertEquals(
+            [['text' => 'another', 'environment' => 'production'], ['text' => 'another', 'environment' => 'production'], ['text' => 'another']],
+            self::bodiesSent('submit_success'),
+        );
+    }
+
+    public function testSubmitNeverReadsOrWritesAStore(): void
+    {
+        $store = new class () implements \DetoxifySh\CacheStore {
+            public int $calls = 0;
+
+            public function get(string $key): ?string
+            {
+                $this->calls++;
+
+                return null;
+            }
+
+            public function set(string $key, string $value, int $ttlSeconds): void
+            {
+                $this->calls++;
+            }
+        };
+        self::control('DELETE', 'submit_success');
+        $client = new Client('dtx_k', \conformanceServerUrl() . '/case/submit_success', cache: $store);
+        $client->submit('hello', 'production');
+        $client->submitLarge('hello', 'production');
+        // Nor does a result fetched: it is asked for each time.
+        $fetching = new Client('dtx_k', \conformanceServerUrl() . '/case/get_result_completed', cache: $store);
+        self::assertEquals($fetching->getResult('abc'), $fetching->getResult('abc'));
+        self::assertSame(0.0007, $fetching->getResult('abc')->result?->scores->toxicity);
+
+        self::assertSame(0, $store->calls);
+    }
+
+    public function testAsksForAResultWithAGetAndNoBodyOrContentType(): void
+    {
+        self::control('DELETE', 'get_result_pending');
+        $client = new Client('dtx_test', \conformanceServerUrl() . '/case/get_result_pending');
+        $result = $client->getResult('abc');
+
+        self::assertSame(\DetoxifySh\AsyncResult::PENDING, $result->status);
+        self::assertNull($result->result);
+        self::assertNull($result->error);
+        $requests = json_decode(self::control('GET', 'get_result_pending'), true);
+        self::assertCount(1, $requests);
+        self::assertSame('GET', $requests[0]['method']);
+        self::assertSame('/v1/results/abc', $requests[0]['path']);
+        self::assertSame('', $requests[0]['body']);
+        self::assertArrayNotHasKey('content-type', $requests[0]['headers']);
+        self::assertArrayNotHasKey('content-length', $requests[0]['headers']);
+        self::assertSame('Bearer dtx_test', $requests[0]['headers']['authorization']);
+    }
+
+    public function testRefusesACallThatNamesNoEnvironmentOrNoIdOrTextThatIsNotUtf8BeforeSending(): void
+    {
+        self::control('DELETE', 'submit_success');
+        $client = new Client('dtx_k', \conformanceServerUrl() . '/case/submit_success');
+        foreach ([
+            static fn () => $client->submit('hello', ''),
+            static fn () => $client->submitLarge('hello', ''),
+            static fn () => $client->submit("\xff\xfe", 'production'),
+            static fn () => $client->submitLarge("\xff\xfe", 'production'),
+            static fn () => $client->submit('hello', "\xff\xfe"),
+            static fn () => $client->getResult(''),
+            static fn () => $client->waitForResult(''),
+        ] as $attempt) {
+            try {
+                $attempt();
+                self::fail('expected a refusal');
+            } catch (\InvalidArgumentException) {
+                // What a bad argument is in this client.
+            }
+        }
+        // An empty model is a mistake in the setup here as it is for analyze.
+        self::assertSame(
+            'invalid_configuration',
+            self::refusal(static fn () => $client->submit('hello', 'production', model: ''))->errorCode,
+        );
+        self::assertSame([], json_decode(self::control('GET', 'submit_success'), true));
+    }
+
+    public function testSaysHowLongItWaitedWhenItGivesUpAndStopsWhenItsSleepThrows(): void
+    {
+        self::control('DELETE', 'get_result_pending');
+        $delays = [];
+        $client = new Client(
+            'dtx_k',
+            \conformanceServerUrl() . '/case/get_result_pending',
+            sleep: static function (float $seconds) use (&$delays): void {
+                $delays[] = $seconds;
+            },
+        );
+        $error = self::refusal(static fn () => $client->waitForResult('abc', 1.0));
+
+        self::assertSame(DetoxifyException::class, $error::class);
+        self::assertSame('wait_timeout', $error->errorCode);
+        self::assertNull($error->status);
+        self::assertStringContainsString('0.5 seconds', $error->getMessage());
+        self::assertSame([0.5], $delays);
+        self::assertCount(2, json_decode(self::control('GET', 'get_result_pending'), true));
+
+        // No time to wait at all is one ask and no wait.
+        $delays = [];
+        self::assertStringContainsString(
+            'after 0 seconds',
+            self::refusal(static fn () => $client->waitForResult('abc', 0.0))->getMessage(),
+        );
+        self::assertSame([], $delays);
+
+        // PHP has no cancellation; what the sleep throws ends the wait, and nothing more is sent.
+        self::control('DELETE', 'get_result_pending');
+        $stopping = new Client(
+            'dtx_k',
+            \conformanceServerUrl() . '/case/get_result_pending',
+            sleep: static fn (float $seconds) => throw new \RuntimeException('enough'),
+        );
+        try {
+            $stopping->waitForResult('abc');
+            self::fail('expected the wait to end');
+        } catch (\RuntimeException $stopped) {
+            self::assertSame('enough', $stopped->getMessage());
+        }
+        self::assertCount(1, json_decode(self::control('GET', 'get_result_pending'), true));
+    }
+
     public function testMintingIsNeverCachedAndPassesADeviceKeysThumbprintThrough(): void
     {
         self::control('DELETE', 'mint_publishable_key');

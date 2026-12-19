@@ -76,7 +76,10 @@ public sealed class ClientTests
     {
         var shared = File.ReadAllText(Path.Combine(ConformanceServer.Directory, "..", "VERSION")).Trim();
         var project = File.ReadAllText(Path.Combine(ConformanceServer.Directory, "..", "dotnet", "src", "DetoxifySh", "DetoxifySh.csproj"));
-        Assert.Equal(shared, DetoxifyClient.Version);
+        // Read into a local because the constant is what is under test here, and xUnit2000
+        // takes any constant for the expected value: swapped, a failure would read backwards.
+        var version = DetoxifyClient.Version;
+        Assert.Equal(shared, version);
         Assert.Equal(shared, Regex.Match(project, "<Version>([^<]+)</Version>").Groups[1].Value);
     }
 }

@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.1.0
+
+- Asynchronous calls, for a server with a paid plan: `submit` hands a text over and returns
+  the id its result will have, and `submitLarge` does so for each segment of a long text.
+  `getResult` fetches a result by its id and `waitForResult` asks until it is there.
+- `verifyWebhook` checks that a request to your webhook is a genuine delivery and returns
+  its `WebhookEvent`; `resultId` computes a text's result id without a request. Neither
+  needs a client or `dart:io`.
+- `plan_required` is a `PermissionDeniedException`.
+
 ## 2.0.2
 
 - Released with every other client at one version, 2.0.2.

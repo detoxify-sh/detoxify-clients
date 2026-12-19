@@ -25,7 +25,9 @@ type Error struct {
 	// Code is the API's stable error code. It is a string, so a code newer than this client
 	// still arrives; "unexpected_response" when the answer was not the API's;
 	// "invalid_configuration" when the client was set up in a way it refuses (an API key in
-	// client mode, say), which is found before anything is sent; empty for a network problem.
+	// client mode, say), which is found before anything is sent; "invalid_webhook" when
+	// VerifyWebhook finds a delivery is not genuine; "wait_timeout" when WaitForResult ran out
+	// of time; empty for a network problem.
 	Code string
 	// Status is the HTTP status, or 0 if no response arrived.
 	Status int
@@ -34,7 +36,8 @@ type Error struct {
 	// Details lists per-field problems, on invalid_request.
 	Details []ErrorDetail
 	// HelpURL is where a person can resolve it: subscribe, pay, or sign up. On quota,
-	// suspension and a model the plan does not include; empty otherwise.
+	// suspension, and a model or an asynchronous call the plan does not include; empty
+	// otherwise.
 	HelpURL string
 	// RetryAfter is how long the API asked us to wait before trying again, or 0 if it did not
 	// say.
@@ -75,8 +78,8 @@ type AuthenticationError Error
 
 // PermissionDeniedError: the key is genuine and may not be used this way (key_not_allowed): a
 // publishable key from an origin or device it is not locked to, or used for anything but
-// analyzing. Or the account's plan does not include the model named (model_not_allowed);
-// HelpURL says where to get one that does.
+// analyzing. Or the account's plan does not have what was asked for: a model
+// (model_not_allowed), or an asynchronous call (plan_required). HelpURL says where to get it.
 type PermissionDeniedError Error
 
 // QuotaExceededError: the allowance is used up: the free plan's month (quota_exceeded), the
@@ -130,7 +133,7 @@ func errorFor(e *Error) error {
 		return (*InvalidRequestError)(e)
 	case "unauthorized", "publishable_key_expired":
 		return (*AuthenticationError)(e)
-	case "key_not_allowed", "model_not_allowed":
+	case "key_not_allowed", "model_not_allowed", "plan_required":
 		return (*PermissionDeniedError)(e)
 	case "quota_exceeded", "anonymous_quota_exceeded", "publishable_key_exhausted":
 		return (*QuotaExceededError)(e)

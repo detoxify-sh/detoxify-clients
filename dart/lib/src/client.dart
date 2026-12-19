@@ -27,6 +27,13 @@ const _retriedCodes = {
 /// The longest wait a `Retry-After` can ask for; a longer one is waited this long.
 const _maxRetryAfter = Duration(seconds: 60);
 
+/// How long [Detoxify.waitForResult] waits for a result unless told otherwise.
+const defaultWaitTimeout = Duration(seconds: 60);
+
+/// The waits between `waitForResult`'s asks: half a second, doubling, never over five.
+const _firstWait = Duration(milliseconds: 500);
+const _longestWait = Duration(seconds: 5);
+
 const _apiKeyPrefix = 'dtx_';
 const _publishableKeyPrefix = 'dtxp_';
 
@@ -382,16 +389,138 @@ class Detoxify {
     }
 
     return _call(
-      _publishableKeysUrl,
-      utf8.encode(jsonEncode({
+      _ApiRequest.post(_publishableKeysUrl, {
         if (expiresIn != null) 'expires_in': expiresIn.inSeconds,
         if (allowedOrigins != null) 'allowed_origins': allowedOrigins,
         if (deviceKey != null) 'device_key': deviceKey,
         if (maxUnits != null) 'max_units': maxUnits,
         if (label != null) 'label': label,
-      })),
+      }),
       readPublishableKey,
     );
+  }
+
+  /// Server mode. Hands a text over to be scored later, and returns at once with the id its
+  /// result will have. When it is scored, the webhooks of [environment] are each sent the
+  /// result (check a delivery with `verifyWebhook`); [getResult] and [waitForResult] fetch it
+  /// by the id. Needs a paid plan. Costs what [analyze] costs, once it is scored.
+  ///
+  /// [environment] is one of your account's environments (`production`, say). [model] is as
+  /// for [analyze].
+  ///
+  /// The text is sent whole: one longer than the model takes is refused by the API
+  /// ([InvalidRequestException]). Use [submitLarge] for those. Nothing is read from or kept
+  /// in the cache.
+  Future<Submission> submit(
+    String text, {
+    required String environment,
+    String? model,
+  }) async {
+    final inForce = _submitting(environment, model);
+    return _submitOne(text, environment, inForce);
+  }
+
+  /// [submit] for a text of any length: a text longer than the model takes is sent in
+  /// segments, cut as [analyze] cuts it (whatever [splitLongTexts] says), and each segment is
+  /// a submission of its own, with its own id and its own delivery. One submission per
+  /// segment, in order; always a list.
+  ///
+  /// Segments are sent one after another. The first error is thrown and nothing more is sent,
+  /// but the segments already taken stay taken: they are scored, charged and delivered.
+  Future<List<Submission>> submitLarge(
+    String text, {
+    required String environment,
+    String? model,
+  }) async {
+    final inForce = _submitting(environment, model);
+    final submissions = <Submission>[];
+
+    for (final segment in segmentsOf(text, maxTextLengthOf(inForce))) {
+      submissions.add(await _submitOne(segment, environment, inForce));
+    }
+    return submissions;
+  }
+
+  /// Server mode. The result of an asynchronous call, by the id [submit] answered with: a
+  /// [PendingResult], a [CompletedResult] with the scores, or a [FailedResult] with why. A
+  /// failed result is returned, not thrown. An id that is not yours, or is no longer kept
+  /// (three days after your last call for it), throws a [DetoxifyException] of code
+  /// `not_found`. Free.
+  ///
+  /// Retried like [analyze], and never cached.
+  Future<AsyncResult> getResult(String id) async {
+    _serverOnly('fetch a result');
+    if (id.isEmpty) {
+      throw ArgumentError.value(id, 'id', "must be the result's id");
+    }
+    return _call(
+      _ApiRequest.get(Uri.parse('$baseUrl/v1/results/${_pathSegment(id)}')),
+      readAsyncResult,
+    );
+  }
+
+  /// Server mode. Asks for a result until it is no longer pending, and returns it: a
+  /// [CompletedResult] or a [FailedResult]. It asks at once, then after half a second, then
+  /// after twice as long each time up to five seconds. If the waits would add up to more than
+  /// [timeout], it throws a [DetoxifyException] of code `wait_timeout`: the result may still
+  /// come, so ask again later or rely on your webhook.
+  Future<AsyncResult> waitForResult(
+    String id, {
+    Duration timeout = defaultWaitTimeout,
+  }) async {
+    var waited = Duration.zero;
+
+    for (var wait = _firstWait;; wait = wait * 2) {
+      if (wait > _longestWait) wait = _longestWait;
+      final result = await getResult(id);
+      if (result is! PendingResult) return result;
+      if (waited + wait > timeout) throw waitTimeoutException(waited);
+      await _sleep(wait);
+      waited += wait;
+    }
+  }
+
+  /// What [submit] and [submitLarge] check before sending anything; answers the model in
+  /// force.
+  String? _submitting(String environment, String? model) {
+    _serverOnly('make an asynchronous call');
+    if (environment.isEmpty) {
+      throw ArgumentError.value(
+        environment,
+        'environment',
+        "must be the environment whose webhooks get the result, such as 'production'",
+      );
+    }
+    return _checkedModel(model) ?? this.model;
+  }
+
+  Future<Submission> _submitOne(
+    String text,
+    String environment,
+    String? model,
+  ) =>
+      _call(
+        _ApiRequest.post(
+          _analyzeUrl,
+          {
+            'text': text,
+            if (model != null) 'model': model,
+            'environment': environment,
+          },
+          // Taken, to be answered later. Scores at once (a 200) are not what was asked for.
+          ok: 202,
+        ),
+        readSubmission,
+      );
+
+  /// Asynchronous calls and their results are a server's: the API refuses a publishable key
+  /// for them, so a client in client mode says so before sending anything.
+  void _serverOnly(String what) {
+    if (mode != DetoxifyMode.server) {
+      throw configurationException(
+        'A client in client mode cannot $what: do it on your server, with your API key.',
+      );
+    }
   }
 
   /// Scores one piece of text. Throws a [DetoxifyException] (or one of its subclasses).
@@ -457,10 +586,9 @@ class Detoxify {
             CacheOperation.get, () => store.get(key)));
     if (cached != null) return cached;
     final result = await _call(
-        _analyzeUrl,
         // No model named is no `model` sent: the request it always was.
-        utf8.encode(
-            jsonEncode({'text': text, if (model != null) 'model': model})),
+        _ApiRequest.post(
+            _analyzeUrl, {'text': text, if (model != null) 'model': model}),
         readResult);
     if (store == null) {
       _cache?.set(key, result);
@@ -493,12 +621,12 @@ class Detoxify {
 
   /// One call to the API: its attempts, the waits between them, and one change of key.
   Future<T> _call<T extends Object>(
-      Uri url, List<int> body, T? Function(Object? json) read) async {
+      _ApiRequest request, T? Function(Object? json) read) async {
     var refreshed = false;
 
     for (var retry = 0;;) {
       final credential = await _credential();
-      final outcome = await _attempt(url, body, read, credential);
+      final outcome = await _attempt(request, read, credential);
       switch (outcome) {
         case _Success(:final result):
           return result;
@@ -563,15 +691,17 @@ class Detoxify {
     if (_ownsHttp) _http.close(force: force);
   }
 
-  Future<_Outcome<T>> _attempt<T extends Object>(Uri url, List<int> body,
+  Future<_Outcome<T>> _attempt<T extends Object>(_ApiRequest api,
       T? Function(Object? json) read, String? credential) async {
+    final url = api.url;
+    final body = api.body;
     final device = _deviceKey;
     // Signed before the deadline starts: it is ours to do, not the API's to answer. A new
     // proof for every attempt, because the API takes each only once.
     final proof = credential == null || device == null
         ? null
         : await deviceProof(device,
-            method: 'POST', url: url, publishableKey: credential);
+            method: api.method, url: url, publishableKey: credential);
     HttpClientRequest? request;
     int status;
     Duration? retryAfter;
@@ -581,17 +711,19 @@ class Detoxify {
       // One deadline over the whole attempt, connecting and reading included, as in the other
       // clients; HttpClient's own timeouts cover only parts of it.
       (status, retryAfter, text) = await () async {
-        final sent = request = await _http.postUrl(url);
+        final sent = request = await _http.openUrl(api.method, url);
         final headers = sent.headers;
         headers.set(HttpHeaders.acceptHeader, 'application/json');
-        headers.contentType = ContentType.json;
+        if (body != null) headers.contentType = ContentType.json;
         headers.set(HttpHeaders.userAgentHeader, userAgent);
         if (credential != null) {
           headers.set(HttpHeaders.authorizationHeader, 'Bearer $credential');
         }
         if (proof != null) headers.set('DPoP', proof);
-        headers.contentLength = body.length;
-        sent.add(body);
+        if (body != null) {
+          headers.contentLength = body.length;
+          sent.add(body);
+        }
         final response = await sent.close();
         final bytes =
             await response.fold(<int>[], (all, chunk) => all..addAll(chunk));
@@ -620,7 +752,9 @@ class Detoxify {
     }
 
     final json = _parseJson(text);
-    if (status == 200) {
+    // The one status that is this call's answer. Any other 2xx is not: scores in answer to
+    // `submit`, or a 202 in answer to `analyze`, falls through to "unexpected" below.
+    if (status == api.ok) {
       final result = read(json);
       return result == null
           ? _Failure(_unexpected(status, retryAfter), retryable: false)
@@ -648,6 +782,45 @@ class Detoxify {
   /// channel, build date and platform, which say nothing the API needs.
   static final String userAgent =
       'detoxify-sh-dart/$packageVersion (dart/${Platform.version.split(' ').first})';
+}
+
+/// One request to the API: what is sent, and the status that is its answer.
+final class _ApiRequest {
+  _ApiRequest.post(this.url, Map<String, Object?> json, {this.ok = 200})
+      : method = 'POST',
+        body = utf8.encode(jsonEncode(json));
+
+  /// Nothing in a body, and so no content type either.
+  _ApiRequest.get(this.url)
+      : method = 'GET',
+        body = null,
+        ok = 200;
+
+  final String method;
+  final Uri url;
+  final List<int>? body;
+  final int ok;
+}
+
+const _unreserved =
+    'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~';
+
+/// An id as one segment of a path, whatever it holds: every byte but letters, digits and
+/// `-._~` percent-encoded, so no id can name another path. By hand, because
+/// `Uri.encodeComponent` leaves `!*'()` as they are.
+String _pathSegment(String id) {
+  final out = StringBuffer();
+  for (final byte in utf8.encode(id)) {
+    final character = String.fromCharCode(byte);
+    if (byte < 0x80 && _unreserved.contains(character)) {
+      out.write(character);
+    } else {
+      out
+        ..write('%')
+        ..write(byte.toRadixString(16).toUpperCase().padLeft(2, '0'));
+    }
+  }
+  return out.toString();
 }
 
 sealed class _Outcome<T> {}

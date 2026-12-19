@@ -1,8 +1,9 @@
 import 'dart:typed_data';
 
 // SHA-256 (FIPS 180-4), here because the Dart SDK has none outside `dart:io`'s private parts
-// and this package takes no dependency. It hashes two short things: a device key's thumbprint
-// and the publishable key a proof is for. It is not written for speed.
+// and this package takes no dependency. It hashes short things: a device key's thumbprint,
+// the publishable key a proof is for, a cache key, a result's id and a webhook's delivery. It
+// is not written for speed.
 
 const _k = <int>[
   0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, //
@@ -87,4 +88,27 @@ Uint8List sha256(List<int> data) {
     digest.setUint32(i * 4, h[i]);
   }
   return digest.buffer.asUint8List();
+}
+
+/// HMAC-SHA256 (RFC 2104) of [message] under [key], 32 bytes. Here for the same reason as
+/// [sha256]: the SDK has none.
+Uint8List hmacSha256(List<int> key, List<int> message) {
+  const block = 64;
+  // A key longer than a block is hashed first; a shorter one is padded with zeros.
+  final padded = Uint8List(block)
+    ..setRange(
+      0,
+      key.length > block ? 32 : key.length,
+      key.length > block ? sha256(key) : key,
+    );
+  final inner = Uint8List(block + message.length);
+  final outer = Uint8List(block + 32);
+
+  for (var i = 0; i < block; i++) {
+    inner[i] = padded[i] ^ 0x36;
+    outer[i] = padded[i] ^ 0x5c;
+  }
+  inner.setRange(block, inner.length, message);
+  outer.setRange(block, outer.length, sha256(inner));
+  return sha256(outer);
 }

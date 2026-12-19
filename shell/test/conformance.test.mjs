@@ -10,6 +10,9 @@
  * A client's model is the script's variable (DETOXIFY_MODEL) and a call's model its option
  * (--model), which is how the two are told apart on a command line.
  * The script cannot sign a device's proofs, so the cases that require them are skipped.
+ *
+ * The asynchronous calls are options too: `--environment` is submit (with `--split`,
+ * submitLarge), `--result` is getResult, and `--result` with `--wait` is waitForResult.
  */
 import assert from "node:assert/strict";
 import { after, describe, test } from "node:test";
@@ -95,6 +98,8 @@ async function play(machine, shell, entry) {
   const text = textOf(entry);
   const { client, expect } = entry;
   const minting = entry.method === "createPublishableKey";
+  const submitting = entry.method === "submit" || entry.method === "submitLarge";
+  const asking = entry.method === "getResult" || entry.method === "waitForResult";
   const keys = client.publishableKeys;
 
   await fetch(`${server}/_requests/${entry.name}`, { method: "DELETE" });
@@ -111,16 +116,26 @@ async function play(machine, shell, entry) {
   if (keys) args.push("--publishable-key-command", "sh ./next-key");
   if (client.maxRetries !== undefined) args.push("--retries", String(client.maxRetries));
   if (client.timeoutMs !== undefined) args.push("--timeout", String(client.timeoutMs / 1000));
-  if (client.splitLongTexts === false) args.push("--no-split");
+  // submitLarge splits whatever the client's own setting says: on a command line it is
+  // the same option, given for this run.
+  if (client.splitLongTexts === false && entry.method !== "submitLarge") args.push("--no-split");
   if (entry.call?.model !== undefined) args.push("--model", entry.call.model);
+  if (submitting) args.push("--environment", entry.environment);
+  if (entry.method === "submitLarge") args.push("--split");
+  if (asking) args.push("--result", entry.id);
+  if (entry.method === "waitForResult") {
+    args.push(
+      entry.waitTimeoutMs === undefined ? "--wait" : `--wait=${entry.waitTimeoutMs / 1000}`,
+    );
+  }
   if (entry.method === "analyzeSegments") args.push("--segments");
   if (minting) args.push(...mintOptions(entry.params));
 
   // A short text is an argument, as people give one; a long one arrives on standard input.
   const short = Buffer.byteLength(text) < 2000;
   const ran = await machine.run(shell, {
-    args: minting ? args : short ? [...args, "--", text] : args,
-    stdin: minting || short ? undefined : text,
+    args: minting || asking ? args : short ? [...args, "--", text] : args,
+    stdin: minting || asking || short ? undefined : text,
     env: {
       ...(client.model === undefined ? {} : { DETOXIFY_MODEL: client.model }),
       ...entry.env,
@@ -187,7 +202,14 @@ async function play(machine, shell, entry) {
   } else {
     assert.equal(ran.status, 0, ran.stderr);
     assert.equal(ran.stderr, "");
-    assert.deepEqual(JSON.parse(ran.stdout), expect.results ?? expect.result);
+    assert.deepEqual(
+      JSON.parse(ran.stdout),
+      expect.results ??
+        expect.submission ??
+        expect.submissions ??
+        expect.asyncResult ??
+        expect.result,
+    );
   }
 
   if (expect.delays) {
@@ -224,6 +246,19 @@ async function play(machine, shell, entry) {
     assert.equal(Number(stdout), expect.keyFetches);
   }
 
+  if (asking) {
+    // A GET for the id as one segment of the path, with the key, and nothing in a body.
+    for (const request of requests) {
+      assert.equal(request.method, "GET");
+      assert.equal(request.path, expect.request?.path ?? `/v1/results/${entry.id}`);
+      assert.equal(request.body, "");
+      assert.equal(request.headers["content-type"], undefined);
+      assert.match(request.headers["user-agent"], userAgent);
+    }
+
+    return;
+  }
+
   const sent = requests.map((request) => {
     assert.equal(request.method, "POST");
     assert.equal(request.path, minting ? "/v1/publishable-keys" : "/v1/analyze");
@@ -247,8 +282,15 @@ async function play(machine, shell, entry) {
   const model = entry.call?.model ?? client.model;
 
   for (const body of sent) {
-    assert.deepEqual(Object.keys(body), model === undefined ? ["text"] : ["text", "model"]);
+    assert.deepEqual(Object.keys(body), [
+      "text",
+      ...(model === undefined ? [] : ["model"]),
+      ...(submitting ? ["environment"] : []),
+    ]);
+    // An environment is sent by a submission, the one it named, and by nothing else.
+    assert.equal(body.environment, submitting ? entry.environment : undefined);
   }
+  if (expect.request?.body !== undefined) assert.deepEqual(sent[0], expect.request.body);
   assert.deepEqual(
     sent.map((body) => body.model ?? null),
     expect.models ?? sent.map(() => model ?? null),

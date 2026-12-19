@@ -22,13 +22,26 @@ defmodule DetoxifySh do
 
   Calls are synchronous: run them in a `Task` to do other work meanwhile.
 
+  To have a text scored later, and the result sent to your webhooks, hand it over with
+  `submit/4`. `get_result/2` and `wait_for_result/3` fetch a result by its id, and
+  `verify_webhook/4` checks a delivery.
+
   Your API key belongs on your server. For a browser or an app, the server mints a short-lived
   publishable key with `create_publishable_key/2` and sends that instead. An Elixir program
   that itself runs on someone's device is given one, which puts the client in client mode:
 
       client = DetoxifySh.new(publishable_key: &MyApp.Backend.detoxify_key/0)
   """
-  alias DetoxifySh.{Client, Error, PublishableKey, Result}
+  alias DetoxifySh.{
+    AsyncResult,
+    Client,
+    Error,
+    PublishableKey,
+    Result,
+    Submission,
+    WebhookEvent,
+    Webhooks
+  }
 
   @doc """
   Makes a client. Each option falls back to `config :detoxify_sh, <option>: …`, then to its
@@ -154,6 +167,112 @@ defmodule DetoxifySh do
   @spec analyze_segments!(Client.t(), String.t(), keyword()) :: [Result.t()]
   def analyze_segments!(client, text, options \\ []),
     do: unwrap!(analyze_segments(client, text, options))
+
+  @doc """
+  Server mode. Hands a text over to be scored later, and returns at once with the id its
+  result will have: `{:ok, %DetoxifySh.Submission{}}`, or `{:error, exception}`. When the
+  text is scored, the webhooks of `environment` are each sent the result (check a delivery
+  with `verify_webhook/4`); `get_result/2` and `wait_for_result/3` fetch it by the id. Needs a
+  paid plan (`DetoxifySh.PermissionDeniedError` with the code `plan_required` otherwise).
+  Costs what `analyze/3` costs, once it is scored.
+
+  `environment` is one of your account's environments (`"production"`, say): the webhooks you
+  gave that environment in the console are the ones sent the result. It has no default.
+
+  The text is sent whole: one longer than the model takes is refused by the API
+  (`DetoxifySh.InvalidRequestError`). Use `submit_large/4` for those. Nothing is read from or
+  kept in the cache. It is retried like `analyze/3`.
+
+  One option: `:model`, the model to score this text with, in place of the client's.
+
+  A client in client mode gets a `DetoxifySh.Error` with the code `"invalid_configuration"`,
+  and nothing is sent.
+  """
+  @spec submit(Client.t(), String.t(), String.t(), keyword()) ::
+          {:ok, Submission.t()} | {:error, Error.t()}
+  defdelegate submit(client, text, environment, options \\ []), to: Client
+
+  @doc "Like `submit/4`, but returns the submission and raises the error."
+  @spec submit!(Client.t(), String.t(), String.t(), keyword()) :: Submission.t()
+  def submit!(client, text, environment, options \\ []),
+    do: unwrap!(submit(client, text, environment, options))
+
+  @doc """
+  `submit/4` for a text of any length: a text longer than the model takes is sent in
+  segments, cut as `analyze/3` cuts it (whatever `:split_long_texts` says), and each segment
+  is a submission of its own, with its own id and its own delivery. Returns
+  `{:ok, submissions}`, one `%DetoxifySh.Submission{}` per segment, in order; always a list.
+
+  Segments are sent one after another. The first error is returned as `{:error, exception}`
+  and nothing more is sent, but the segments already taken stay taken: they are scored,
+  charged and delivered.
+  """
+  @spec submit_large(Client.t(), String.t(), String.t(), keyword()) ::
+          {:ok, [Submission.t()]} | {:error, Error.t()}
+  defdelegate submit_large(client, text, environment, options \\ []), to: Client
+
+  @doc "Like `submit_large/4`, but returns the submissions and raises the error."
+  @spec submit_large!(Client.t(), String.t(), String.t(), keyword()) :: [Submission.t()]
+  def submit_large!(client, text, environment, options \\ []),
+    do: unwrap!(submit_large(client, text, environment, options))
+
+  @doc """
+  Server mode. The result of an asynchronous call, by the id `submit/4` answered with.
+  Returns `{:ok, %DetoxifySh.AsyncResult{}}` whose `:status` is `:pending`, `:completed`
+  (with the scores in `:result`) or `:failed` (with why in `:error`). A failed result is
+  returned in `{:ok, _}`, not as an error. An id that is not yours, or is no longer kept
+  (three days after your last call for it), is `{:error, %DetoxifySh.Error{}}` with the code
+  `"not_found"`. Free. It is retried like `analyze/3` and never cached.
+  """
+  @spec get_result(Client.t(), String.t()) :: {:ok, AsyncResult.t()} | {:error, Error.t()}
+  defdelegate get_result(client, id), to: Client
+
+  @doc "Like `get_result/2`, but returns the result and raises the error."
+  @spec get_result!(Client.t(), String.t()) :: AsyncResult.t()
+  def get_result!(client, id), do: unwrap!(get_result(client, id))
+
+  @doc """
+  Server mode. Asks for a result until it is no longer pending, and returns it:
+  `{:ok, %DetoxifySh.AsyncResult{}}`, `:completed` or `:failed`. It asks at once, then after
+  half a second, then after twice as long each time up to five seconds. Whatever
+  `get_result/2` returns as an error ends the wait and is returned unchanged.
+
+  One option: `:timeout`, how long the waits between asks may add up to, in milliseconds.
+  Default 60,000. If the next wait would pass it, the answer is
+  `{:error, %DetoxifySh.Error{}}` with the code `"wait_timeout"`: the result may still come,
+  so ask again later or rely on your webhook.
+
+  The calling process sleeps between asks: run it in a `Task` to do other work meanwhile, or
+  to stop waiting early.
+  """
+  @spec wait_for_result(Client.t(), String.t(), keyword()) ::
+          {:ok, AsyncResult.t()} | {:error, Error.t()}
+  defdelegate wait_for_result(client, id, options \\ []), to: Client
+
+  @doc "Like `wait_for_result/3`, but returns the result and raises the error."
+  @spec wait_for_result!(Client.t(), String.t(), keyword()) :: AsyncResult.t()
+  def wait_for_result!(client, id, options \\ []),
+    do: unwrap!(wait_for_result(client, id, options))
+
+  @doc """
+  The id the result of scoring `text` with `model` has: what `submit/4` answers with for
+  them, computed without a request. It needs no client. See `DetoxifySh.Webhooks.result_id/2`.
+  """
+  @spec result_id(String.t(), String.t() | nil) :: String.t()
+  defdelegate result_id(text, model \\ nil), to: Webhooks
+
+  @doc """
+  Checks that a request to your webhook came from us, and returns what it says:
+  `{:ok, %DetoxifySh.WebhookEvent{}}`, or `{:error, %DetoxifySh.Error{}}` with the code
+  `"invalid_webhook"`. It needs no client. See `DetoxifySh.Webhooks.verify/4`.
+  """
+  @spec verify_webhook(String.t(), Webhooks.headers(), binary(), keyword()) ::
+          {:ok, WebhookEvent.t()} | {:error, Error.t()}
+  defdelegate verify_webhook(secret, headers, body, options \\ []), to: Webhooks, as: :verify
+
+  @doc "Like `verify_webhook/4`, but returns the event and raises the error."
+  @spec verify_webhook!(String.t(), Webhooks.headers(), binary(), keyword()) :: WebhookEvent.t()
+  defdelegate verify_webhook!(secret, headers, body, options \\ []), to: Webhooks, as: :verify!
 
   defp unwrap!({:ok, value}), do: value
   defp unwrap!({:error, exception}) when is_exception(exception), do: raise(exception)

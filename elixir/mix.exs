@@ -3,7 +3,7 @@ defmodule DetoxifySh.MixProject do
 
   # The one place the version is written here, equal to the repository's VERSION. The client
   # reads it back at compile time for its User-Agent.
-  @version "2.0.2"
+  @version "2.1.0"
 
   def project do
     [
@@ -23,8 +23,9 @@ defmodule DetoxifySh.MixProject do
   def application do
     [
       mod: {DetoxifySh.Application, []},
-      # :inets for :httpd_util, which reads a Retry-After given as an HTTP date.
-      extra_applications: [:logger, :inets]
+      # :inets for :httpd_util, which reads a Retry-After given as an HTTP date. :crypto for
+      # the hashes of cache keys and result ids, and for checking a webhook's signature.
+      extra_applications: [:logger, :inets, :crypto]
     ]
   end
 

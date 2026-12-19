@@ -9,7 +9,9 @@ use serde::{Deserialize, Serialize};
 /// carries. `Api` is any other error the API answered with, including codes newer than this
 /// client and `unexpected_response` (an answer that was not the API's, such as a proxy's page),
 /// and `invalid_configuration`: a client set up in a way it refuses (an API key in client
-/// mode, say), found before anything is sent.
+/// mode, say), found before anything is sent. So are the two other codes that are the client's
+/// own and have no status: `wait_timeout` (a result still pending when `wait_for_result` gave
+/// up) and `invalid_webhook` (a delivery [`verify_webhook`](crate::verify_webhook) refused).
 ///
 /// ```no_run
 /// # async fn run(detoxify: detoxify_sh::Detoxify) -> Result<(), detoxify_sh::Error> {
@@ -36,7 +38,8 @@ pub enum Error {
     Authentication(ApiError),
     /// The key is genuine and may not be used this way (`key_not_allowed`): a publishable key
     /// from an origin or device it is not locked to, or used for anything but analyzing. Or
-    /// the account's plan does not include the model named (`model_not_allowed`).
+    /// the account's plan does not include the model named (`model_not_allowed`), or
+    /// asynchronous calls (`plan_required`).
     #[error(transparent)]
     PermissionDenied(ApiError),
     /// The allowance is used up: the free plan's month (`quota_exceeded`), the day's calls
@@ -62,8 +65,9 @@ pub enum Error {
     /// (`publishable_key_fn`), or a device key's signer. Nothing was sent.
     #[error(transparent)]
     Callback(CallbackError),
-    /// Any other error: a code this client does not know, `unexpected_response`, or
-    /// `invalid_configuration` (which has no HTTP status: nothing was sent).
+    /// Any other error: a code this client does not know (`not_found`, say),
+    /// `unexpected_response`, or one of the client's own, which have no HTTP status:
+    /// `invalid_configuration` (nothing was sent), `wait_timeout` and `invalid_webhook`.
     #[error(transparent)]
     Api(ApiError),
 }
@@ -74,7 +78,9 @@ impl Error {
         match error.code.as_str() {
             "invalid_request" | "payload_too_large" => Self::InvalidRequest(error),
             "unauthorized" | "publishable_key_expired" => Self::Authentication(error),
-            "key_not_allowed" | "model_not_allowed" => Self::PermissionDenied(error),
+            "key_not_allowed" | "model_not_allowed" | "plan_required" => {
+                Self::PermissionDenied(error)
+            }
             "quota_exceeded" | "anonymous_quota_exceeded" | "publishable_key_exhausted" => {
                 Self::QuotaExceeded(error)
             }
@@ -93,8 +99,27 @@ impl Error {
     /// A mistake in how the client was set up, found before anything is sent. The message is
     /// fixed text: a refused key is never repeated in it.
     pub(crate) fn configuration(message: impl Into<String>) -> Self {
+        Self::local("invalid_configuration", message)
+    }
+
+    /// A result that was still pending when `wait_for_result` had waited as long as it may.
+    pub(crate) fn wait_timeout(message: impl Into<String>) -> Self {
+        Self::local("wait_timeout", message)
+    }
+
+    /// A webhook delivery that is not genuine, or not an event. The message says which check
+    /// failed, and never holds the secret or the signature that was expected.
+    pub(crate) fn webhook(message: &str) -> Self {
+        Self::local(
+            "invalid_webhook",
+            format!("This is not a genuine webhook delivery: {message}."),
+        )
+    }
+
+    /// One of the client's own errors, which no response carried: a code and no status.
+    fn local(code: &str, message: impl Into<String>) -> Self {
         Self::Api(ApiError {
-            code: "invalid_configuration".to_string(),
+            code: code.to_string(),
             status: NO_STATUS,
             message: message.into(),
             details: None,
@@ -128,8 +153,9 @@ impl Error {
 
     /// The API's stable error code (a string, so a code newer than this client still
     /// arrives); `unexpected_response` when the answer was not the API's;
-    /// `invalid_configuration` when the client was set up in a way it refuses; `None` for a
-    /// network error. Branch on this or on the variant, not on the message.
+    /// `invalid_configuration` when the client was set up in a way it refuses; `wait_timeout`
+    /// and `invalid_webhook` likewise the client's own; `None` for a network error. Branch on
+    /// this or on the variant, not on the message.
     pub fn code(&self) -> Option<&str> {
         self.api_error().map(ApiError::code)
     }
@@ -169,11 +195,12 @@ impl Error {
 /// What a function of the caller's, or a cache store, may fail with.
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
-/// The status an `ApiError` holds when no response arrived (`invalid_configuration`).
+/// The status an `ApiError` holds when no response arrived (`invalid_configuration`,
+/// `wait_timeout`, `invalid_webhook`).
 const NO_STATUS: u16 = 0;
 
 /// An error the API answered with, or one of the client's own under the same shape
-/// (`unexpected_response`, `invalid_configuration`).
+/// (`unexpected_response`, `invalid_configuration`, `wait_timeout`, `invalid_webhook`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApiError {
     pub(crate) code: String,
@@ -190,8 +217,9 @@ impl ApiError {
         &self.code
     }
 
-    /// The HTTP status. 0 for `invalid_configuration`, where nothing was sent;
-    /// [`Error::status`] says `None` for that.
+    /// The HTTP status. 0 for the client's own errors that no response carried
+    /// (`invalid_configuration`, `wait_timeout`, `invalid_webhook`); [`Error::status`] says
+    /// `None` for those.
     pub fn status(&self) -> u16 {
         self.status
     }

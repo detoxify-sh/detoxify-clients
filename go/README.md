@@ -4,7 +4,7 @@ The Go client for the [Detoxify API](https://detoxify.sh): toxicity scores for a
 call. It needs Go 1.25 or later and has no dependencies beyond the standard library.
 
 ```sh
-go get detoxify.sh/go/v2@v2.0.2
+go get detoxify.sh/go/v2@v2.1.0
 ```
 
 ```go
@@ -228,13 +228,115 @@ Each segment is a request of its own: it is charged, retried and cached as one. 
 fails, its error is returned and the rest are not sent. With `WithSplitLongTexts(false)` a long
 text is sent whole and the API refuses it with an `*InvalidRequestError`.
 
+## Asynchronous calls and webhooks
+
+`Analyze` waits for the scores. `Submit` does not: it hands the text over and returns at once
+with the id its result will have. When the text has been scored, every webhook you gave that
+environment in the console is sent the result. Asynchronous calls need a paid plan and your API
+key (server mode), and cost what the same `Analyze` costs, once scored.
+
+```go
+submission, err := client.Submit(ctx, "You are a wonderful person", "production")
+if err != nil {
+	return err
+}
+id := submission.ID
+```
+
+The environment is one of your account's environments; `detoxify.Model(name)` can be given too.
+Nothing is read from or kept in the cache. `Submit` sends the text whole, so one longer than the
+model takes is refused by the API. For those, `SubmitLarge` cuts the text as `Analyze` does and
+returns a slice, one submission for each segment, each with its own id and its own delivery. If a
+segment is refused its error is returned and the rest are not sent; the ones already taken stay
+taken.
+
+### Fetching a result
+
+```go
+result, err := client.GetResult(ctx, id)
+if err != nil {
+	return err
+}
+switch result.Status {
+case detoxify.StatusCompleted:
+	fmt.Println(result.Result.Scores.Toxicity)
+case detoxify.StatusFailed:
+	fmt.Println(result.Error.Code)
+default:
+	// detoxify.StatusPending: not scored yet.
+}
+```
+
+A result is kept for three days after your last call for it. After that, or for an id that is
+not yours, `GetResult` returns a `*detoxify.Error` whose `Code` is `not_found`. Fetching is free.
+
+With no webhook to receive it (a script, a test), wait for it:
+
+```go
+result, err := client.WaitForResult(ctx, id, detoxify.WaitTimeout(30*time.Second))
+```
+
+It asks at once, then after half a second, doubling to five seconds between asks, and returns
+the result once it is completed or failed. If the waits would pass the timeout (60 seconds unless
+you say) it returns a `*detoxify.Error` whose `Code` is `wait_timeout`; the result may still
+come. Cancelling `ctx` ends the wait too.
+
+### Receiving a webhook
+
+Each delivery is signed with the webhook's secret (`whsec_…`, shown once in the console when
+you add the webhook). `VerifyWebhook` checks the signature and the delivery's age, and returns
+what it says. Give it the body exactly as it arrived, before any JSON parsing:
+
+```go
+http.HandleFunc("POST /webhooks/detoxify", func(w http.ResponseWriter, r *http.Request) {
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
+	if err != nil {
+		http.Error(w, "the body could not be read", http.StatusBadRequest)
+		return
+	}
+	event, err := detoxify.VerifyWebhook(os.Getenv("DETOXIFY_WEBHOOK_SECRET"), r.Header, body)
+	var failure *detoxify.Error
+	if errors.As(err, &failure) && failure.Code == "invalid_webhook" {
+		http.Error(w, "not a genuine delivery", http.StatusBadRequest)
+		return
+	} else if err != nil {
+		http.Error(w, "the webhook is not set up", http.StatusInternalServerError)
+		return
+	}
+
+	w.WriteHeader(http.StatusNoContent) // Answer within 10 seconds; do the work afterwards.
+
+	go func() {
+		switch event.Type {
+		case detoxify.EventCompleted:
+			log.Println(event.ResultID, event.Result.Scores.Toxicity)
+		case detoxify.EventFailed:
+			log.Println(event.ResultID, event.Error.Code)
+		}
+	}()
+})
+```
+
+`event.ID` is the same on every retry of a delivery, so drop one you have already handled.
+`event.ResultID` is the id `Submit` answered with. It never carries the text. To find the text
+without keeping the ids you were given, compute the id from the text:
+
+```go
+id := detoxify.ResultID(text, "") // or detoxify.ResultID(text, "unbiased")
+```
+
+`ResultID` and `VerifyWebhook` are functions of the package: they need no client and no key.
+`VerifyWebhook` takes the headers as an `http.Header` or a map of your own, and the body as bytes
+or a string. `detoxify.WebhookTolerance(d)` changes how old a delivery may be (five minutes).
+
 ## Errors
 
-Every other error `Analyze`, `AnalyzeSegments` or `CreatePublishableKey` returns is a
-`*detoxify.Error` (apart from what your own key function or device key returned), with:
+Every other error `Analyze`, `AnalyzeSegments`, `CreatePublishableKey` or one of the asynchronous
+calls returns is a `*detoxify.Error` (apart from what your own key function or device key
+returned), with:
 
 - `Code`: the API's stable error code (empty for a network problem; `invalid_configuration` for
-  a setup the client refuses);
+  a setup the client refuses, `wait_timeout` and `invalid_webhook` as above);
 - `Status`: the HTTP status (0 if no response arrived);
 - `Message`: for people, and it may change;
 - `Details`: per-field problems, on `invalid_request`;
@@ -243,16 +345,16 @@ Every other error `Analyze`, `AnalyzeSegments` or `CreatePublishableKey` returns
 
 Each kind of problem has its own type, with the same fields, matched with `errors.As`:
 
-| Type                       | When                                                                    |
-| -------------------------- | ----------------------------------------------------------------------- |
-| `*InvalidRequestError`     | The text is empty or too long (`invalid_request`, `payload_too_large`). |
-| `*AuthenticationError`     | The key was not accepted, or a publishable key has expired.             |
-| `*PermissionDeniedError`   | A publishable key used outside its locks, or a model the plan lacks.    |
-| `*QuotaExceededError`      | The month, the anonymous day or a publishable key's units are used up.  |
-| `*AccountSuspendedError`   | Unpaid usage must be paid first. See `HelpURL`.                         |
-| `*RateLimitError`          | Too many requests in a short time.                                      |
-| `*ServiceUnavailableError` | The service could not answer right now.                                 |
-| `*NetworkError`            | The API could not be reached, or did not answer in time.                |
+| Type                       | When                                                                                                                                |
+| -------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| `*InvalidRequestError`     | The text is empty or too long (`invalid_request`, `payload_too_large`).                                                             |
+| `*AuthenticationError`     | The key was not accepted, or a publishable key has expired.                                                                         |
+| `*PermissionDeniedError`   | A publishable key used outside its locks, or a model or an asynchronous call the plan lacks (`model_not_allowed`, `plan_required`). |
+| `*QuotaExceededError`      | The month, the anonymous day or a publishable key's units are used up.                                                              |
+| `*AccountSuspendedError`   | Unpaid usage must be paid first. See `HelpURL`.                                                                                     |
+| `*RateLimitError`          | Too many requests in a short time.                                                                                                  |
+| `*ServiceUnavailableError` | The service could not answer right now.                                                                                             |
+| `*NetworkError`            | The API could not be reached, or did not answer in time.                                                                            |
 
 A code newer than this client arrives as a plain `*detoxify.Error`, and every kind also matches
 `errors.As(err, &e)` with `var e *detoxify.Error`.

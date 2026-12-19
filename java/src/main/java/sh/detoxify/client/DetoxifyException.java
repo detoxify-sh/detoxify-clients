@@ -10,8 +10,11 @@ import java.util.List;
  * <p>{@link #getCode()} is the API's stable error code (a string, so a code newer than this
  * client still arrives); {@code "unexpected_response"} when the answer was not the API's;
  * {@code "invalid_configuration"} when the client was set up in a way it refuses (an API key in
- * client mode, say), which is found before anything is sent; null for a network problem. The
- * message is for people and may change: branch on the code or the class, not on it.
+ * client mode, say), which is found before anything is sent; {@code "invalid_webhook"} when
+ * {@link Webhooks#verify(String, java.util.Map, String)} finds a delivery is not genuine; {@code
+ * "wait_timeout"} when {@link Detoxify#waitForResult(String)} ran out of time; null for a
+ * network problem. The message is for people and may change: branch on the code or the class,
+ * not on it.
  */
 public class DetoxifyException extends RuntimeException {
   private static final long serialVersionUID = 1L;

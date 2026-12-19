@@ -42,14 +42,14 @@ final class UrlConnectionTransport implements Transport {
           });
 
   @Override
-  public CompletableFuture<Response> post(
-      URI url, Map<String, String> headers, String body, Duration timeout) {
+  public CompletableFuture<Response> send(
+      String method, URI url, Map<String, String> headers, String body, Duration timeout) {
     CompletableFuture<Response> result = new CompletableFuture<>();
 
     POOL.execute(
         () -> {
           try {
-            result.complete(send(url, headers, body, timeout));
+            result.complete(exchange(method, url, headers, body, timeout));
           } catch (Throwable failure) {
             result.completeExceptionally(failure);
           }
@@ -57,25 +57,28 @@ final class UrlConnectionTransport implements Transport {
     return result;
   }
 
-  private static Response send(URI url, Map<String, String> headers, String body, Duration timeout)
+  private static Response exchange(
+      String method, URI url, Map<String, String> headers, String body, Duration timeout)
       throws IOException {
     long deadline = System.nanoTime() + timeout.toNanos();
     HttpURLConnection connection = (HttpURLConnection) url.toURL().openConnection();
 
     try {
-      byte[] sent = body.getBytes(StandardCharsets.UTF_8);
-
-      connection.setRequestMethod("POST");
+      connection.setRequestMethod(method);
       connection.setInstanceFollowRedirects(false);
       connection.setUseCaches(false);
-      connection.setDoOutput(true);
+      // Only for a request with a body: asked to write one, HttpURLConnection turns a GET into
+      // a POST.
+      connection.setDoOutput(body != null);
       connection.setConnectTimeout(millisLeft(deadline));
       // Until the connection is made; set again below to what is then left of the attempt.
       connection.setReadTimeout(millisLeft(deadline));
       headers.forEach(connection::setRequestProperty);
       // Buffered, not streamed: in streaming mode HttpURLConnection cannot read a 401's body.
-      try (OutputStream out = connection.getOutputStream()) {
-        out.write(sent);
+      if (body != null) {
+        try (OutputStream out = connection.getOutputStream()) {
+          out.write(body.getBytes(StandardCharsets.UTF_8));
+        }
       }
       connection.setReadTimeout(millisLeft(deadline));
       int status = connection.getResponseCode();

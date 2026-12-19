@@ -8,7 +8,6 @@ import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -138,6 +137,31 @@ final class ConformanceRunner {
     return fields;
   }
 
+  /** A submission in the cases' own terms, as parsing expect.submission gives them. */
+  private static Map<String, Object> fieldsOf(Submission submission) {
+    Map<String, Object> fields = new LinkedHashMap<>();
+    fields.put("id", submission.getId());
+    fields.put("status", submission.getStatus());
+    fields.put("environment", submission.getEnvironment());
+    return fields;
+  }
+
+  /** The result expect.asyncResult describes. */
+  private static AsyncResult asyncResultOf(Map<?, ?> expected) {
+    Map<?, ?> error = (Map<?, ?>) expected.get("error");
+    String status = (String) expected.get("status");
+
+    return new AsyncResult(
+        (String) expected.get("id"),
+        "pending".equals(status)
+            ? AsyncResult.Status.PENDING
+            : "completed".equals(status) ? AsyncResult.Status.COMPLETED : AsyncResult.Status.FAILED,
+        expected.get("result") == null ? null : resultOf(expected.get("result")),
+        error == null
+            ? null
+            : new ResultError((String) error.get("code"), (String) error.get("message")));
+  }
+
   /** A request to the server about a case, not part of it; the response's body. */
   static String control(String serverUrl, String method, String path) throws Exception {
     HttpURLConnection connection = (HttpURLConnection) new URL(serverUrl + path).openConnection();
@@ -225,8 +249,17 @@ final class ConformanceRunner {
             ? (String) call.get("model")
             : (String) client.get("model");
     String text = textOf(entry);
+    String environment = (String) entry.get("environment");
+    String id = (String) entry.get("id");
+    Duration waitTimeout =
+        entry.get("waitTimeoutMs") == null
+            ? null
+            : Duration.ofMillis(((Double) entry.get("waitTimeoutMs")).longValue());
+    boolean submitting = "submit".equals(method) || "submitLarge".equals(method);
+    boolean fetching = "getResult".equals(method) || "waitForResult".equals(method);
     // What the call returned: a result from analyze, a list of them from analyzeSegments, a
-    // key from createPublishableKey.
+    // key from createPublishableKey, a submission from submit, a list of them from
+    // submitLarge, a result's state from getResult and waitForResult.
     Object result = null;
     DetoxifyException error = null;
 
@@ -240,6 +273,42 @@ final class ConformanceRunner {
             async
                 ? detoxify.createPublishableKeyAsync(params).join()
                 : detoxify.createPublishableKey(params);
+      } else if ("submit".equals(method)) {
+        if (options == null) {
+          result =
+              async
+                  ? detoxify.submitAsync(text, environment).join()
+                  : detoxify.submit(text, environment);
+        } else {
+          result =
+              async
+                  ? detoxify.submitAsync(text, environment, options).join()
+                  : detoxify.submit(text, environment, options);
+        }
+      } else if ("submitLarge".equals(method)) {
+        if (options == null) {
+          result =
+              async
+                  ? detoxify.submitLargeAsync(text, environment).join()
+                  : detoxify.submitLarge(text, environment);
+        } else {
+          result =
+              async
+                  ? detoxify.submitLargeAsync(text, environment, options).join()
+                  : detoxify.submitLarge(text, environment, options);
+        }
+      } else if ("getResult".equals(method)) {
+        result = async ? detoxify.getResultAsync(id).join() : detoxify.getResult(id);
+      } else if ("waitForResult".equals(method)) {
+        // A case with no time limit plays the methods that take none.
+        if (waitTimeout == null) {
+          result = async ? detoxify.waitForResultAsync(id).join() : detoxify.waitForResult(id);
+        } else {
+          result =
+              async
+                  ? detoxify.waitForResultAsync(id, waitTimeout).join()
+                  : detoxify.waitForResult(id, waitTimeout);
+        }
       } else if ("analyzeSegments".equals(method)) {
         if (options == null) {
           result = async ? detoxify.analyzeSegmentsAsync(text).join() : detoxify.analyzeSegments(text);
@@ -269,6 +338,17 @@ final class ConformanceRunner {
     } else if (expect.containsKey("publishableKey")) {
       if (error != null) fail("expected a publishable key, got " + error);
       assertEquals(expect.get("publishableKey"), fieldsOf((PublishableKey) result));
+    } else if (expect.containsKey("submission")) {
+      if (error != null) fail("expected a submission, got " + error);
+      assertEquals(expect.get("submission"), fieldsOf((Submission) result));
+    } else if (expect.containsKey("submissions")) {
+      if (error != null) fail("expected submissions, got " + error);
+      List<Object> got = new ArrayList<>();
+      for (Object each : (List<?>) result) got.add(fieldsOf((Submission) each));
+      assertEquals(expect.get("submissions"), got);
+    } else if (expect.containsKey("asyncResult")) {
+      if (error != null) fail("expected a result's state, got " + error);
+      assertEquals(asyncResultOf((Map<?, ?>) expect.get("asyncResult")), result);
     } else if (expect.containsKey("result")) {
       if (error != null) fail("expected a result, got " + error);
       assertEquals(resultOf(expect.get("result")), result);
@@ -309,15 +389,26 @@ final class ConformanceRunner {
       assertEquals(((Double) expect.get("attempts")).intValue(), requests.size());
     }
     Pattern userAgent = Pattern.compile((String) cases.get("userAgent"));
+    Map<?, ?> first = (Map<?, ?>) expect.get("request");
     List<?> segments = (List<?>) expect.get("segments");
     List<?> models = (List<?>) expect.get("models");
     StringBuilder sent = new StringBuilder();
     for (int index = 0; index < requests.size(); index++) {
       Map<?, ?> request = (Map<?, ?>) requests.get(index);
       Map<?, ?> headers = (Map<?, ?>) request.get("headers");
+      assertTrue(userAgent.matcher((String) headers.get("user-agent")).find(), (String) headers.get("user-agent"));
+      if (fetching) {
+        // A GET for the id as one segment of the path, with the key, and nothing in a body.
+        assertEquals("GET", request.get("method"));
+        assertEquals(
+            first != null && first.containsKey("path") ? first.get("path") : "/v1/results/" + id,
+            request.get("path"));
+        assertEquals("", request.get("body"), "a GET with a body");
+        assertFalse(headers.containsKey("content-type"), "a content-type with no body");
+        continue;
+      }
       assertEquals("POST", request.get("method"));
       assertTrue(((String) headers.get("content-type")).startsWith("application/json"));
-      assertTrue(userAgent.matcher((String) headers.get("user-agent")).find(), (String) headers.get("user-agent"));
       Map<?, ?> body = (Map<?, ?>) Json.parse((String) request.get("body"));
       if ("createPublishableKey".equals(method)) {
         Map<?, ?> wanted = (Map<?, ?>) expect.get("request");
@@ -328,11 +419,15 @@ final class ConformanceRunner {
         continue;
       }
       assertEquals("/v1/analyze", request.get("path"));
-      assertEquals(
-          model == null
-              ? Collections.singleton("text")
-              : new HashSet<>(Arrays.asList("text", "model")),
-          body.keySet());
+      Set<String> fields = new HashSet<>(Collections.singleton("text"));
+      if (model != null) fields.add("model");
+      if (submitting) fields.add("environment");
+      assertEquals(fields, body.keySet());
+      // An environment is sent by submit, the one the call named, and by nothing else.
+      assertEquals(submitting ? environment : null, body.get("environment"));
+      if (index == 0 && first != null && first.containsKey("body")) {
+        assertEquals(first.get("body"), body);
+      }
       if (models == null) {
         assertEquals(model, body.get("model"), "model of request " + index);
       } else {
@@ -347,6 +442,11 @@ final class ConformanceRunner {
         assertEquals(((Double) segments.get(index)).intValue(), segment.length(), "segment " + index);
         sent.append(segment);
       }
+    }
+    if (first != null && !requests.isEmpty()) {
+      Map<?, ?> sentFirst = (Map<?, ?>) requests.get(0);
+      if (first.containsKey("method")) assertEquals(first.get("method"), sentFirst.get("method"));
+      if (first.containsKey("path")) assertEquals(first.get("path"), sentFirst.get("path"));
     }
     if (models != null && !"createPublishableKey".equals(method)) {
       assertEquals(models.size(), requests.size(), "requests for the models listed");

@@ -13,8 +13,10 @@ use DetoxifySh\ErrorDetail;
  * `$code` (the property, not getCode()) is the API's stable error code: a string, so a code
  * newer than this client still arrives; "unexpected_response" when the answer was not the
  * API's; "invalid_configuration" when the client was set up in a way it refuses (an API key in
- * client mode, say), which is found before anything is sent; null for a network problem. The
- * message is for people and may change: branch on the error code or the class, not on it.
+ * client mode, say), which is found before anything is sent; "invalid_webhook" when
+ * `Webhooks::verifyWebhook()` finds a delivery is not genuine; "wait_timeout" when
+ * `Client::waitForResult()` ran out of time; null for a network problem. The message is for
+ * people and may change: branch on the error code or the class, not on it.
  */
 class DetoxifyException extends \RuntimeException
 {

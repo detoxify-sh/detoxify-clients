@@ -7,6 +7,7 @@ defmodule DetoxifySh.Client do
   cannot leak either.
   """
   alias DetoxifySh.{
+    AsyncResult,
     Cache,
     Error,
     KeyStore,
@@ -14,7 +15,8 @@ defmodule DetoxifySh.Client do
     PublishableKey,
     Result,
     Scores,
-    Segments
+    Segments,
+    Submission
   }
 
   @derive {Inspect, except: [:api_key, :publishable_key, :sleep]}
@@ -76,6 +78,12 @@ defmodule DetoxifySh.Client do
 
   # The model that scores a request naming none.
   @original_model "original"
+
+  # How long wait_for_result/3 waits for a result unless told otherwise, and the waits between
+  # its asks: half a second, doubling, never over five. All in milliseconds.
+  @default_wait_timeout 60_000
+  @first_wait 500
+  @longest_wait 5_000
 
   @doc false
   @spec new(keyword()) :: t()
@@ -283,6 +291,145 @@ defmodule DetoxifySh.Client do
   end
 
   @doc false
+  @spec submit(t(), String.t(), String.t(), keyword()) ::
+          {:ok, Submission.t()} | {:error, Error.t()}
+  def submit(%__MODULE__{} = client, text, environment, options \\ []) do
+    with {:ok, model} <- submitting(client, text, environment, options) do
+      submit_one(client, text, environment, model)
+    end
+  end
+
+  @doc false
+  @spec submit_large(t(), String.t(), String.t(), keyword()) ::
+          {:ok, [Submission.t()]} | {:error, Error.t()}
+  def submit_large(%__MODULE__{} = client, text, environment, options \\ []) do
+    with {:ok, model} <- submitting(client, text, environment, options) do
+      # Cut as analyze cuts it, whatever :split_long_texts says: that option is analyze's.
+      # One after another, stopping at the first error; the segments already taken stay taken.
+      text
+      |> Segments.segments_of(Segments.max_text_length_of(model))
+      |> Enum.reduce_while([], fn segment, submissions ->
+        case submit_one(client, segment, environment, model) do
+          {:ok, submission} -> {:cont, [submission | submissions]}
+          {:error, error} -> {:halt, {:error, error}}
+        end
+      end)
+      |> case do
+        {:error, error} -> {:error, error}
+        submissions -> {:ok, Enum.reverse(submissions)}
+      end
+    end
+  end
+
+  @doc false
+  @spec get_result(t(), String.t()) :: {:ok, AsyncResult.t()} | {:error, Error.t()}
+  def get_result(%__MODULE__{} = client, id) do
+    with :ok <- server_only(client, "fetch a result") do
+      unless is_binary(id) and id != "" do
+        raise ArgumentError, "the result's id must be a string, got: #{inspect(id)}"
+      end
+
+      call(client, %{
+        method: :get,
+        path: "/v1/results/" <> path_segment(id),
+        body: nil,
+        ok: 200,
+        read: &async_result/1
+      })
+    end
+  end
+
+  @doc false
+  @spec wait_for_result(t(), String.t(), keyword()) ::
+          {:ok, AsyncResult.t()} | {:error, Error.t()}
+  def wait_for_result(%__MODULE__{} = client, id, options \\ []) do
+    timeout = Keyword.validate!(options, timeout: @default_wait_timeout)[:timeout]
+
+    unless is_integer(timeout) and timeout >= 0 do
+      raise ArgumentError, ":timeout must be milliseconds, 0 or more, got: #{inspect(timeout)}"
+    end
+
+    wait(client, id, timeout, @first_wait, 0)
+  end
+
+  # Asks, and while the result is pending waits and asks again. `waited` is the waits so far.
+  defp wait(client, id, timeout, wait, waited) do
+    case get_result(client, id) do
+      {:ok, %AsyncResult{status: :pending}} when waited + wait > timeout ->
+        {:error,
+         Error.local(
+           "wait_timeout",
+           "The result was still pending after #{seconds(waited)} seconds of waiting."
+         )}
+
+      {:ok, %AsyncResult{status: :pending}} ->
+        client.sleep.(wait)
+        wait(client, id, timeout, min(wait * 2, @longest_wait), waited + wait)
+
+      answer ->
+        answer
+    end
+  end
+
+  # Milliseconds as seconds for a message: "2", "0.5".
+  defp seconds(milliseconds) when rem(milliseconds, 1000) == 0,
+    do: Integer.to_string(div(milliseconds, 1000))
+
+  defp seconds(milliseconds), do: Float.to_string(milliseconds / 1000)
+
+  # What submit and submit_large check before sending anything; answers the model in force.
+  defp submitting(client, text, environment, options) do
+    with :ok <- server_only(client, "make an asynchronous call") do
+      unless is_binary(text) do
+        raise ArgumentError, "the text to submit must be a string, got: #{inspect(text)}"
+      end
+
+      unless String.valid?(text) do
+        raise ArgumentError, "the text to submit must be a UTF-8 string"
+      end
+
+      unless is_binary(environment) and environment != "" do
+        raise ArgumentError,
+              "the environment whose webhooks get the result must be its name, such as " <>
+                "\"production\", got: #{inspect(environment)}"
+      end
+
+      # The call's model wins over the client's.
+      {:ok, checked_model(Keyword.validate!(options, [:model])[:model]) || client.model}
+    end
+  end
+
+  # One text handed over, whole. Never the cache: a result kept is not an answer to this, and
+  # its answer is not a result.
+  defp submit_one(client, text, environment, model) do
+    fields = if model, do: %{model: model}, else: %{}
+
+    call(client, %{
+      method: :post,
+      path: "/v1/analyze",
+      body: Jason.encode!(Map.merge(fields, %{text: text, environment: environment})),
+      # Taken, to be answered later. Scores at once (a 200) are not what was asked for.
+      ok: 202,
+      read: &submission/1
+    })
+  end
+
+  # Asynchronous calls and their results are a server's: the API refuses a publishable key
+  # for them, so a client in client mode says so before sending anything.
+  defp server_only(%__MODULE__{mode: :server}, _what), do: :ok
+
+  defp server_only(_client, what) do
+    {:error,
+     Error.configuration(
+       "A client in client mode cannot #{what}: do it on your server, with your API key."
+     )}
+  end
+
+  # An id as one segment of a path, whatever it holds: every byte but letters, digits and
+  # `-._~` percent-encoded, so no id can name another path.
+  defp path_segment(id), do: URI.encode(id, &URI.char_unreserved?/1)
+
+  @doc false
   @spec analyze(t(), String.t(), keyword()) :: {:ok, Result.t()} | {:error, term()}
   def analyze(%__MODULE__{} = client, text, options \\ []) do
     with {:ok, [%Result{} = first | others]} <- analyze_segments(client, text, options) do
@@ -405,17 +552,24 @@ defmodule DetoxifySh.Client do
     _kind, _reason -> :ok
   end
 
-  # One call to the API: its attempts, the waits between them, and one change of key.
+  # A POST answered with a 200: every call that is not an asynchronous one.
   defp call(client, path, body, read) do
+    call(client, %{method: :post, path: path, body: body, ok: 200, read: read})
+  end
+
+  # One call to the API: its attempts, the waits between them, and one change of key. The
+  # request is what is sent (`body` is nil for none), the one status that is its answer
+  # (`ok`), and how to read that answer's JSON.
+  defp call(client, request) do
     with {:ok, credential} <- credential(client, nil) do
-      call(client, {path, body, read}, credential, 0, false)
+      call(client, request, credential, 0, false)
     end
   end
 
-  defp call(client, {path, body, read} = request, credential, retry, refreshed?) do
+  defp call(client, request, credential, retry, refreshed?) do
     max_retries = client.max_retries
 
-    case attempt(client, path, body, read, credential) do
+    case attempt(client, request, credential) do
       {:ok, result} ->
         {:ok, result}
 
@@ -463,12 +617,12 @@ defmodule DetoxifySh.Client do
   defp fetched({:error, reason}), do: {:error, reason}
   defp fetched(key), do: checked_publishable_key(key)
 
-  defp attempt(client, path, body, read, credential) do
+  defp attempt(client, %{method: method, path: path, body: body} = call, credential) do
     request =
       [
-        method: :post,
+        method: method,
         url: client.base_url <> path,
-        headers: headers(credential),
+        headers: headers(credential, body),
         body: body,
         # The retry rules are this client's own (see call/3), and Req's would retry again
         # underneath them. Redirects are not followed: the API never sends one, and following
@@ -489,22 +643,22 @@ defmodule DetoxifySh.Client do
 
     case Req.request(request) do
       {:ok, response} ->
-        read(response.status, retry_after(response), response.body, read)
+        read(response.status, retry_after(response), response.body, call)
 
       {:error, exception} ->
         {:error, network_error(exception, client.timeout), true}
     end
   end
 
-  defp headers(credential) do
+  defp headers(credential, body) do
     agent =
       "detoxify-sh-elixir/#{@version} (elixir/#{System.version()}; otp/#{System.otp_release()})"
 
-    [
-      {"accept", "application/json"},
-      {"content-type", "application/json"},
-      {"user-agent", agent}
-    ] ++ if(credential, do: [{"authorization", "Bearer " <> credential}], else: [])
+    # A request with no body says nothing of a body's type.
+    [{"accept", "application/json"}] ++
+      if(body, do: [{"content-type", "application/json"}], else: []) ++
+      [{"user-agent", agent}] ++
+      if(credential, do: [{"authorization", "Bearer " <> credential}], else: [])
   end
 
   defp network_error(%Req.TransportError{reason: :timeout}, timeout) do
@@ -528,14 +682,16 @@ defmodule DetoxifySh.Client do
     }
   end
 
-  defp read(200, retry_after, body, read) do
+  # The status that is the call's answer: a 200, or a 202 for submit. Any other status,
+  # another call's answer among them (scores for submit, a 202 for analyze), is read below.
+  defp read(status, retry_after, body, %{ok: status, read: read}) do
     case read.(decode(body)) do
       {:ok, result} -> {:ok, result}
-      :error -> {:error, unexpected(200, retry_after), false}
+      :error -> {:error, unexpected(status, retry_after), false}
     end
   end
 
-  defp read(status, retry_after, body, _read) do
+  defp read(status, retry_after, body, _call) do
     case decode(body) do
       %{"error" => %{"code" => code, "message" => message} = error}
       when is_binary(code) and is_binary(message) ->
@@ -583,6 +739,40 @@ defmodule DetoxifySh.Client do
   end
 
   defp result(_json), do: :error
+
+  @doc false
+  # The rule above, for what reads a result that is not a call's answer (a webhook's event).
+  @spec read_result(term()) :: {:ok, Result.t()} | :error
+  def read_result(json), do: result(json)
+
+  defp submission(%{"id" => id, "status" => status, "environment" => environment})
+       when is_binary(id) and is_binary(status) and is_binary(environment) do
+    {:ok, %Submission{id: id, status: status, environment: environment}}
+  end
+
+  defp submission(_json), do: :error
+
+  defp async_result(%{"id" => id, "status" => "pending"}) when is_binary(id) do
+    {:ok, %AsyncResult{id: id, status: :pending}}
+  end
+
+  defp async_result(%{"id" => id, "status" => "completed", "result" => json})
+       when is_binary(id) do
+    with {:ok, result} <- result(json) do
+      {:ok, %AsyncResult{id: id, status: :completed, result: result}}
+    end
+  end
+
+  defp async_result(%{
+         "id" => id,
+         "status" => "failed",
+         "error" => %{"code" => code, "message" => message}
+       })
+       when is_binary(id) and is_binary(code) and is_binary(message) do
+    {:ok, %AsyncResult{id: id, status: :failed, error: %{code: code, message: message}}}
+  end
+
+  defp async_result(_json), do: :error
 
   defp publishable_key(%{"id" => id, "publishable_key" => key, "expires_at" => expires_at} = json)
        when is_binary(id) and is_binary(key) and is_binary(expires_at) do

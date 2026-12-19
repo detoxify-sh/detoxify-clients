@@ -40,6 +40,13 @@ Each folder's README has a quick start, configuration, errors and retries for it
   and cannot mint. A key can be locked to your site, capped, and locked to one device: the
   Node.js (and browser), Swift, Java, .NET and Go clients sign each request with a device
   key themselves, and Dart and Rust with a signing function you give them.
+- **Later, to a webhook.** `submit(text, environment)` hands a text over and returns at once
+  with the id its result will have; when it is scored, the webhooks you gave that environment
+  are sent the result. `getResult(id)` fetches it and `waitForResult(id)` asks until it is
+  there. `submitLarge` does the same for a text too long for one request, a submission for
+  each segment. `verifyWebhook(secret, headers, body)` checks that a delivery is genuine and
+  returns what it says, and `resultId(text)` computes the id a text's result has, both
+  without a request or a key. Asynchronous calls need a paid plan and your API key.
 - **Errors you can branch on.** Every error has the API's stable code and a class per kind:
   invalid request, authentication, permission denied, quota exceeded, account suspended, rate
   limited, service unavailable, network. The shell command has an exit status per kind.

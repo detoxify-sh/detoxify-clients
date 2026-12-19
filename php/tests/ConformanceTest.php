@@ -4,8 +4,11 @@ declare(strict_types=1);
 
 namespace DetoxifySh\Tests;
 
+use DetoxifySh\AnalyzeResult;
+use DetoxifySh\AsyncResult;
 use DetoxifySh\Client;
 use DetoxifySh\Exception\DetoxifyException;
+use DetoxifySh\Submission;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
@@ -67,6 +70,36 @@ final class ConformanceTest extends TestCase
         }
 
         return $strings;
+    }
+
+    /** @return array{model: string, scores: array<string, float>} */
+    private static function resultOf(AnalyzeResult $result): array
+    {
+        return ['model' => $result->model, 'scores' => $result->scores->toArray()];
+    }
+
+    /** @return array{id: string, status: string, environment: string} */
+    private static function submissionOf(Submission $submission): array
+    {
+        return ['id' => $submission->id, 'status' => $submission->status, 'environment' => $submission->environment];
+    }
+
+    /**
+     * A result as the cases list one: its result only when completed, its error only when failed.
+     *
+     * @return array<string, mixed>
+     */
+    private static function asyncResultOf(AsyncResult $found): array
+    {
+        $listed = ['id' => $found->id, 'status' => $found->status];
+        if ($found->result !== null) {
+            $listed['result'] = self::resultOf($found->result);
+        }
+        if ($found->error !== null) {
+            $listed['error'] = ['code' => $found->error->code, 'message' => $found->error->message];
+        }
+
+        return $listed;
     }
 
     public function testCarriesTheApisLongestText(): void
@@ -155,15 +188,33 @@ final class ConformanceTest extends TestCase
         $method = $case['method'] ?? 'analyze';
         $minting = $method === 'createPublishableKey';
         $segmented = $method === 'analyzeSegments';
+        $submitting = $method === 'submit' || $method === 'submitLarge';
+        $fetching = $method === 'getResult' || $method === 'waitForResult';
 
         $result = null;
         $error = null;
         $minted = null;
+        // What submit, submitLarge, getResult or waitForResult answered, as the cases list it.
+        $answered = null;
         try {
             // Making the client is part of the case: a setup the client refuses is its outcome.
             $client = new Client(...$arguments);
             if ($minting) {
                 $minted = $client->createPublishableKey(...$case['params']);
+            } elseif ($method === 'submit') {
+                $answered = self::submissionOf($client->submit($text, $case['environment'], ...$call));
+            } elseif ($method === 'submitLarge') {
+                $answered = array_map(
+                    self::submissionOf(...),
+                    $client->submitLarge($text, $case['environment'], ...$call),
+                );
+            } elseif ($method === 'getResult') {
+                $answered = self::asyncResultOf($client->getResult($case['id']));
+            } elseif ($method === 'waitForResult') {
+                $answered = self::asyncResultOf($client->waitForResult(
+                    $case['id'],
+                    array_key_exists('waitTimeoutMs', $case) ? $case['waitTimeoutMs'] / 1000 : null,
+                ));
             } else {
                 $result = $segmented
                     ? $client->analyzeSegments($text, ...$call)
@@ -188,15 +239,20 @@ final class ConformanceTest extends TestCase
                 'maxUnits' => $minted->maxUnits,
                 'label' => $minted->label,
             ]);
-        } elseif (!array_key_exists('error', $expect)) {
+        } elseif (array_key_exists('error', $expect)) {
+            // Checked below.
+        } elseif ($submitting || $fetching) {
             self::assertEquals(
-                $segmented ? $expect['results'] : [$expect['result']],
-                array_map(
-                    static fn ($one) => ['model' => $one->model, 'scores' => $one->scores->toArray()],
-                    $result ?? [],
-                ),
+                $expect['submission'] ?? $expect['submissions'] ?? $expect['asyncResult'],
+                $answered,
             );
         } else {
+            self::assertEquals(
+                $segmented ? $expect['results'] : [$expect['result']],
+                array_map(self::resultOf(...), $result ?? []),
+            );
+        }
+        if (array_key_exists('error', $expect)) {
             $want = $expect['error'];
             self::assertNotNull($error);
             $class = preg_replace('/Error$/', 'Exception', $want['class']);
@@ -253,12 +309,20 @@ final class ConformanceTest extends TestCase
         // The model in force: the call's, else the client's, else none, and then none is sent.
         $model = $call['model'] ?? $options['model'] ?? null;
         foreach ($requests as $request) {
-            self::assertSame('POST', $request['method']);
-            self::assertSame($minting ? '/v1/publishable-keys' : '/v1/analyze', $request['path']);
-            self::assertStringStartsWith('application/json', $request['headers']['content-type']);
             self::assertMatchesRegularExpression('/' . str_replace('/', '\/', $all['userAgent']) . '/', $request['headers']['user-agent']);
             // No device key is ever given to this client, so nothing may be signed.
             self::assertArrayNotHasKey('dpop', $request['headers']);
+            if ($fetching) {
+                // A GET for the id as one segment of the path, with the key, and nothing in a body.
+                self::assertSame('GET', $request['method']);
+                self::assertSame($expect['request']['path'] ?? "/v1/results/{$case['id']}", $request['path']);
+                self::assertSame('', $request['body']);
+                self::assertArrayNotHasKey('content-type', $request['headers']);
+                continue;
+            }
+            self::assertSame('POST', $request['method']);
+            self::assertSame($minting ? '/v1/publishable-keys' : '/v1/analyze', $request['path']);
+            self::assertStringStartsWith('application/json', $request['headers']['content-type']);
             $body = json_decode($request['body'], true);
             if ($minting) {
                 // An object even when empty: {} and not [].
@@ -267,6 +331,11 @@ final class ConformanceTest extends TestCase
                 continue;
             }
             $wanted = $model === null ? ['text'] : ['model', 'text'];
+            // An environment is sent by submit, the one the call named, and by nothing else.
+            if ($submitting) {
+                array_unshift($wanted, 'environment');
+                self::assertSame($case['environment'], $body['environment']);
+            }
             $found = array_keys($body);
             sort($found);
             self::assertSame($wanted, $found);
@@ -285,8 +354,17 @@ final class ConformanceTest extends TestCase
         if (array_key_exists('authorization', $expect['request'] ?? [])) {
             self::assertSame($expect['request']['authorization'], $requests[0]['headers']['authorization'] ?? null);
         }
-        if ($minting) {
+        if (array_key_exists('method', $expect['request'] ?? [])) {
+            self::assertSame($expect['request']['method'], $requests[0]['method']);
+        }
+        if (array_key_exists('path', $expect['request'] ?? [])) {
+            self::assertSame($expect['request']['path'], $requests[0]['path']);
+        }
+        if ($minting || $fetching) {
             return;
+        }
+        if (array_key_exists('body', $expect['request'] ?? [])) {
+            self::assertEquals($expect['request']['body'], json_decode($requests[0]['body'], true));
         }
         self::assertSame($expect['models'] ?? array_fill(0, count($requests), $model), $models);
         if (array_key_exists('segments', $expect)) {

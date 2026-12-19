@@ -9,7 +9,7 @@ Add it to your `Package.swift`:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/detoxify-sh/detoxify-clients", from: "2.0.2"),
+    .package(url: "https://github.com/detoxify-sh/detoxify-clients", from: "2.1.0"),
 ],
 targets: [
     .target(name: "App", dependencies: [
@@ -298,14 +298,108 @@ Each segment is a request of its own: it is charged, retried and cached as one. 
 fails, its error is thrown and the rest are not sent. With `splitLongTexts: false` a long text is
 sent whole and the API refuses it with an `.invalidRequest` error.
 
+## Asynchronous calls and webhooks
+
+`analyze` waits for the scores. `submit` does not: it hands the text over and returns at once
+with the id its result will have. When the text has been scored, every webhook you gave that
+environment in the console is sent the result. Asynchronous calls need a paid plan and your API
+key (server mode), and cost what the same `analyze` costs, once scored.
+
+```swift
+let submission = try await detoxify.submit(
+    "You are a wonderful person", environment: "production")
+print(submission.id)
+```
+
+`environment` is one of your account's environments; `model:` can be named too. Nothing is read
+from or kept in the cache. `submit` sends the text whole, so one longer than the model takes is
+refused by the API. For those, `submitLarge` cuts the text as `analyze` does and returns an array,
+one submission for each segment, each with its own id and its own delivery. If a segment is
+refused its error is thrown and the rest are not sent; the ones already taken stay taken.
+
+### Fetching a result
+
+```swift
+switch try await detoxify.getResult(submission.id) {
+case .completed(_, let result): print(result.scores.toxicity)
+case .failed(_, let code, _): print(code)
+case .pending: break  // Not scored yet.
+}
+```
+
+A result is kept for three days after your last call for it. After that, or for an id that is
+not yours, `getResult` throws a `DetoxifyError` whose `code` is `not_found`. Fetching is free.
+
+With no webhook to receive it (a script, a test), wait for it:
+
+```swift
+let result = try await detoxify.waitForResult(submission.id, timeout: .seconds(30))
+```
+
+It asks at once, then after half a second, doubling to five seconds between asks, and returns
+the result once it is `.completed` or `.failed`. If the waits would pass `timeout` (60 seconds
+unless you say) it throws a `DetoxifyError` whose `code` is `wait_timeout`; the result may still
+come. Cancelling the task stops the wait.
+
+### Receiving a webhook
+
+Each delivery is signed with the webhook's secret (`whsec_…`, shown once in the console when
+you add the webhook). `DetoxifyClient.verifyWebhook` checks the signature and the delivery's
+age, and returns what it says. Give it the body exactly as it arrived, before any JSON parsing,
+as `Data` or as a `String`. In Vapor:
+
+```swift
+import DetoxifySh
+import Vapor
+
+func routes(_ app: Application) throws {
+    let secret = Environment.get("DETOXIFY_WEBHOOK_SECRET") ?? ""
+
+    app.on(.POST, "webhooks", "detoxify", body: .collect(maxSize: "1mb")) {
+        request async throws -> HTTPStatus in
+        let headers = Dictionary(
+            request.headers.map { ($0.name, $0.value) }, uniquingKeysWith: { first, _ in first })
+        let body = request.body.data.map { Data(buffer: $0) } ?? Data()
+        let event: WebhookEvent
+
+        do {
+            event = try DetoxifyClient.verifyWebhook(secret: secret, headers: headers, body: body)
+        } catch let error as DetoxifyError where error.code == "invalid_webhook" {
+            return .badRequest
+        }
+
+        // Answer within 10 seconds; do the work afterwards.
+        Task {
+            if event.type == "analysis.completed", let result = event.result {
+                print(event.resultID, result.scores.toxicity)
+            } else if event.type == "analysis.failed", let error = event.error {
+                print(event.resultID, error.code)
+            }
+        }
+        return .noContent
+    }
+}
+```
+
+`event.id` is the same on every retry of a delivery, so drop one you have already handled.
+`event.resultID` is the id `submit` answered with. It never carries the text. To find the text
+without keeping the ids you were given, compute the id from the text:
+
+```swift
+let id = DetoxifyClient.resultID(for: text)  // or resultID(for: text, model: "unbiased")
+```
+
+`resultID` and `verifyWebhook` need no client and no key, and work on every platform, Linux
+included.
+
 ## Errors
 
-Everything else `analyze`, `analyzeSegments` and `createPublishableKey` throw is a
-`DetoxifyError` (apart from what your own key function or signing function throws), with:
+Everything else the client's calls throw is a `DetoxifyError` (apart from what your own key
+function or signing function throws), with:
 
 - `kind`: what sort of problem it is (below);
-- `code`: the API's stable error code, or `invalid_configuration` for a client set up in a way it
-  refuses;
+- `code`: the API's stable error code; or `invalid_configuration` for a client set up in a way it
+  refuses, `invalid_webhook` from `verifyWebhook`, `wait_timeout` from `waitForResult`;
 - `status`: the HTTP status;
 - `message`: for people, and it may change;
 - `details`: per-field problems, on `invalid_request`;
@@ -314,17 +408,17 @@ Everything else `analyze`, `analyzeSegments` and `createPublishableKey` throw is
 
 Branch on `kind` to handle one kind of problem:
 
-| Kind                  | When                                                                    |
-| --------------------- | ----------------------------------------------------------------------- |
-| `.invalidRequest`     | The text is empty or too long (`invalid_request`, `payload_too_large`). |
-| `.authentication`     | The key was not accepted, or a publishable key has expired.             |
-| `.permissionDenied`   | A publishable key off its origin or device; a model not in your plan.   |
-| `.quotaExceeded`      | The month, the anonymous day or a publishable key's units are used up.  |
-| `.accountSuspended`   | Unpaid usage must be paid first. See `helpURL`.                         |
-| `.rateLimit`          | Too many requests in a short time.                                      |
-| `.serviceUnavailable` | The service could not answer right now.                                 |
-| `.network`            | The API could not be reached, or did not answer in time.                |
-| `.other`              | Anything else, such as a code newer than this client.                   |
+| Kind                  | When                                                                                                                                 |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| `.invalidRequest`     | The text is empty or too long (`invalid_request`, `payload_too_large`).                                                              |
+| `.authentication`     | The key was not accepted, or a publishable key has expired.                                                                          |
+| `.permissionDenied`   | A publishable key off its origin or device; a model or an asynchronous call not in your plan (`model_not_allowed`, `plan_required`). |
+| `.quotaExceeded`      | The month, the anonymous day or a publishable key's units are used up.                                                               |
+| `.accountSuspended`   | Unpaid usage must be paid first. See `helpURL`.                                                                                      |
+| `.rateLimit`          | Too many requests in a short time.                                                                                                   |
+| `.serviceUnavailable` | The service could not answer right now.                                                                                              |
+| `.network`            | The API could not be reached, or did not answer in time.                                                                             |
+| `.other`              | Anything else, such as a code newer than this client.                                                                                |
 
 ```swift
 do {

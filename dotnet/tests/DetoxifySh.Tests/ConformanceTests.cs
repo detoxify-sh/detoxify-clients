@@ -154,6 +154,12 @@ public sealed class ConformanceTests : IClassFixture<ConformanceServer>
         var callOptions = callModel is null ? null : new AnalyzeOptions { Model = callModel };
         IReadOnlyList<AnalyzeResult>? results = null;
         PublishableKey? minted = null;
+        IReadOnlyList<Submission>? submissions = null;
+        AsyncResult? asyncResult = null;
+        var environment = entry.TryGetProperty("environment", out var ofEnvironment) ? ofEnvironment.GetString()! : "";
+        var id = entry.TryGetProperty("id", out var ofId) ? ofId.GetString()! : "";
+        var submitting = method == "submit" || method == "submitLarge";
+        var fetching = method == "getResult" || method == "waitForResult";
         DetoxifyException? error = null;
 
         // Making the client is part of the case: a setup the client refuses is its outcome.
@@ -203,6 +209,14 @@ public sealed class ConformanceTests : IClassFixture<ConformanceServer>
                 // Refused when it was made.
             }
             else if (method == "createPublishableKey") minted = await detoxify.CreatePublishableKeyAsync(ParamsOf(entry.GetProperty("params")));
+            else if (method == "submit") submissions = new[] { await detoxify.SubmitAsync(text, environment, callOptions) };
+            else if (method == "submitLarge") submissions = await detoxify.SubmitLargeAsync(text, environment, callOptions);
+            else if (method == "getResult") asyncResult = await detoxify.GetResultAsync(id);
+            else if (method == "waitForResult")
+            {
+                asyncResult = await detoxify.WaitForResultAsync(
+                    id, entry.TryGetProperty("waitTimeoutMs", out var waitTimeout) ? TimeSpan.FromMilliseconds(waitTimeout.GetDouble()) : null);
+            }
             else if (method == "analyzeSegments") results = callOptions is null ? await detoxify.AnalyzeSegmentsAsync(text) : await detoxify.AnalyzeSegmentsAsync(text, callOptions);
             else results = new[] { callOptions is null ? await detoxify.AnalyzeAsync(text) : await detoxify.AnalyzeAsync(text, callOptions) };
         }
@@ -223,6 +237,40 @@ public sealed class ConformanceTests : IClassFixture<ConformanceServer>
             Assert.Equal(wantKey.GetProperty("deviceKey").GetString(), minted.DeviceKey);
             Assert.Equal(wantKey.GetProperty("maxUnits").ValueKind == JsonValueKind.Null ? null : wantKey.GetProperty("maxUnits").GetInt64(), minted.MaxUnits);
             Assert.Equal(wantKey.GetProperty("label").GetString(), minted.Label);
+        }
+        else if (expect.TryGetProperty("submissions", out var wantSubmissions) || expect.TryGetProperty("submission", out _))
+        {
+            // submit's one submission is compared as a list of one, so both methods are checked alike.
+            var wanted = method == "submitLarge" ? wantSubmissions.EnumerateArray().ToList() : new List<JsonElement> { expect.GetProperty("submission") };
+            Assert.Null(error);
+            Assert.Equal(
+                wanted.Select(want => (want.GetProperty("id").GetString(), want.GetProperty("status").GetString(), want.GetProperty("environment").GetString())),
+                submissions!.Select(submission => ((string?)submission.Id, (string?)submission.Status, (string?)submission.Environment)));
+        }
+        else if (expect.TryGetProperty("asyncResult", out var wantAsync))
+        {
+            Assert.Null(error);
+            Assert.Equal(wantAsync.GetProperty("id").GetString(), asyncResult!.Id);
+            Assert.Equal(wantAsync.GetProperty("status").GetString(), asyncResult.Status.ToString().ToLowerInvariant());
+            // What the expected result does not list must be absent: null.
+            if (wantAsync.TryGetProperty("result", out var wantScored))
+            {
+                Assert.Equal(wantScored.GetProperty("model").GetString(), asyncResult.Result!.Model);
+                Assert.Equal(ScoresOf(wantScored), asyncResult.Result.Scores);
+            }
+            else
+            {
+                Assert.Null(asyncResult.Result);
+            }
+            if (wantAsync.TryGetProperty("error", out var wantFailure))
+            {
+                Assert.Equal(wantFailure.GetProperty("code").GetString(), asyncResult.Error!.Code);
+                Assert.Equal(wantFailure.GetProperty("message").GetString(), asyncResult.Error.Message);
+            }
+            else
+            {
+                Assert.Null(asyncResult.Error);
+            }
         }
         else if (expect.TryGetProperty("results", out var wantResults) || expect.TryGetProperty("result", out _))
         {
@@ -306,6 +354,18 @@ public sealed class ConformanceTests : IClassFixture<ConformanceServer>
         foreach (var request in requests)
         {
             var headers = request.GetProperty("headers");
+            if (fetching)
+            {
+                // A GET for the id as one segment of the path, with the key, and nothing in a body.
+                Assert.Equal("GET", request.GetProperty("method").GetString());
+                Assert.Equal(
+                    expect.TryGetProperty("request", out var fetch) && fetch.TryGetProperty("path", out var path) ? path.GetString() : $"/v1/results/{id}",
+                    request.GetProperty("path").GetString());
+                Assert.Equal("", request.GetProperty("body").GetString());
+                Assert.False(headers.TryGetProperty("content-type", out _));
+                Assert.Matches(userAgent, headers.GetProperty("user-agent").GetString());
+                continue;
+            }
             Assert.Equal("POST", request.GetProperty("method").GetString());
             Assert.Equal(method == "createPublishableKey" ? "/v1/publishable-keys" : "/v1/analyze", request.GetProperty("path").GetString());
             Assert.StartsWith("application/json", headers.GetProperty("content-type").GetString());
@@ -319,21 +379,28 @@ public sealed class ConformanceTests : IClassFixture<ConformanceServer>
                 Assert.True(JsonNode.DeepEquals(JsonNode.Parse(wantBody), JsonNode.Parse(body.GetRawText())), $"body was {body.GetRawText()}");
                 continue;
             }
-            Assert.Equal(
-                model is null ? new[] { "text" } : new[] { "model", "text" },
-                body.EnumerateObject().Select(field => field.Name).OrderBy(field => field, StringComparer.Ordinal));
+            // An environment is sent by submit, the one the call named, and by nothing else.
+            var fields = new List<string> { "text" };
+            if (model is not null) fields.Add("model");
+            if (submitting) fields.Add("environment");
+            Assert.Equal(fields, body.EnumerateObject().Select(field => field.Name));
+            if (submitting) Assert.Equal(environment, body.GetProperty("environment").GetString());
+            if (requests.IndexOf(request) == 0 && expect.TryGetProperty("request", out var first) && first.TryGetProperty("body", out var firstBody))
+            {
+                Assert.True(JsonNode.DeepEquals(JsonNode.Parse(firstBody.GetRawText()), JsonNode.Parse(body.GetRawText())), $"body was {body.GetRawText()}");
+            }
             texts.Add(body.GetProperty("text").GetString()!);
             models.Add(body.TryGetProperty("model", out var sentModel) ? sentModel.GetString() : null);
         }
-        if (method != "createPublishableKey")
+        if (method != "createPublishableKey" && !fetching)
         {
             Assert.Equal(
                 expect.TryGetProperty("models", out var wantModels) ? wantModels.EnumerateArray().Select(wanted => wanted.GetString()) : requests.Select(_ => model),
                 models);
         }
-        if (method == "createPublishableKey")
+        if (method == "createPublishableKey" || fetching)
         {
-            // A mint has no text to compare.
+            // A mint has no text to compare, and neither has a result fetched by its id.
         }
         else if (expect.TryGetProperty("segments", out var segments))
         {

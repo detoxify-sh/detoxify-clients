@@ -8,13 +8,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use detoxify_sh::{
-    AnalyzeOptions, AnalyzeResult, BuildError, CacheOptions, Detoxify, DeviceKey, Error,
-    MAX_TEXT_LENGTH, Mode, PublishableKeyParams, Scores,
+    AnalyzeOptions, AnalyzeResult, AsyncResult, BuildError, CacheOptions, Detoxify, DeviceKey,
+    Error, MAX_TEXT_LENGTH, Mode, PublishableKeyParams, ResultError, Scores, Submission,
 };
 
 const SCORES: &str = r#"{"model":"original","scores":{"toxicity":0.5,"severe_toxicity":0.1,"obscene":0.1,"threat":0.1,"insult":0.1,"identity_attack":0.1}}"#;
 
-/// One recorded request: its headers, names lowercased, and its body.
+/// One recorded request: its headers, names lowercased, and its body. Its first line (the
+/// method and the path) is kept among them under `request-line`.
 type Recorded = (Vec<(String, String)>, String);
 
 /// A server that answers each request with the next of `responses` (the last repeating), and
@@ -51,6 +52,7 @@ impl Server {
                 let mut line = String::new();
 
                 reader.read_line(&mut line).unwrap();
+                headers.push(("request-line".to_string(), line.trim_end().to_string()));
                 loop {
                     line.clear();
                     reader.read_line(&mut line).unwrap();
@@ -1012,4 +1014,357 @@ fn the_blocking_client_shares_one_fetch_between_threads_and_replaces_an_expired_
     });
     assert_eq!(fetches.load(Ordering::SeqCst), 2);
     assert_eq!(server.count(), 4);
+}
+
+const ACCEPTED: &str = r#"{"id":"abc","status":"pending","environment":"production"}"#;
+const PENDING: &str = r#"{"id":"abc","status":"pending"}"#;
+const COMPLETED: &str = r#"{"id":"abc","status":"completed","result":{"model":"original","scores":{"toxicity":0.5,"severe_toxicity":0.1,"obscene":0.1,"threat":0.1,"insult":0.1,"identity_attack":0.1}}}"#;
+const FAILED: &str =
+    r#"{"id":"abc","status":"failed","error":{"code":"analysis_timeout","message":"Too slow."}}"#;
+
+fn accepted() -> Submission {
+    Submission {
+        id: "abc".to_string(),
+        status: "pending".to_string(),
+        environment: "production".to_string(),
+    }
+}
+
+/// The environment each request named, in the order they arrived; `None` for one that named
+/// none.
+fn environments(server: &Server) -> Vec<Option<String>> {
+    server
+        .bodies()
+        .iter()
+        .map(|body| body["environment"].as_str().map(str::to_string))
+        .collect()
+}
+
+#[tokio::test]
+async fn submit_is_never_answered_from_the_cache_and_never_fills_it() {
+    let server = Server::start(&[
+        (200, SCORES),
+        (202, ACCEPTED),
+        (202, ACCEPTED),
+        (202, ACCEPTED),
+        (200, SCORES),
+    ]);
+    let detoxify = client(&server).build().unwrap();
+    let production = Some("production".to_string());
+
+    // A result in the cache is not an answer to submit: the call must reach the API.
+    detoxify.analyze("hello").await.unwrap();
+    assert_eq!(
+        detoxify.submit("hello", "production").await.unwrap(),
+        accepted()
+    );
+    detoxify.submit("hello", "production").await.unwrap();
+    assert_eq!(
+        environments(&server),
+        [None, production.clone(), production.clone()]
+    );
+    // And a submission is not a result: analyze of a text only submitted still asks.
+    detoxify.submit("another", "production").await.unwrap();
+    detoxify.analyze("another").await.unwrap();
+    assert_eq!(environments(&server)[3..], [production, None]);
+    // What was analyzed is still kept.
+    detoxify.analyze("hello").await.unwrap();
+    assert_eq!(server.count(), 5);
+}
+
+#[tokio::test]
+async fn submit_sends_the_text_the_model_in_force_and_the_environment_and_nothing_else() {
+    let server = Server::start(&[(202, ACCEPTED)]);
+    let detoxify = client(&server).model("granite").build().unwrap();
+
+    detoxify.submit("hello", "production").await.unwrap();
+    detoxify
+        .submit_with("hello", "development", with_model("unbiased"))
+        .await
+        .unwrap();
+    assert_eq!(
+        server.bodies(),
+        [
+            serde_json::json!({ "text": "hello", "model": "granite", "environment": "production" }),
+            serde_json::json!({ "text": "hello", "model": "unbiased", "environment": "development" }),
+        ]
+    );
+    assert_eq!(
+        server.header(0, "request-line").as_deref(),
+        Some("POST /v1/analyze HTTP/1.1")
+    );
+    assert_eq!(
+        server.header(0, "content-type").as_deref(),
+        Some("application/json")
+    );
+}
+
+#[tokio::test]
+async fn submit_large_cuts_a_long_text_whatever_split_long_texts_says_and_submit_never_does() {
+    let server = Server::start(&[(202, ACCEPTED)]);
+    let detoxify = client(&server).split_long_texts(false).build().unwrap();
+    let text = long_text();
+    let submissions = detoxify.submit_large(&text, "production").await.unwrap();
+
+    assert!(submissions.len() > 1);
+    assert_eq!(submissions.len(), server.count());
+    assert!(text.starts_with(&server.texts().concat()));
+    assert!(
+        server
+            .texts()
+            .iter()
+            .all(|segment| segment.encode_utf16().count() <= MAX_TEXT_LENGTH)
+    );
+    // The same text through submit is one request, whole, with splitting on too.
+    let whole = Server::start(&[(202, ACCEPTED)]);
+    let detoxify = client(&whole).build().unwrap();
+
+    detoxify.submit(&text, "production").await.unwrap();
+    assert_eq!(whole.texts(), [text]);
+}
+
+#[tokio::test]
+async fn a_result_is_asked_for_with_a_get_that_has_no_body_and_no_content_type() {
+    let server = Server::start(&[(200, PENDING), (200, COMPLETED), (200, FAILED)]);
+    let detoxify = client(&server).build().unwrap();
+
+    assert_eq!(
+        detoxify.get_result("abc").await.unwrap(),
+        AsyncResult::Pending {
+            id: "abc".to_string()
+        }
+    );
+    assert_eq!(
+        server.header(0, "request-line").as_deref(),
+        Some("GET /v1/results/abc HTTP/1.1")
+    );
+    assert_eq!(server.requests.lock().unwrap()[0].1, "");
+    assert_eq!(server.header(0, "content-type"), None);
+    assert_eq!(server.header(0, "content-length"), None);
+    assert_eq!(server.authorization(0).as_deref(), Some("Bearer dtx_test"));
+    assert!(
+        server
+            .header(0, "user-agent")
+            .is_some_and(|agent| agent.starts_with("detoxify-sh-rust/"))
+    );
+    // A result is never kept: the same id is asked for again, and answers as it then stands.
+    let completed = detoxify.get_result("abc").await.unwrap();
+
+    assert_eq!((completed.id(), completed.status()), ("abc", "completed"));
+    assert!(matches!(
+        completed,
+        AsyncResult::Completed { result, .. }
+            if result.model == "original" && result.scores.toxicity == 0.5
+    ));
+    // A failed result is returned, not an error.
+    assert_eq!(
+        detoxify.get_result("abc").await.unwrap(),
+        AsyncResult::Failed {
+            id: "abc".to_string(),
+            error: ResultError {
+                code: "analysis_timeout".to_string(),
+                message: "Too slow.".to_string()
+            }
+        }
+    );
+    assert_eq!(server.count(), 3);
+}
+
+#[tokio::test]
+async fn an_id_is_one_segment_of_the_path_whatever_it_holds() {
+    let server = Server::start(&[(200, PENDING)]);
+    let detoxify = client(&server).build().unwrap();
+
+    detoxify.get_result("a/b c?é#%-._~!'()*").await.unwrap();
+    assert_eq!(
+        server.header(0, "request-line").as_deref(),
+        Some("GET /v1/results/a%2Fb%20c%3F%C3%A9%23%25-._~%21%27%28%29%2A HTTP/1.1")
+    );
+}
+
+#[tokio::test]
+async fn a_call_that_names_no_environment_or_no_id_is_refused_before_sending() {
+    let server = Server::start(&[(202, ACCEPTED)]);
+    let detoxify = client(&server).build().unwrap();
+    let refused = [
+        detoxify.submit("hello", "").await.map(drop),
+        detoxify.submit_large("hello", "").await.map(drop),
+        detoxify
+            .submit_with("hello", "production", with_model(""))
+            .await
+            .map(drop),
+        detoxify.get_result("").await.map(drop),
+        detoxify.wait_for_result("").await.map(drop),
+    ];
+
+    for outcome in refused {
+        let error = outcome.unwrap_err();
+
+        assert!(matches!(error, Error::Api(_)), "{error:?}");
+        assert_eq!(
+            (error.code(), error.status()),
+            (Some("invalid_configuration"), None)
+        );
+    }
+    assert_eq!(server.count(), 0);
+}
+
+#[tokio::test]
+async fn client_mode_makes_no_asynchronous_call_and_says_why() {
+    let server = Server::start(&[(202, ACCEPTED)]);
+    let detoxify = in_app(&server)
+        .publishable_key("dtxp_secret_key")
+        .build()
+        .unwrap();
+    let refused = [
+        detoxify.submit("hello", "production").await.map(drop),
+        detoxify.submit_large("hello", "production").await.map(drop),
+        detoxify.get_result("abc").await.map(drop),
+        detoxify.wait_for_result("abc").await.map(drop),
+    ];
+
+    for outcome in refused {
+        let error = outcome.unwrap_err();
+
+        assert_eq!(error.code(), Some("invalid_configuration"));
+        assert!(error.message().contains("on your server"), "{error}");
+        assert!(!format!("{error} {error:?}").contains("dtxp_secret_key"));
+    }
+    assert_eq!(server.count(), 0);
+}
+
+#[tokio::test]
+async fn waiting_asks_until_the_result_is_no_longer_pending_through_the_clients_sleep() {
+    let server = Server::start(&[(200, PENDING), (200, PENDING), (200, COMPLETED)]);
+    let waits = Arc::new(Mutex::new(Vec::new()));
+    let recorded = waits.clone();
+    let detoxify = client(&server)
+        .sleep(move |wait| {
+            recorded.lock().unwrap().push(wait);
+            async {}
+        })
+        .build()
+        .unwrap();
+    let result = detoxify.wait_for_result("abc").await.unwrap();
+
+    assert_eq!(result.status(), "completed");
+    assert_eq!(
+        *waits.lock().unwrap(),
+        [Duration::from_millis(500), Duration::from_secs(1)]
+    );
+    assert_eq!(server.count(), 3);
+}
+
+#[tokio::test]
+async fn the_wait_stops_when_its_future_is_dropped() {
+    let server = Server::start(&[(200, PENDING)]);
+    // A sleep that never ends: only cancelling ends this wait.
+    let detoxify = client(&server)
+        .sleep(|_| std::future::pending())
+        .build()
+        .unwrap();
+    let waiting = detoxify.wait_for_result("abc");
+
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), waiting)
+            .await
+            .is_err()
+    );
+    // Asked once, and nothing more once dropped.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(server.count(), 1);
+}
+
+#[tokio::test]
+async fn giving_up_on_a_result_says_how_long_was_waited() {
+    let server = Server::start(&[(200, PENDING)]);
+    let detoxify = client(&server).build().unwrap();
+    let error = detoxify
+        .wait_for_result_with("abc", Duration::from_secs(1))
+        .await
+        .unwrap_err();
+
+    assert!(matches!(error, Error::Api(_)), "{error:?}");
+    assert_eq!((error.code(), error.status()), (Some("wait_timeout"), None));
+    assert!(error.message().contains("0.5 seconds"), "{error}");
+    // Asked, waited half a second, asked: the next wait (1 s) would pass the limit.
+    assert_eq!(server.count(), 2);
+    // With no time to wait at all it asks once.
+    let error = detoxify
+        .wait_for_result_with("abc", Duration::ZERO)
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.code(), Some("wait_timeout"));
+    assert_eq!(server.count(), 3);
+}
+
+#[tokio::test]
+async fn an_asynchronous_call_the_plan_lacks_is_a_permission_error() {
+    let server = Server::start(&[(
+        403,
+        r#"{"error":{"code":"plan_required","message":"Subscribe.","help_url":"https://console.example.test/plan/"}}"#,
+    )]);
+    let detoxify = client(&server).build().unwrap();
+    let error = detoxify.submit("hello", "production").await.unwrap_err();
+
+    assert!(matches!(error, Error::PermissionDenied(_)), "{error:?}");
+    assert_eq!(error.code(), Some("plan_required"));
+    assert_eq!(error.help_url(), Some("https://console.example.test/plan/"));
+    assert_eq!(server.count(), 1);
+}
+
+#[cfg(feature = "blocking")]
+#[test]
+fn the_blocking_client_submits_fetches_and_waits_too() {
+    let server = Server::start(&[
+        (200, SCORES),
+        (202, ACCEPTED),
+        (200, PENDING),
+        (200, PENDING),
+        (200, FAILED),
+        (200, PENDING),
+    ]);
+    let waits = Arc::new(Mutex::new(Vec::new()));
+    let recorded = waits.clone();
+    let detoxify = detoxify_sh::blocking::Detoxify::builder()
+        .api_key("dtx_test")
+        .base_url(&server.url)
+        .sleep(move |wait| recorded.lock().unwrap().push(wait))
+        .build()
+        .unwrap();
+
+    // Not from the cache, and with no content type on the GET.
+    detoxify.analyze("hello").unwrap();
+    assert_eq!(detoxify.submit("hello", "production").unwrap(), accepted());
+    assert_eq!(
+        detoxify.submit_large("hello", "").unwrap_err().code(),
+        Some("invalid_configuration")
+    );
+    let result = detoxify.wait_for_result("abc").unwrap();
+
+    assert!(matches!(
+        result,
+        AsyncResult::Failed { error, .. } if error.code == "analysis_timeout"
+    ));
+    assert_eq!(
+        *waits.lock().unwrap(),
+        [Duration::from_millis(500), Duration::from_secs(1)]
+    );
+    assert_eq!(
+        server.header(2, "request-line").as_deref(),
+        Some("GET /v1/results/abc HTTP/1.1")
+    );
+    assert_eq!(server.header(2, "content-type"), None);
+    assert_eq!(
+        server.header(1, "content-type").as_deref(),
+        Some("application/json")
+    );
+    let error = detoxify
+        .wait_for_result_with("abc", Duration::from_millis(400))
+        .unwrap_err();
+
+    assert_eq!((error.code(), error.status()), (Some("wait_timeout"), None));
+    assert!(error.message().contains("after 0 seconds"), "{error}");
+    assert_eq!(server.count(), 6);
 }

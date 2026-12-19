@@ -183,6 +183,94 @@ Each segment is a request of its own: it is charged, retried and cached as one. 
 fails, its error is raised and the rest are not sent. With `split_long_texts: false` a long text
 is sent whole and the API refuses it with an `InvalidRequestError`.
 
+## Asynchronous calls and webhooks
+
+`analyze` waits for the scores. `submit` does not: it hands the text over and returns at once
+with the id its result will have. When the text has been scored, every webhook you gave that
+environment in the console is sent the result. Asynchronous calls need a paid plan and your API
+key (server mode), and cost what the same `analyze` costs, once scored.
+
+```ruby
+submission = detoxify.submit("You are a wonderful person", environment: "production")
+submission.id
+```
+
+`environment` is one of your account's environments; `model:` can be named too. Nothing is read
+from or kept in the cache. `submit` sends the text whole, so one longer than the model takes is
+refused by the API. For those, `submit_large` cuts the text as `analyze` does and returns an
+Array, one submission for each segment, each with its own id and its own delivery. If a segment
+is refused its error is raised and the rest are not sent; the ones already taken stay taken.
+
+### Fetching a result
+
+```ruby
+result = detoxify.get_result(submission.id)
+
+if result.completed?
+  puts result.result.scores.toxicity
+elsif result.failed?
+  puts result.error.code
+end
+# Otherwise it is pending: not scored yet. `result.status` says which, as a String.
+```
+
+A result is kept for three days after your last call for it. After that, or for an id that is
+not yours, `get_result` raises a `DetoxifySh::DetoxifyError` whose `code` is `not_found`.
+Fetching is free.
+
+With no webhook to receive it (a script, a test), wait for it:
+
+```ruby
+result = detoxify.wait_for_result(submission.id, timeout: 30)
+```
+
+It asks at once, then after half a second, doubling to five seconds between asks, and returns
+the result once it is completed or failed. If the waits would pass `timeout` (60 seconds unless
+you say) it raises a `DetoxifySh::DetoxifyError` whose `code` is `wait_timeout`; the result may
+still come.
+
+### Receiving a webhook
+
+Each delivery is signed with the webhook's secret (`whsec_…`, shown once in the console when
+you add the webhook). `DetoxifySh.verify_webhook` checks the signature and the delivery's age,
+and returns what it says. Give it the body exactly as it arrived, before any JSON parsing. In
+Rails:
+
+```ruby
+class DetoxifyWebhooksController < ActionController::API
+  def create
+    event = DetoxifySh.verify_webhook(
+      ENV.fetch("DETOXIFY_WEBHOOK_SECRET"), request.headers, request.raw_post
+    )
+  rescue DetoxifySh::DetoxifyError => e
+    raise unless e.code == "invalid_webhook"
+
+    head :bad_request
+  else
+    # Answer within 10 seconds; do the work afterwards, in a job.
+    DetoxifyEventJob.perform_later(event.id, event.type, event.result_id)
+    head :no_content
+  end
+end
+```
+
+The event has what the job needs beside those: on `analysis.completed`,
+`event.result.scores.toxicity`; on `analysis.failed`, `event.error.code`.
+
+The headers can be a Hash with names in any case, a Rack environment (`request.env`), or
+anything that answers `[]` with a header by its name, as Rails' `request.headers` does. In
+Sinatra or plain Rack the body is `request.body.read`.
+
+`event.id` is the same on every retry of a delivery, so drop one you have already handled.
+`event.result_id` is the id `submit` answered with. It never carries the text. To find the text
+without keeping the ids you were given, compute the id from the text:
+
+```ruby
+id = DetoxifySh.result_id(text) # or DetoxifySh.result_id(text, "unbiased")
+```
+
+`DetoxifySh.result_id` and `DetoxifySh.verify_webhook` need no client and no key.
+
 ## Errors
 
 Everything the client raises is a `DetoxifySh::DetoxifyError` (also `DetoxifySh::Error`), with:
@@ -196,16 +284,16 @@ Everything the client raises is a `DetoxifySh::DetoxifyError` (also `DetoxifySh:
 
 Rescue a subclass to handle one kind of problem:
 
-| Class                     | When                                                                          |
-| ------------------------- | ----------------------------------------------------------------------------- |
-| `InvalidRequestError`     | The text is empty or too long (`invalid_request`, `payload_too_large`).       |
-| `AuthenticationError`     | The key was not accepted, or a publishable key has expired.                   |
-| `PermissionDeniedError`   | A publishable key used where it is not locked to, or a model not in the plan. |
-| `QuotaExceededError`      | The month, the anonymous day or a publishable key's units are used up.        |
-| `AccountSuspendedError`   | Unpaid usage must be paid first. See `help_url`.                              |
-| `RateLimitError`          | Too many requests in a short time.                                            |
-| `ServiceUnavailableError` | The service could not answer right now.                                       |
-| `NetworkError`            | The API could not be reached, or did not answer in time.                      |
+| Class                     | When                                                                                                                                        |
+| ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| `InvalidRequestError`     | The text is empty or too long (`invalid_request`, `payload_too_large`).                                                                     |
+| `AuthenticationError`     | The key was not accepted, or a publishable key has expired.                                                                                 |
+| `PermissionDeniedError`   | A publishable key used where it is not locked to, or a model or an asynchronous call the plan lacks (`model_not_allowed`, `plan_required`). |
+| `QuotaExceededError`      | The month, the anonymous day or a publishable key's units are used up.                                                                      |
+| `AccountSuspendedError`   | Unpaid usage must be paid first. See `help_url`.                                                                                            |
+| `RateLimitError`          | Too many requests in a short time.                                                                                                          |
+| `ServiceUnavailableError` | The service could not answer right now.                                                                                                     |
+| `NetworkError`            | The API could not be reached, or did not answer in time.                                                                                    |
 
 ```ruby
 begin

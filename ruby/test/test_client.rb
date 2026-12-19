@@ -64,7 +64,8 @@ class TestClient < Minitest::Test
   def recording(*outcomes, **options)
     client = DetoxifySh::Client.new(api_key: nil, **options)
     texts = []
-    client.define_singleton_method(:attempt) do |_path, body, _key, _read|
+    client.define_singleton_method(:attempt) do |request, _key, _read|
+      body = request.body
       texts << JSON.parse(body)["text"]
       outcomes[[texts.size - 1, outcomes.size - 1].min]
     end
@@ -94,7 +95,8 @@ class TestClient < Minitest::Test
   def recording_bodies(**options)
     client = DetoxifySh::Client.new(api_key: nil, **options)
     bodies = []
-    client.define_singleton_method(:attempt) do |_path, body, _key, _read|
+    client.define_singleton_method(:attempt) do |request, _key, _read|
+      body = request.body
       bodies << JSON.parse(body)
       bodies.last["model"] == "textdetox" ? ONE_SCORE : RESULT
     end
@@ -217,7 +219,7 @@ class TestClient < Minitest::Test
   # each was sent with.
   def keyed(publishable_key, **options, &answer)
     client = DetoxifySh::Client.new(mode: :client, publishable_key: publishable_key, cache: false, **options)
-    client.define_singleton_method(:attempt) { |_path, _body, key, _read| answer.call(key) }
+    client.define_singleton_method(:attempt) { |_request, key, _read| answer.call(key) }
     client
   end
 
@@ -313,8 +315,8 @@ class TestClient < Minitest::Test
   def test_minting_sends_only_what_is_given_and_is_never_cached
     client = DetoxifySh::Client.new(api_key: "dtx_k")
     sent = []
-    client.define_singleton_method(:attempt) do |path, body, key, read|
-      sent << [path, JSON.parse(body), key]
+    client.define_singleton_method(:attempt) do |request, key, read|
+      sent << [request.path, JSON.parse(request.body), key]
       read.call({ "id" => "pk_1", "publishable_key" => "dtxp_1", "expires_at" => "2030-01-01T00:00:00.000Z" })
     end
 

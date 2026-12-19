@@ -7,7 +7,9 @@ import Foundation
 /// code, a string so that a code newer than this client still arrives (as `.other`);
 /// `unexpected_response` when the answer was not the API's; `invalid_configuration` when the
 /// client was set up in a way it refuses (an API key in client mode, say), which is found
-/// before anything is sent; nil for a network problem. `message` is for people and may change.
+/// before anything is sent; `invalid_webhook` when `DetoxifyClient.verifyWebhook` finds a
+/// delivery is not genuine; `wait_timeout` when `waitForResult` ran out of time; nil for a
+/// network problem. `message` is for people and may change.
 ///
 /// One struct with a `kind`, rather than a type per kind, because that is how Swift code
 /// matches errors: `catch let error as DetoxifyError where error.kind == .quotaExceeded`.
@@ -20,8 +22,9 @@ public struct DetoxifyError: Error, Sendable, CustomStringConvertible {
         case authentication
         /// The key is genuine and may not be used this way (`key_not_allowed`): a publishable
         /// key from an origin or device it is not locked to, or used for anything but analyzing.
-        /// Or the account's plan does not include the model named (`model_not_allowed`); see
-        /// `helpURL`.
+        /// Or the account's plan does not have what was asked for: a model
+        /// (`model_not_allowed`), or an asynchronous call (`plan_required`). `helpURL` says
+        /// where to get it.
         case permissionDenied
         /// The free plan's month (`quota_exceeded`), the day's calls without a key
         /// (`anonymous_quota_exceeded`) or the units a publishable key was given
@@ -37,8 +40,8 @@ public struct DetoxifyError: Error, Sendable, CustomStringConvertible {
         case serviceUnavailable
         /// The API could not be reached, or did not answer in time. Retried automatically first.
         case network
-        /// Anything else: a code this client does not know, `unexpected_response`, or
-        /// `invalid_configuration`.
+        /// Anything else: a code this client does not know, `unexpected_response`,
+        /// `invalid_configuration`, `invalid_webhook` or `wait_timeout`.
         case other
     }
 
@@ -55,8 +58,8 @@ public struct DetoxifyError: Error, Sendable, CustomStringConvertible {
 
     public let kind: Kind
     /// The API's error code; `unexpected_response` if the answer was not the API's;
-    /// `invalid_configuration` if the client was set up in a way it refuses; nil for a network
-    /// problem.
+    /// `invalid_configuration` if the client was set up in a way it refuses; `invalid_webhook`
+    /// and `wait_timeout` from `verifyWebhook` and `waitForResult`; nil for a network problem.
     public let code: String?
     /// The HTTP status, or nil if no response arrived.
     public let status: Int?
@@ -96,7 +99,7 @@ public struct DetoxifyError: Error, Sendable, CustomStringConvertible {
         switch code {
         case "invalid_request", "payload_too_large": .invalidRequest
         case "unauthorized", "publishable_key_expired": .authentication
-        case "key_not_allowed", "model_not_allowed": .permissionDenied
+        case "key_not_allowed", "model_not_allowed", "plan_required": .permissionDenied
         case "quota_exceeded", "anonymous_quota_exceeded", "publishable_key_exhausted":
             .quotaExceeded
         case "account_suspended": .accountSuspended

@@ -2,13 +2,24 @@
 
 from ._client import (
     DEFAULT_BASE_URL,
+    DEFAULT_WAIT_TIMEOUT,
     FROM_ENVIRONMENT,
     AnalyzeResult,
     AsyncDetoxify,
+    AsyncResult,
     Detoxify,
     Mode,
     PublishableKey,
+    ResultError,
     Scores,
+    Submission,
+)
+from ._webhooks import (
+    DEFAULT_WEBHOOK_TOLERANCE,
+    WebhookEvent,
+    WebhookHeaders,
+    result_id,
+    verify_webhook,
 )
 from ._segments import MAX_TEXT_LENGTH, MAX_TEXT_LENGTHS
 from ._lru import DEFAULT_CACHE_MAX_AGE, DEFAULT_CACHE_MAX_SIZE, CacheOptions
@@ -43,6 +54,8 @@ __all__ = [
     "DEFAULT_CACHE_MAX_SIZE",
     "DEFAULT_CACHE_TIMEOUT",
     "DEFAULT_CACHE_TTL_SECONDS",
+    "DEFAULT_WAIT_TIMEOUT",
+    "DEFAULT_WEBHOOK_TOLERANCE",
     "FROM_ENVIRONMENT",
     "MAX_TEXT_LENGTH",
     "MAX_TEXT_LENGTHS",
@@ -50,6 +63,7 @@ __all__ = [
     "AnalyzeResult",
     "AsyncCacheStore",
     "AsyncDetoxify",
+    "AsyncResult",
     "AuthenticationError",
     "CacheErrorHook",
     "CacheOperation",
@@ -65,8 +79,14 @@ __all__ = [
     "PublishableKey",
     "QuotaExceededError",
     "RateLimitError",
+    "ResultError",
     "Scores",
     "ServiceUnavailableError",
+    "Submission",
+    "WebhookEvent",
+    "WebhookHeaders",
     "__version__",
     "cache_key",
+    "result_id",
+    "verify_webhook",
 ]

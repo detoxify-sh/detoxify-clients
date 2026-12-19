@@ -23,7 +23,9 @@ final class ErrorDetail {
 /// [code] is the API's stable error code (a string, so a code newer than this client still
 /// arrives); `unexpected_response` when the answer was not the API's; `invalid_configuration`
 /// when the client was set up in a way it refuses (an API key in client mode, say), which is
-/// found before anything is sent; null for a network problem. [message] is for people and may
+/// found before anything is sent; `invalid_webhook` when `verifyWebhook` finds a delivery is
+/// not genuine; `wait_timeout` when `waitForResult` ran out of time; null for a network
+/// problem. [message] is for people and may
 /// change: branch on [code] or the class, not on it.
 class DetoxifyException implements Exception {
   DetoxifyException(
@@ -84,8 +86,9 @@ class AuthenticationException extends DetoxifyException {
 }
 
 /// The key is genuine and may not be used this way (`key_not_allowed`): a publishable key from
-/// an origin or device it is not locked to, or used for anything but analyzing. Or the plan
-/// does not include the model named (`model_not_allowed`).
+/// an origin or device it is not locked to, or used for anything but analyzing. Or the
+/// account's plan does not have what was asked for: a model (`model_not_allowed`), or an
+/// asynchronous call (`plan_required`). [helpUrl] says where to get it.
 class PermissionDeniedException extends DetoxifyException {
   PermissionDeniedException(super.message,
       {required super.code,
@@ -158,6 +161,7 @@ const Map<String, _Make> _classes = {
   'publishable_key_expired': AuthenticationException.new,
   'key_not_allowed': PermissionDeniedException.new,
   'model_not_allowed': PermissionDeniedException.new,
+  'plan_required': PermissionDeniedException.new,
   'publishable_key_exhausted': QuotaExceededException.new,
   'quota_exceeded': QuotaExceededException.new,
   'anonymous_quota_exceeded': QuotaExceededException.new,
@@ -190,3 +194,25 @@ DetoxifyException exceptionFor(
 /// A mistake in how the client was set up, found before anything is sent.
 DetoxifyException configurationException(String message) =>
     DetoxifyException(message, code: 'invalid_configuration', status: null);
+
+/// A request to a webhook that is not a genuine delivery, and which check said so. The
+/// message never holds the secret or the signature that was expected.
+DetoxifyException invalidWebhookException(String problem) => DetoxifyException(
+      'This is not a genuine webhook delivery: $problem.',
+      code: 'invalid_webhook',
+      status: null,
+    );
+
+/// `waitForResult` out of time, having [waited] this long between its asks.
+DetoxifyException waitTimeoutException(Duration waited) {
+  final seconds = waited.inMicroseconds / Duration.microsecondsPerSecond;
+  // 1, not 1.0: a whole number of seconds reads as one.
+  final shown = seconds == seconds.truncateToDouble()
+      ? seconds.toStringAsFixed(0)
+      : '$seconds';
+  return DetoxifyException(
+    'The result was still pending after $shown seconds of waiting.',
+    code: 'wait_timeout',
+    status: null,
+  );
+}

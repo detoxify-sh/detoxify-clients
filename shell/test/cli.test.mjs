@@ -56,7 +56,13 @@ const http = createServer((request, response) => {
   request.on("data", (chunk) => chunks.push(chunk));
   request.on("end", () => {
     const sent = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
-    const seen = { path: request.url, headers: request.headers, text: sent.text, body: sent };
+    const seen = {
+      path: request.url,
+      method: request.method,
+      headers: request.headers,
+      text: sent.text,
+      body: sent,
+    };
     const index = requests.push(seen) - 1;
     const { status = 200, headers = {}, body = RESULT, delayMs = 0 } = answer?.(seen, index) ?? {};
 
@@ -1244,6 +1250,220 @@ for (const machine of machines) {
 
         assert.equal(cleared.status, 0);
         assert.equal((await inDir("small", "ls")).stdout.trim(), "note.txt");
+      });
+    });
+
+    describe("asynchronous calls", () => {
+      const ID = "a".repeat(64);
+      const taken = (seen) => ({
+        status: 202,
+        body: { id: ID, status: "pending", environment: seen.body.environment },
+      });
+      const pending = { body: { id: ID, status: "pending" } };
+      const completed = { body: { id: ID, status: "completed", result: RESULT } };
+      const failed = {
+        body: { id: ID, status: "failed", error: { code: "analysis_timeout", message: "Slow." } },
+      };
+      const inDir = (dir, command) =>
+        machine.shell(`cd ${quote(`${machine.dir}/${dir}`)} && ${command}`);
+
+      test("--environment hands the text over and prints where its result will be", async () => {
+        answer = taken;
+        const ran = await run(["-e", "production", "hello"], { env: { DETOXIFY_API_KEY: KEY } });
+
+        assert.equal(ran.status, 0, ran.stderr);
+        assert.deepEqual(JSON.parse(ran.stdout), {
+          id: ID,
+          status: "pending",
+          environment: "production",
+        });
+        assert.deepEqual(requests[0].body, { text: "hello", environment: "production" });
+        assert.equal(requests[0].headers.authorization, `Bearer ${KEY}`);
+
+        const table = await run(["--environment=development", "--table", "hello"]);
+
+        assert.match(table.stdout, /^id +a{64}$/m);
+        assert.match(table.stdout, /^environment +development$/m);
+      });
+
+      test("a submission is never answered from the cache, and never kept in it", async () => {
+        const env = { DETOXIFY_CACHE_DIR: "async-cache" };
+
+        await run(["hello"], { env });
+        answer = taken;
+        await run(["--environment", "production", "hello"], { env });
+        await run(["--environment", "production", "hello"], { env });
+        answer = undefined;
+        await run(["another"], { env });
+        assert.deepEqual(
+          requests.map((request) => [request.text, request.body.environment]),
+          [
+            ["hello", undefined],
+            ["hello", "production"],
+            ["hello", "production"],
+            ["another", undefined],
+          ],
+        );
+        // One entry for each text scored, and none for the text only handed over.
+        assert.equal(Number((await inDir("async-cache", "ls | wc -l")).stdout), 2);
+      });
+
+      test("a long text is sent whole unless --split is given, whatever the variable says", async () => {
+        const long = "This is a sentence. ".repeat(1250);
+
+        answer = taken;
+        const whole = await run(["--environment", "production"], {
+          env: { DETOXIFY_SPLIT: "1" },
+          stdin: long,
+        });
+
+        assert.equal(whole.status, 0, whole.stderr);
+        assert.equal(requests.length, 1);
+        assert.equal(requests[0].text, long);
+        assert.equal(JSON.parse(whole.stdout).id, ID);
+
+        const parts = await run(["--environment", "production", "--split"], { stdin: long });
+
+        assert.equal(requests.length, 4);
+        assert.equal(JSON.parse(parts.stdout).length, 3);
+        assert.equal(
+          requests
+            .slice(1)
+            .map((request) => request.text)
+            .join(""),
+          long,
+        );
+      });
+
+      test("--result asks for a result with a GET, and prints it whatever its state", async () => {
+        for (const [state, expected] of [
+          [pending, { id: ID, status: "pending" }],
+          [completed, { id: ID, status: "completed", result: RESULT }],
+          [failed, failed.body],
+        ]) {
+          answer = () => state;
+          const ran = await run(["--result", ID], { env: { DETOXIFY_API_KEY: KEY } });
+
+          assert.equal(ran.status, 0, ran.stderr);
+          assert.deepEqual(JSON.parse(ran.stdout), expected);
+        }
+        assert.deepEqual(
+          requests.map((request) => [
+            request.method,
+            request.path,
+            request.headers["content-type"],
+          ]),
+          Array.from({ length: 3 }, () => ["GET", `/v1/results/${ID}`, undefined]),
+        );
+      });
+
+      test("--threshold counts against a completed result's scores, and nothing else", async () => {
+        answer = () => completed;
+        assert.equal((await run(["--result", ID, "-t", "0.9"])).status, 1);
+        assert.equal((await run(["--result", ID, "-t", "0.95"])).status, 0);
+        answer = () => pending;
+        assert.equal((await run(["--result", ID, "-t", "0"])).status, 0);
+        answer = () => failed;
+        assert.equal((await run(["--result", ID, "-t", "0"])).status, 0);
+      });
+
+      test("a result prints as a table too", async () => {
+        answer = () => completed;
+        const ran = await run(["--result", ID, "--table"]);
+
+        assert.match(ran.stdout, /^status +completed$/m);
+        assert.match(ran.stdout, /^toxicity +0\.91$/m);
+
+        answer = () => failed;
+        assert.match(
+          (await run(["--result", ID, "--table"])).stdout,
+          /^error +analysis_timeout: Slow\.$/m,
+        );
+      });
+
+      test("--wait asks until the result is there, for as long as it is told", async () => {
+        answer = (_, index) => (index < 2 ? pending : completed);
+        const ran = await run(["--result", ID, "--wait"]);
+
+        assert.equal(ran.status, 0, ran.stderr);
+        assert.equal(JSON.parse(ran.stdout).status, "completed");
+        assert.deepEqual(ran.waits, [0.5, 1]);
+
+        requests.length = 0;
+        answer = () => pending;
+        const gaveUp = await run(["--result", ID, "--wait=1"]);
+        const { error } = JSON.parse(gaveUp.stderr);
+
+        assert.equal(gaveUp.status, 10);
+        assert.equal(error.code, "wait_timeout");
+        assert.equal(error.status, null);
+        assert.match(error.message, /after 0\.5 seconds/);
+        assert.equal(requests.length, 2);
+      });
+
+      test("--environment with --wait hands the text over and prints its result", async () => {
+        answer = (seen, index) =>
+          seen.method === "POST" ? taken(seen) : index < 2 ? pending : completed;
+        const ran = await run(["--environment", "production", "--wait", "hello"]);
+
+        assert.equal(ran.status, 0, ran.stderr);
+        assert.deepEqual(JSON.parse(ran.stdout), completed.body);
+        assert.deepEqual(
+          requests.map((request) => `${request.method} ${request.path}`),
+          ["POST /v1/analyze", `GET /v1/results/${ID}`, `GET /v1/results/${ID}`],
+        );
+        assert.deepEqual(ran.waits, [0.5]);
+      });
+
+      test("is refused when the options do not go together, before anything is sent", async () => {
+        for (const [args, said] of [
+          [["--environment", "", "x"], "--environment"],
+          [["--environment", "production", "--segments", "x"], "--split"],
+          [["--environment", "production", "--result", ID], "do not go together"],
+          [["--result", ID, "some text"], "no text"],
+          [["--result", ""], "--result"],
+          [["--wait", "hello"], "--wait"],
+          [["--result", ID, "--wait=soon"], "--wait"],
+          [["--environment", "production", "--split", "--wait", "x"], "--wait"],
+          [["--webhook-id", "dlv_1", "x"], "--verify-webhook"],
+          [["--verify-webhook", "--tolerance", "soon"], "--tolerance"],
+          [["--verify-webhook", "the body"], "standard input"],
+          [["--result-id", "--result", ID], "do not go together"],
+        ]) {
+          const ran = await run(args, { stdin: "" });
+
+          assert.equal(ran.status, 2, `${args.join(" ")}: ${ran.stderr}`);
+          assert.ok(ran.stderr.includes(said), `${args.join(" ")}: ${ran.stderr}`);
+        }
+        assert.equal(requests.length, 0);
+      });
+
+      test("client mode sends none of it", async () => {
+        for (const args of [
+          ["--environment", "production", "hello"],
+          ["--result", ID],
+          ["--result", ID, "--wait"],
+        ]) {
+          const ran = await run([...args, "--publishable-key", PUBLISHABLE]);
+
+          assert.equal(ran.status, 10);
+          assert.equal(JSON.parse(ran.stderr).error.code, "invalid_configuration");
+        }
+        assert.equal(requests.length, 0);
+      });
+
+      test("the help says how", async () => {
+        const { stdout } = await run(["--help"]);
+
+        for (const option of [
+          "--environment",
+          "--result",
+          "--wait",
+          "--result-id",
+          "--verify-webhook",
+        ]) {
+          assert.ok(stdout.includes(option), option);
+        }
       });
     });
   });

@@ -30,6 +30,9 @@ use DetoxifySh\Exception\ServiceUnavailableException;
  * `CacheStore` as `cache` (Redis, a database table), results are kept there instead, and shared
  * by every process that uses it.
  *
+ * `submit()` hands a text over to be scored later, for your webhooks to be told of or for
+ * `getResult()` and `waitForResult()` to fetch; `Webhooks` checks a delivery.
+ *
  * An API key must never reach a browser or an app. Mint a short-lived publishable key for one
  * with `createPublishableKey()`, and send it that. A PHP program that itself runs on someone
  * else's device takes such a key as `publishableKey`, which puts the client in client mode.
@@ -37,7 +40,7 @@ use DetoxifySh\Exception\ServiceUnavailableException;
 final class Client
 {
     /** This library's version, sent in its User-Agent: the one in the repository's VERSION. */
-    public const VERSION = '2.0.2';
+    public const VERSION = '2.1.0';
 
     public const DEFAULT_BASE_URL = 'https://api.detoxify.sh';
 
@@ -93,6 +96,7 @@ final class Client
         'publishable_key_expired' => AuthenticationException::class,
         'key_not_allowed' => PermissionDeniedException::class,
         'model_not_allowed' => PermissionDeniedException::class,
+        'plan_required' => PermissionDeniedException::class,
         'publishable_key_exhausted' => QuotaExceededException::class,
         'quota_exceeded' => QuotaExceededException::class,
         'anonymous_quota_exceeded' => QuotaExceededException::class,
@@ -117,6 +121,13 @@ final class Client
 
     /** The longest wait a Retry-After can ask for; a longer one is waited this long. */
     private const MAX_RETRY_AFTER_SECONDS = 60;
+
+    /** How long `waitForResult()` waits for a result unless told otherwise, in seconds. */
+    public const DEFAULT_WAIT_TIMEOUT = 60.0;
+
+    /** The waits between `waitForResult()`'s asks: half a second, doubling, never over five. */
+    private const FIRST_WAIT_SECONDS = 0.5;
+    private const LONGEST_WAIT_SECONDS = 5.0;
 
     public readonly string $baseUrl;
     /** `'server'` or `'client'`: as given, else worked out from the keys given. */
@@ -290,7 +301,163 @@ final class Client
             throw new \InvalidArgumentException('createPublishableKey() takes text encoded as UTF-8.', 0, $e);
         }
 
-        return $this->call('/v1/publishable-keys', $json, self::readPublishableKey(...));
+        return $this->call('POST', '/v1/publishable-keys', $json, 200, self::readPublishableKey(...));
+    }
+
+    /**
+     * Server mode. Hands a text over to be scored later, and returns at once with the id its
+     * result will have. When it is scored, the webhooks of `$environment` are each sent the
+     * result (check a delivery with `Webhooks::verifyWebhook()`); `getResult()` and
+     * `waitForResult()` fetch it by the id. Needs a paid plan. Costs what `analyze()` costs,
+     * once it is scored.
+     *
+     * The text is sent whole: one longer than the model takes is refused by the API
+     * (`InvalidRequestException`). Use `submitLarge()` for those. Nothing is read from or kept
+     * in the cache.
+     *
+     * @param string $environment One of your account's environments (`production`, say): the
+     *     webhooks you gave that environment in the console are the ones sent the result.
+     * @param string|null $model The model to score this text with, in place of the client's.
+     * @throws DetoxifyException or one of its subclasses
+     * @throws \InvalidArgumentException if no environment is named, or the text is not valid UTF-8
+     */
+    public function submit(string $text, string $environment, ?string $model = null): Submission
+    {
+        return $this->submitOne($text, $environment, $this->submitting($text, $environment, $model));
+    }
+
+    /**
+     * `submit()` for a text of any length: a text longer than the model takes is sent in
+     * segments, cut as `analyze()` cuts it, and each segment is a submission of its own, with
+     * its own id and its own delivery. One submission per segment, in order; always a list.
+     *
+     * Segments are sent one after another. The first error is thrown and nothing more is sent,
+     * but the segments already taken stay taken: they are scored, charged and delivered.
+     *
+     * @param string $environment One of your account's environments, as for `submit()`.
+     * @param string|null $model The model to score this text with, in place of the client's.
+     * @return non-empty-list<Submission>
+     * @throws DetoxifyException or one of its subclasses
+     * @throws \InvalidArgumentException if no environment is named, or the text is not valid UTF-8
+     */
+    public function submitLarge(string $text, string $environment, ?string $model = null): array
+    {
+        $model = $this->submitting($text, $environment, $model);
+        $submissions = [];
+        // Whatever splitLongTexts says: that option is analyze's.
+        foreach (Segments::of($text, self::maxTextLengthOf($model)) as $segment) {
+            $submissions[] = $this->submitOne($segment, $environment, $model);
+        }
+        // Segments::of() never returns an empty list; this says so to static analysis.
+        assert($submissions !== []);
+
+        return $submissions;
+    }
+
+    /**
+     * Server mode. The result of an asynchronous call, by the id `submit()` answered with:
+     * `pending`, `completed` with the scores, or `failed` with why. A failed result is
+     * returned, not thrown. An id that is not yours, or is no longer kept (three days after
+     * your last call for it), throws a `DetoxifyException` with `$errorCode` `not_found`. Free.
+     *
+     * @throws DetoxifyException or one of its subclasses
+     * @throws \InvalidArgumentException if the id is empty
+     */
+    public function getResult(string $id): AsyncResult
+    {
+        $this->serverOnly('fetch a result');
+        if ($id === '') {
+            throw new \InvalidArgumentException("getResult() takes the result's id.");
+        }
+
+        return $this->call('GET', '/v1/results/' . self::pathSegment($id), null, 200, self::readAsyncResult(...));
+    }
+
+    /**
+     * Server mode. Asks for a result until it is no longer pending, and returns it: `completed`
+     * or `failed`. It asks at once, then after half a second, then after twice as long each
+     * time up to five seconds. If the waits would add up to more than `$timeout`, it throws a
+     * `DetoxifyException` with `$errorCode` `wait_timeout`: the result may still come, so ask
+     * again later or rely on your webhook.
+     *
+     * @param float|null $timeout How long the waits between asks may add up to, in seconds.
+     *     Default 60 (`DEFAULT_WAIT_TIMEOUT`).
+     * @throws DetoxifyException or one of its subclasses
+     * @throws \InvalidArgumentException if the id is empty
+     */
+    public function waitForResult(string $id, ?float $timeout = null): AsyncResult
+    {
+        $limit = $timeout ?? self::DEFAULT_WAIT_TIMEOUT;
+        $waited = 0.0;
+        for ($wait = self::FIRST_WAIT_SECONDS; ; $wait = min($wait * 2, self::LONGEST_WAIT_SECONDS)) {
+            $result = $this->getResult($id);
+            if ($result->status !== AsyncResult::PENDING) {
+                return $result;
+            }
+            if ($waited + $wait > $limit) {
+                throw new DetoxifyException(
+                    "The result was still pending after {$waited} seconds of waiting.",
+                    'wait_timeout',
+                    null,
+                );
+            }
+            ($this->sleep)($wait);
+            $waited += $wait;
+        }
+    }
+
+    /**
+     * What `submit()` and `submitLarge()` check before sending anything.
+     *
+     * @return string|null The model in force.
+     */
+    private function submitting(string $text, string $environment, ?string $model): ?string
+    {
+        $this->serverOnly('make an asynchronous call');
+        if ($environment === '') {
+            throw new \InvalidArgumentException(
+                "submit() takes the environment whose webhooks get the result, such as 'production'.",
+            );
+        }
+        // Checked for the whole text first: cutting assumes UTF-8, and no segment should be
+        // taken, and charged, of a text that is then refused.
+        if (preg_match('//u', $text) !== 1) {
+            throw new \InvalidArgumentException('submit() takes text encoded as UTF-8.');
+        }
+
+        return self::checkedModel($model) ?? $this->model;
+    }
+
+    private function submitOne(string $text, string $environment, ?string $model): Submission
+    {
+        $fields = $model === null
+            ? ['text' => $text, 'environment' => $environment]
+            : ['text' => $text, 'model' => $model, 'environment' => $environment];
+        try {
+            $body = json_encode($fields, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
+        } catch (\JsonException $e) {
+            throw new \InvalidArgumentException(
+                'submit() takes text, an environment and a model encoded as UTF-8.',
+                0,
+                $e,
+            );
+        }
+
+        // Taken, to be answered later (a 202). Scores at once (a 200) are not what was asked for.
+        return $this->call('POST', '/v1/analyze', $body, 202, self::readSubmission(...));
+    }
+
+    /**
+     * Asynchronous calls and their results are a server's: the API refuses a publishable key
+     * for them, so a client in client mode says so before sending anything.
+     */
+    private function serverOnly(string $what): void
+    {
+        if ($this->mode !== self::MODE_SERVER) {
+            throw self::configuration(
+                "A client in client mode cannot {$what}: do it on your server, with your API key.",
+            );
+        }
     }
 
     /**
@@ -379,7 +546,7 @@ final class Client
             return $cached;
         }
 
-        $result = $this->call('/v1/analyze', $body, self::readResult(...));
+        $result = $this->call('POST', '/v1/analyze', $body, 200, self::readResult(...));
         if ($store !== null) {
             $this->storeCall('set', static function () use ($store, $key, $result): null {
                 $store->set($key, self::encodeResult($result), self::CACHE_TTL_SECONDS);
@@ -476,15 +643,18 @@ final class Client
      * One call to the API: its attempts, the waits between them, and one change of key.
      *
      * @template T of object
-     * @param \Closure(mixed): (T|null) $read What a 200's body holds, or null if it is not that.
+     * @param 'GET'|'POST' $method
+     * @param string|null $body What is sent as JSON; null sends no body, and no content type.
+     * @param int $ok The one status that is this call's answer.
+     * @param \Closure(mixed): (T|null) $read What the answer's body holds, or null if it is not that.
      * @return T
      */
-    private function call(string $path, string $body, \Closure $read): object
+    private function call(string $method, string $path, ?string $body, int $ok, \Closure $read): object
     {
         $refreshed = false;
         for ($retry = 0; ;) {
             $credential = $this->credential();
-            $outcome = $this->attempt($path, $body, $read, $credential);
+            $outcome = $this->attempt($method, $path, $body, $ok, $read, $credential);
             if (!is_array($outcome)) {
                 return $outcome;
             }
@@ -530,12 +700,15 @@ final class Client
 
     /**
      * @template T of object
+     * @param 'GET'|'POST' $method
      * @param \Closure(mixed): (T|null) $read
      * @return T|array{DetoxifyException, bool} The result, or the error and whether to retry it.
      */
     private function attempt(
+        string $method,
         string $path,
-        string $body,
+        ?string $body,
+        int $ok,
         \Closure $read,
         // Kept out of stack traces: an error made below records this call's arguments.
         #[\SensitiveParameter]
@@ -545,15 +718,19 @@ final class Client
         $curl = curl_init($this->baseUrl . $path);
         $headers = [
             'Accept: application/json',
-            'Content-Type: application/json',
             'User-Agent: detoxify-sh-php/' . self::VERSION . ' (php/' . PHP_VERSION . ')',
         ];
+        if ($body !== null) {
+            $headers[] = 'Content-Type: application/json';
+        }
         if ($credential !== null) {
             $headers[] = 'Authorization: Bearer ' . $credential;
         }
-        curl_setopt_array($curl, [
-            CURLOPT_POST => true,
-            CURLOPT_POSTFIELDS => $body,
+        curl_setopt_array($curl, ($method === 'GET' || $body === null
+            // Nothing is sent with a GET: no body, and so no content type.
+            ? [CURLOPT_HTTPGET => true]
+            : [CURLOPT_POST => true, CURLOPT_POSTFIELDS => $body]
+        ) + [
             CURLOPT_HTTPHEADER => $headers,
             CURLOPT_RETURNTRANSFER => true,
             CURLOPT_TIMEOUT_MS => (int) round($this->timeout * 1000),
@@ -580,7 +757,7 @@ final class Client
             ), true];
         }
 
-        return self::interpret($status, $retryAfterHeader, $content, $read);
+        return self::interpret($status, $ok, $retryAfterHeader, $content, $read);
     }
 
     private function delay(DetoxifyException $error, int $retry): float
@@ -599,12 +776,19 @@ final class Client
      * @param \Closure(mixed): (T|null) $read
      * @return T|array{DetoxifyException, bool}
      */
-    private static function interpret(int $status, ?string $retryAfterHeader, string $content, \Closure $read): object|array
-    {
+    private static function interpret(
+        int $status,
+        int $ok,
+        ?string $retryAfterHeader,
+        string $content,
+        \Closure $read,
+    ): object|array {
         $retryAfter = self::parseRetryAfter($retryAfterHeader);
         $data = json_decode($content, true);
 
-        if ($status === 200) {
+        // The one status that is this call's answer. Any other 2xx is not: scores in answer to
+        // submit(), or a 202 in answer to analyze(), falls through to "unexpected" below.
+        if ($status === $ok) {
             $result = $read($data);
             return $result ?? [self::unexpected($status, $retryAfter), false];
         }
@@ -644,8 +828,10 @@ final class Client
     /**
      * The API's answer to analyze, checked; null when it is not one. It must have `toxicity`,
      * whatever the model, and has whichever of the other scores it sent as numbers.
+     *
+     * @internal Public only for `Webhooks`, which reads a delivery's result by the same rule.
      */
-    private static function readResult(mixed $data): ?AnalyzeResult
+    public static function readResult(mixed $data): ?AnalyzeResult
     {
         if (!is_array($data) || !is_string($data['model'] ?? null) || !is_array($data['scores'] ?? null)) {
             return null;
@@ -701,6 +887,63 @@ final class Client
             is_int($maxUnits) ? $maxUnits : null,
             is_string($label) ? $label : null,
         );
+    }
+
+    /**
+     * An id as one segment of a path, whatever it holds: every byte but letters, digits and
+     * `-._~` percent-encoded, so no id can name another path.
+     */
+    private static function pathSegment(string $id): string
+    {
+        return rawurlencode($id);
+    }
+
+    private static function readSubmission(mixed $data): ?Submission
+    {
+        if (
+            !is_array($data)
+            || !is_string($data['id'] ?? null)
+            || !is_string($data['status'] ?? null)
+            || !is_string($data['environment'] ?? null)
+        ) {
+            return null;
+        }
+
+        return new Submission($data['id'], $data['status'], $data['environment']);
+    }
+
+    private static function readAsyncResult(mixed $data): ?AsyncResult
+    {
+        if (!is_array($data) || !is_string($data['id'] ?? null)) {
+            return null;
+        }
+        $status = $data['status'] ?? null;
+        if ($status === AsyncResult::PENDING) {
+            return new AsyncResult($data['id'], $status);
+        }
+        if ($status === AsyncResult::COMPLETED) {
+            $result = self::readResult($data['result'] ?? null);
+
+            return $result !== null ? new AsyncResult($data['id'], $status, $result) : null;
+        }
+        $error = $status === AsyncResult::FAILED ? self::readResultError($data['error'] ?? null) : null;
+
+        return $error !== null ? new AsyncResult($data['id'], AsyncResult::FAILED, null, $error) : null;
+    }
+
+    /**
+     * Why a call could not be scored, as a result or a webhook's delivery says it; null when
+     * it does not say, with a code and a message.
+     *
+     * @internal Public only for `Webhooks`.
+     */
+    public static function readResultError(mixed $data): ?ResultError
+    {
+        if (!is_array($data) || !is_string($data['code'] ?? null) || !is_string($data['message'] ?? null)) {
+            return null;
+        }
+
+        return new ResultError($data['code'], $data['message']);
     }
 
     /** A model's name as given, or null for none; an empty one is a mistake in the setup. */

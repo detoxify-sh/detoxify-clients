@@ -9,7 +9,7 @@
 
 set -u
 
-VERSION="2.0.2"
+VERSION="2.1.0"
 PROGRAM="detoxify.sh"
 
 DEFAULT_BASE_URL="https://api.detoxify.sh"
@@ -35,6 +35,10 @@ Usage:
   $PROGRAM [options] -f comment.txt
   some-command | $PROGRAM [options]
   $PROGRAM [options] --create-publishable-key [--expires-in SECS] ...
+  $PROGRAM [options] --environment NAME "some text"
+  $PROGRAM [options] --result ID [--wait]
+  $PROGRAM --verify-webhook --webhook-id ID --webhook-timestamp SECS \
+           --webhook-signature SIGNATURE < body
 
 Prints the scores as JSON:
   {"model":"original","scores":{"toxicity":0.0007,"severe_toxicity":0.0001,...}}
@@ -90,6 +94,33 @@ Minting a publishable key (server mode, with your API key):
       --max-units N           The most it may use.
       --label TEXT            Shown beside its usage. No personal data.
 
+Asynchronous calls (server mode, with your API key, on a paid plan):
+  -e, --environment NAME
+                        Do not wait for the scores: hand the text over and
+                        print the id its result will have, as
+                        {"id":"...","status":"pending","environment":"NAME"}.
+                        The webhooks you gave that environment are sent the
+                        result. The text is sent whole; with --split a long
+                        one is sent in parts and a list is printed, one
+                        submission for each part.
+      --result ID       Print the result with that id: its status is pending,
+                        completed (with the scores) or failed (with why).
+      --wait[=SECS]     With --result, or with --environment: ask until the
+                        result is no longer pending, for up to SECS seconds
+                        of waiting (60), and print it.
+      --result-id       Print the id the text's result has, as {"id":"..."},
+                        without calling the API.
+
+Checking a webhook delivery (needs no key; the body on standard input, or -f):
+      --verify-webhook  Check that a delivery is genuine and print what it
+                        says. The secret is read from DETOXIFY_WEBHOOK_SECRET
+                        or from --webhook-secret-file, never from an option.
+      --webhook-id ID                 The delivery's webhook-id header.
+      --webhook-timestamp SECS        Its webhook-timestamp header.
+      --webhook-signature SIGNATURE   Its webhook-signature header.
+      --webhook-secret-file FILE      A file holding the webhook's secret.
+      --tolerance SECS                How old a delivery may be (300).
+
 Examples:
   export DETOXIFY_API_KEY=dtx_...
   $PROGRAM "You are a wonderful person"
@@ -97,6 +128,8 @@ Examples:
   if ! $PROGRAM -q -t 0.8 "\$comment"; then echo "Hold it for review"; fi
   $PROGRAM --create-publishable-key --expires-in 600 --max-units 200
   $PROGRAM --publishable-key-command "curl -fsS https://app.example.com/detoxify-key" "\$comment"
+  $PROGRAM --environment production "\$comment"
+  $PROGRAM --result "\$id" --wait
 
 Exit status:
   0 scored    1 at or above --threshold    2 used wrongly
@@ -104,6 +137,8 @@ Exit status:
   13 quota exceeded      14 account suspended  15 rate limit
   16 service unavailable 17 network            18 permission denied
   19 the publishable key command failed
+A result that is pending or failed is printed with status 0: it is the answer.
+A delivery that is not genuine is status 10, with the code invalid_webhook.
 EOF
 }
 
@@ -122,7 +157,7 @@ kind_of_code() {
   case $1 in
     invalid_request | payload_too_large) e_kind=InvalidRequest e_exit=11 ;;
     unauthorized | publishable_key_expired) e_kind=Authentication e_exit=12 ;;
-    key_not_allowed | model_not_allowed) e_kind=PermissionDenied e_exit=18 ;;
+    key_not_allowed | model_not_allowed | plan_required) e_kind=PermissionDenied e_exit=18 ;;
     quota_exceeded | anonymous_quota_exceeded | publishable_key_exhausted)
       e_kind=QuotaExceeded e_exit=13
       ;;
@@ -173,6 +208,17 @@ refuse() {
   fail
 }
 
+# problem CODE MESSAGE: something this script found by itself, with no answer from the API
+# behind it: a delivery that is not genuine (invalid_webhook), a wait that ran out
+# (wait_timeout). Reported as the other clients report them: the plain kind, the code, and
+# no status. The message holds no quote or backslash, and never a secret.
+problem() {
+  no_error
+  e_kind=Detoxify e_exit=10 e_code=$1 e_code_json="\"$1\""
+  e_message=$2 e_message_json="\"$2\""
+  fail
+}
+
 # --- options ---------------------------------------------------------------------------
 
 text=""
@@ -182,6 +228,9 @@ quiet=""
 segments=""
 clear_cache=""
 create_key=""
+# What is asked for in place of a text's scores, when something is.
+result_id_only=""
+verify=""
 # The origins a new publishable key is locked to, one on each line.
 origins=""
 have_origins=""
@@ -238,6 +287,24 @@ while [ $# -gt 0 ]; do
     --max-units) need "$1" $# && o_max_units=$2 && shift ;;
     --device-key) need "$1" $# && o_device_key=$2 && shift ;;
     --label) need "$1" $# && o_label=$2 && shift ;;
+    -e | --environment) need "$1" $# && o_environment=$2 && shift ;;
+    --result) need "$1" $# && o_result=$2 && shift ;;
+    --wait)
+      # Its value is optional, so it is only ever given with "=": --wait=30.
+      if [ -n "$inline" ]; then
+        o_wait=$2
+        shift
+      else
+        o_wait=""
+      fi
+      ;;
+    --result-id) flag "$1" "$inline" && result_id_only=1 ;;
+    --verify-webhook) flag "$1" "$inline" && verify=1 ;;
+    --webhook-id) need "$1" $# && o_webhook_id=$2 && shift ;;
+    --webhook-timestamp) need "$1" $# && o_webhook_timestamp=$2 && shift ;;
+    --webhook-signature) need "$1" $# && o_webhook_signature=$2 && shift ;;
+    --webhook-secret-file) need "$1" $# && o_secret_file=$2 && shift ;;
+    --tolerance) need "$1" $# && o_tolerance=$2 && shift ;;
     --allowed-origin)
       need "$1" $#
       case $2 in
@@ -494,7 +561,62 @@ else
     refuse "Minting a publishable key needs your API key."
 fi
 
-command -v curl >/dev/null 2>&1 || misuse "curl is needed and was not found"
+# --- asynchronous calls, results and webhooks: what was asked for --------------------------
+
+# One thing at a time: scores (the default), a new key, a submission, a result, an id, or a
+# delivery checked.
+asked=0
+for given in "$create_key" "${o_environment+set}" "${o_result+set}" "$result_id_only" "$verify"; do
+  [ -z "$given" ] || asked=$((asked + 1))
+done
+[ "$asked" -le 1 ] ||
+  misuse "--create-publishable-key, --environment, --result, --result-id and --verify-webhook do not go together"
+
+if [ -n "${o_environment+set}" ]; then
+  case $o_environment in
+    '') misuse "--environment needs the name of one of your environments" ;;
+    *"
+"* | *"$(printf '\r')"*) misuse "--environment: a name cannot contain a line break" ;;
+  esac
+  [ -z "$segments" ] || misuse "--segments is for scores: with --environment use --split"
+fi
+if [ -n "${o_result+set}" ]; then
+  [ -n "$o_result" ] || misuse "--result needs the id of a result"
+  [ -z "$have_text" ] && [ -z "$from_file" ] || misuse "--result takes an id, and no text"
+fi
+# A long text is sent in parts only when asked: one submission is one id and one delivery.
+large=""
+[ "${o_split-}" != 1 ] || large=1
+wait_limit=60
+if [ -n "${o_wait+set}" ]; then
+  [ -n "${o_environment+set}${o_result+set}" ] || misuse "--wait goes with --result or --environment"
+  [ -z "${o_environment+set}" ] || [ -z "$large" ] ||
+    misuse "--wait waits for one result: leave --split out, or wait for each id with --result"
+  if [ -n "$o_wait" ]; then
+    picked=$o_wait source=--wait
+    decimal
+    wait_limit=$o_wait
+  fi
+fi
+if [ -n "$verify" ]; then
+  [ -z "$have_text" ] || misuse "--verify-webhook reads the body from standard input or --file"
+elif [ -n "${o_webhook_id+set}${o_webhook_timestamp+set}${o_webhook_signature+set}${o_secret_file+set}${o_tolerance+set}" ]; then
+  misuse "--webhook-id, --webhook-timestamp, --webhook-signature, --webhook-secret-file and --tolerance go with --verify-webhook"
+fi
+tolerance=300
+if [ -n "${o_tolerance+set}" ]; then
+  picked=$o_tolerance source=--tolerance
+  whole_number
+  tolerance=$o_tolerance
+fi
+
+# The API refuses a publishable key for these, so nothing is sent to find that out.
+if [ "$mode" = client ] && [ -n "${o_environment+set}${o_result+set}" ]; then
+  refuse "Client mode cannot make an asynchronous call or fetch a result: do it on your server, with your API key."
+fi
+
+[ -n "$result_id_only$verify" ] ||
+  command -v curl >/dev/null 2>&1 || misuse "curl is needed and was not found"
 
 # --- a private place to work ---------------------------------------------------------------
 
@@ -512,7 +634,7 @@ trap 'exit 143' TERM
 # --- the text ------------------------------------------------------------------------------
 
 # A NUL cannot travel through the shell or JSON-encode usefully, so it is dropped.
-if [ -n "$create_key" ]; then
+if [ -n "$create_key" ] || [ -n "${o_result+set}" ]; then
   : >"$work/text"
 elif [ -n "$from_file" ]; then
   [ -z "$have_text" ] || misuse "give the text as arguments or with --file, not both"
@@ -608,7 +730,8 @@ NR > 1 { emit(previous); print "\\n" }
 END { emit(substr(previous, 1, length(previous) - 1)); print "\"" }'
 
 # Reads a response body (JSON) given its HTTP status, and prints what it holds as
-# name=value lines: a result (with mint set, a new publishable key), the API error, or
+# name=value lines: a result (with mint set, a new publishable key; with want set, what
+# that names: a submission, an asynchronous result, or a webhook event), the API error, or
 # "unexpected" for anything else. Values that go back out as JSON are kept as the JSON they
 # arrived as (the _json names); the plain ones are decoded for people.
 AWK_READ='
@@ -740,6 +863,21 @@ function unexpected() {
   print "kind=unexpected"
   print "message=The API answered with an unexpected response (HTTP " status ")."
 }
+# Reads the result at a path ({model, scores}) by the rule every result is read by:
+# toxicity must be a number, and the answer has whichever of the rest it sent as numbers.
+# Sets scores_line (one it has not is "-") and scores_json; returns 0 when it is no result.
+function read_scores(at,   i, has) {
+  if (kind_of[at ".model"] != "string" || kind_of[at ".scores"] != "object") return 0
+  scores_line = ""; scores_json = ""
+  for (i = 1; i <= count; i++) {
+    has = (kind_of[at ".scores." name[i]] == "number")
+    if (!has && i == 1) return 0
+    scores_line = scores_line (i > 1 ? " " : "") (has ? value_of[at ".scores." name[i]] : "-")
+    if (has) scores_json = scores_json (scores_json == "" ? "" : ",") "\"" name[i] "\":" value_of[at ".scores." name[i]]
+  }
+  return 1
+}
+function is_string(path) { return kind_of[path] == "string" }
 { s = s (NR > 1 ? "\n" : "") $0 }
 END {
   n = length(s); pos = 1; bad = 0
@@ -749,6 +887,75 @@ END {
 
   names = "toxicity severe_toxicity obscene threat insult identity_attack sexual_explicit"
   count = split(names, name, " ")
+
+  # A webhook delivery, already found genuine: no status, only what its body says.
+  if (want == "event") {
+    if (bad || !is_string(".id") || !is_string(".type") || !is_string(".created") \
+      || !is_string(".environment") || !is_string(".result_id")) { print "kind=unexpected"; exit }
+    json = "{\"id\":" value_of[".id"] ",\"type\":" value_of[".type"] ",\"created\":" \
+      value_of[".created"] ",\"environment\":" value_of[".environment"] ",\"result_id\":" \
+      value_of[".result_id"]
+    printf "row=%-16s %s\n", "id", plain(value_of[".id"])
+    printf "row=%-16s %s\n", "type", plain(value_of[".type"])
+    printf "row=%-16s %s\n", "created", plain(value_of[".created"])
+    printf "row=%-16s %s\n", "environment", plain(value_of[".environment"])
+    printf "row=%-16s %s\n", "result_id", plain(value_of[".result_id"])
+    if (read_scores(".result")) {
+      json = json ",\"result\":{\"model\":" value_of[".result.model"] ",\"scores\":{" scores_json "}}"
+      printf "row=%-16s %s\n", "model", plain(value_of[".result.model"])
+      print "model_json=" value_of[".result.model"]
+      print "scores=" scores_line
+    }
+    if (is_string(".error.code") && is_string(".error.message")) {
+      json = json ",\"error\":{\"code\":" value_of[".error.code"] ",\"message\":" \
+        value_of[".error.message"] "}"
+      printf "row=%-16s %s\n", "error", plain(value_of[".error.code"]) ": " plain(value_of[".error.message"])
+    }
+    print "kind=event"
+    print "result=" json "}"
+    exit
+  }
+
+  # A text handed over to be scored later is answered with a 202, and only with one:
+  # scores at once are not what was asked for.
+  if (want == "submission" && (status == 202 || status == 200)) {
+    if (status == 200 || bad || !is_string(".id") || !is_string(".status") \
+      || !is_string(".environment")) { unexpected(); exit }
+    print "kind=submission"
+    print "id=" plain(value_of[".id"])
+    print "result={\"id\":" value_of[".id"] ",\"status\":" value_of[".status"] \
+      ",\"environment\":" value_of[".environment"] "}"
+    printf "row=%-16s %s\n", "id", plain(value_of[".id"])
+    printf "row=%-16s %s\n", "status", plain(value_of[".status"])
+    printf "row=%-16s %s\n", "environment", plain(value_of[".environment"])
+    exit
+  }
+
+  # The result of an asynchronous call: pending, completed with a result, or failed with why.
+  if (want == "async" && status == 200) {
+    if (bad || !is_string(".id") || !is_string(".status")) { unexpected(); exit }
+    state = value_of[".status"]
+    json = "{\"id\":" value_of[".id"] ",\"status\":" state
+    if (state == "\"pending\"") {
+      print "state=pending"
+    } else if (state == "\"completed\"" && read_scores(".result")) {
+      json = json ",\"result\":{\"model\":" value_of[".result.model"] ",\"scores\":{" scores_json "}}"
+      print "state=completed"
+      print "model_json=" value_of[".result.model"]
+      print "scores=" scores_line
+    } else if (state == "\"failed\"" && is_string(".error.code") && is_string(".error.message")) {
+      json = json ",\"error\":{\"code\":" value_of[".error.code"] ",\"message\":" \
+        value_of[".error.message"] "}"
+      print "state=failed"
+      printf "row=%-16s %s\n", "error", plain(value_of[".error.code"]) ": " plain(value_of[".error.message"])
+    } else { unexpected(); exit }
+    print "kind=async"
+    print "id=" plain(value_of[".id"])
+    print "result=" json "}"
+    printf "row=%-16s %s\n", "id", plain(value_of[".id"])
+    printf "row=%-16s %s\n", "status", plain(state)
+    exit
+  }
 
   if (status == 200 && mint) {
     if (bad || kind_of[".id"] != "string" || kind_of[".publishable_key"] != "string" \
@@ -784,23 +991,12 @@ END {
     exit
   }
 
-  if (status == 200) {
-    if (bad || kind_of[".model"] != "string" || kind_of[".scores"] != "object") {
-      unexpected(); exit
-    }
-    # Whatever the model, toxicity must be a number. The answer has whichever of the rest
-    # it sent as numbers: one it has not is "-" among the scores.
-    scores = ""; json = ""
-    for (i = 1; i <= count; i++) {
-      has = (kind_of[".scores." name[i]] == "number")
-      if (!has && i == 1) { unexpected(); exit }
-      scores = scores (i > 1 ? " " : "") (has ? value_of[".scores." name[i]] : "-")
-      if (has) json = json (json == "" ? "" : ",") "\"" name[i] "\":" value_of[".scores." name[i]]
-    }
+  if (status == 200 && want == "") {
+    if (bad || !read_scores("")) { unexpected(); exit }
     print "kind=result"
     print "model_json=" value_of[".model"]
-    print "scores=" scores
-    print "result={\"model\":" value_of[".model"] ",\"scores\":{" json "}}"
+    print "scores=" scores_line
+    print "result={\"model\":" value_of[".model"] ",\"scores\":{" scores_json "}}"
     exit
   }
 
@@ -906,9 +1102,13 @@ if [ "$mode" = client ]; then
 else
   credential=$api_key
 fi
-# Which of the API's two routes is being called, and so how its answer is read.
+# Which of the API's routes is being called and how (a result is asked for with a GET and
+# no body), and so how its answer is read: $want names what is wanted when that is not
+# scores or a new key (submission, async).
 endpoint=/v1/analyze
+method=POST
 minting=""
+want=""
 
 # curl reads its headers from this file. In its quoted strings a backslash and a quote are
 # escaped with a backslash.
@@ -916,7 +1116,7 @@ write_config() {
   {
     printf 'user-agent = "detoxify-sh-shell/%s (curl/%s)"\n' "$VERSION" "${curl_version:-unknown}"
     printf 'header = "Accept: application/json"\n'
-    printf 'header = "Content-Type: application/json"\n'
+    [ "$method" != POST ] || printf 'header = "Content-Type: application/json"\n'
     # Without this curl waits a second for the server to agree to a body over a kilobyte.
     printf 'header = "Expect:"\n'
     if [ -n "$credential" ]; then
@@ -964,10 +1164,13 @@ fetch_key() {
 read_answer() {
   p_kind="" p_model_json="" p_scores="" p_result="" p_code="" p_code_json="" p_message=""
   p_message_json="" p_help="" p_help_json="" p_details="" p_details_json="" p_rows=""
-  awk -v status="$2" -v mint="$minting" "$AWK_READ" "$1" >"$work/answer"
+  p_id="" p_state=""
+  awk -v status="$2" -v mint="$minting" -v want="$want" "$AWK_READ" "$1" >"$work/answer"
   while IFS= read -r line; do
     case $line in
       kind=*) p_kind=${line#kind=} ;;
+      id=*) p_id=${line#id=} ;;
+      state=*) p_state=${line#state=} ;;
       model_json=*) p_model_json=${line#model_json=} ;;
       scores=*) p_scores=${line#scores=} ;;
       result=*) p_result=${line#result=} ;;
@@ -996,8 +1199,11 @@ attempt() {
   # curl runs inside the directory and names its files without a path, so no path has to
   # survive the translation Windows shells apply to arguments. -q: a personal .curlrc could
   # add output this cannot read.
+  # A GET has no body to send; anything else sends the request file.
+  if [ "$method" = GET ]; then data=""; else data="--data-binary @request"; fi
+  # shellcheck disable=SC2086
   http=$(cd "$work" && curl -q -sS -K config --max-time "$timeout" --max-filesize 1048576 \
-    --data-binary @request -o body -D headers -w '%{http_code}' \
+    $data -o body -D headers -w '%{http_code}' \
     "$base_url$endpoint" 2>curl-errors)
   curl_status=$?
 
@@ -1019,7 +1225,7 @@ attempt() {
   read_answer "$work/body" "$http"
 
   case $p_kind in
-    result | key)
+    result | key | submission | async)
       e_retry_after=""
       return 0
       ;;
@@ -1108,18 +1314,18 @@ wait_for() {
 # was fetched; reading it does not extend that, but does mark it recently used, and the least
 # recently used go once there are more than the size allows.
 
+# What computes a SHA-256 here: also what names a result (--result-id) and checks a
+# delivery (--verify-webhook).
 hasher=""
-if [ "$cache" = 1 ]; then
-  if command -v sha256sum >/dev/null 2>&1; then
-    hasher=sha256sum
-  elif command -v shasum >/dev/null 2>&1; then
-    hasher=shasum
-  elif command -v openssl >/dev/null 2>&1; then
-    hasher=openssl
-  else
-    # Nothing to name entries with: every text is fetched.
-    cache=0
-  fi
+if command -v sha256sum >/dev/null 2>&1; then
+  hasher=sha256sum
+elif command -v shasum >/dev/null 2>&1; then
+  hasher=shasum
+elif command -v openssl >/dev/null 2>&1; then
+  hasher=openssl
+else
+  # Nothing to name entries with: every text is fetched.
+  cache=0
 fi
 
 # sha256: prints the SHA-256 of its standard input, in hexadecimal.
@@ -1192,20 +1398,188 @@ analyze_one() {
     if [ -n "$key" ] && cache_read "$key"; then return 0; fi
   fi
 
-  # No model named is no "model" sent: the request it always was.
+  write_request ""
+  send
+  [ -z "$key" ] || cache_write "$key"
+  return 0
+}
+
+# write_request MORE: writes the request for the text in $work/segment: {"text": ...}, the
+# model when one is named (no model named is no "model" sent: the request it always was),
+# and then MORE, which is JSON members starting with a comma, or nothing.
+write_request() {
   {
     printf '{"text":'
     {
       cat "$work/segment"
       printf 'X\n'
     } | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' | awk "$AWK_STRING"
-    printf '%s}' "${model:+,\"model\":$model_json}"
+    printf '%s%s}' "${model:+,\"model\":$model_json}" "$1"
   } >"$work/request"
-
-  send
-  [ -z "$key" ] || cache_write "$key"
-  return 0
 }
+
+# --- with no request: a result's id, and a webhook delivery checked ------------------------
+
+# clean_text FILE: prints the text as the API cleans it before it measures, scores or names
+# it: no whitespace at either end, and each run of whitespace inside as one space. The
+# whitespace is JavaScript's, 25 characters, matched here as the bytes of their UTF-8
+# forms (the text is bytes throughout). The six of one byte are made spaces by tr, which
+# also leaves the text on one line for sed; the others are listed, and no range is used,
+# since what a range of bytes means differs from one sed to the next.
+clean_text() {
+  {
+    for bytes in '\302\240' '\341\232\200' '\342\200\200' '\342\200\201' '\342\200\202' \
+      '\342\200\203' '\342\200\204' '\342\200\205' '\342\200\206' '\342\200\207' \
+      '\342\200\210' '\342\200\211' '\342\200\212' '\342\200\250' '\342\200\251' \
+      '\342\200\257' '\342\201\237' '\343\200\200' '\357\273\277'; do
+      # shellcheck disable=SC2059
+      printf "s/$bytes/ /g\n"
+    done
+    printf 's/  */ /g\ns/^ //\ns/ $//\n'
+  } >"$work/clean.sed"
+  {
+    tr '\011\012\013\014\015' '     ' <"$1"
+    printf '\n'
+  } | sed -f "$work/clean.sed" | tr -d '\n'
+}
+
+needs_hasher() {
+  [ -n "$hasher" ] || misuse "$1 needs sha256sum, shasum or openssl, and none was found"
+}
+
+# The id the text's result has: the SHA-256 of the model's name, a zero byte and the text
+# as cleaned. What --environment answers with for the same text and model, with no request.
+if [ -n "$result_id_only" ]; then
+  needs_hasher --result-id
+  id=$({
+    printf '%s\000' "${model:-original}"
+    clean_text "$work/text"
+  } | sha256)
+  if [ -z "$quiet" ]; then
+    if [ "$format" = table ]; then printf '%s\n' "$id"; else printf '{"id":"%s"}\n' "$id"; fi
+  fi
+  exit 0
+fi
+
+# Bytes, for printf to write: reads them as decimal numbers (as od prints them) or, with hex
+# set, as one line of hexadecimal digits; prints each, combined with x by exclusive or, as
+# an octal escape. With size set, exactly that many: fewer are filled out with zeros. A
+# percent sign is doubled, since it is printf's format that these become.
+AWK_BYTES='
+function exclusive_or(a, b,   out, bit) {
+  out = 0
+  for (bit = 1; bit < 256; bit *= 2) {
+    if (a % 2 != b % 2) out += bit
+    a = int(a / 2); b = int(b / 2)
+  }
+  return out
+}
+{
+  if (hex) for (i = 1; i < length($0); i += 2)
+    byte[n++] = (index("0123456789abcdef", substr($0, i, 1)) - 1) * 16 \
+      + index("0123456789abcdef", substr($0, i + 1, 1)) - 1
+  else for (i = 1; i <= NF; i++) byte[n++] = $i + 0
+}
+END {
+  for (i = 0; i < (size ? size : n); i++) {
+    v = exclusive_or((i < n ? byte[i] : 0), x + 0)
+    if (v == 37) printf "%%%%"
+    else printf "\\%03o", v
+  }
+}'
+
+# Whether a signature header holds the signature expected: reads the expected one, then the
+# header, from standard input (not from an argument, which other users could read). The
+# header is entries separated by spaces; those that are not "v1=" are another version and
+# are passed over. Every entry is compared, and each to its end whatever differs.
+AWK_SIGNED='
+NR == 1 { expected = $0; next }
+{
+  for (i = 1; i <= NF; i++) {
+    if (substr($i, 1, 3) != "v1=") continue
+    versioned = 1
+    differs = (length($i) != length(expected))
+    for (c = 1; c <= length(expected); c++)
+      if (substr($i, c, 1) != substr(expected, c, 1)) differs = 1
+    if (!differs) genuine = 1
+  }
+}
+END { print (genuine ? "genuine" : versioned ? "another" : "none") }'
+
+# Checks a delivery and prints what it says. HMAC-SHA256 is two hashes: of the key combined
+# with one pad and the message, then of the key combined with another pad and that hash.
+# The key and both pads are written by printf, a part of the shell, so the secret is never
+# an argument of a program other users could list.
+if [ -n "$verify" ]; then
+  needs_hasher --verify-webhook
+  if [ -n "${o_secret_file+set}" ]; then
+    [ -f "$o_secret_file" ] && [ -r "$o_secret_file" ] || misuse "cannot read $o_secret_file"
+    secret=$(tr -d '\r' <"$o_secret_file")
+  else
+    secret=${DETOXIFY_WEBHOOK_SECRET-}
+  fi
+  [ -n "$secret" ] ||
+    refuse "Checking a webhook needs its secret: set DETOXIFY_WEBHOOK_SECRET, or give --webhook-secret-file."
+
+  not_genuine() {
+    problem invalid_webhook "This is not a genuine webhook delivery: $1."
+  }
+
+  [ -n "${o_webhook_id+set}" ] && [ -n "${o_webhook_timestamp+set}" ] &&
+    [ -n "${o_webhook_signature+set}" ] ||
+    not_genuine "a webhook-id, webhook-timestamp or webhook-signature header is missing"
+  case $o_webhook_timestamp in
+    '' | *[!0-9]*) not_genuine "its timestamp is not a whole number" ;;
+  esac
+  # Tests set DETOXIFY_SH_TEST_NOW to the time it is taken to be.
+  now=${DETOXIFY_SH_TEST_NOW:-$(date +%s)}
+  awk -v now="$now" -v at="$o_webhook_timestamp" -v most="$tolerance" \
+    'BEGIN { apart = now - at; if (apart < 0) apart = -apart; exit !(apart <= most) }' ||
+    not_genuine "its timestamp is too far from now"
+
+  printf '%s' "$secret" >"$work/secret"
+  # A key longer than a block is used as its hash, as HMAC lays down.
+  if [ "$(wc -c <"$work/secret" | tr -d ' ')" -gt 64 ]; then
+    key=$(sha256 <"$work/secret")
+    inner_pad=$(printf '%s\n' "$key" | awk -v hex=1 -v x=54 -v size=64 "$AWK_BYTES")
+    outer_pad=$(printf '%s\n' "$key" | awk -v hex=1 -v x=92 -v size=64 "$AWK_BYTES")
+  else
+    inner_pad=$(od -An -v -tu1 "$work/secret" | awk -v x=54 -v size=64 "$AWK_BYTES")
+    outer_pad=$(od -An -v -tu1 "$work/secret" | awk -v x=92 -v size=64 "$AWK_BYTES")
+  fi
+  rm -f "$work/secret"
+  # shellcheck disable=SC2059
+  inner=$({
+    printf "$inner_pad"
+    printf '%s.%s.' "$o_webhook_id" "$o_webhook_timestamp"
+    cat "$work/text"
+  } | sha256)
+  inner_bytes=$(printf '%s\n' "$inner" | awk -v hex=1 "$AWK_BYTES")
+  # shellcheck disable=SC2059
+  expected=$({
+    printf "$outer_pad"
+    printf "$inner_bytes"
+  } | sha256)
+
+  case $(printf 'v1=%s\n%s\n' "$expected" "$o_webhook_signature" | awk "$AWK_SIGNED") in
+    genuine) ;;
+    none) not_genuine "its signature header has no v1 signature" ;;
+    *) not_genuine "its signature does not match" ;;
+  esac
+
+  want=event
+  read_answer "$work/text" 0
+  [ "$p_kind" = event ] || not_genuine "its body is not an event"
+  if [ -z "$quiet" ]; then
+    if [ "$format" = table ]; then
+      printf '%s\n' "$p_rows"
+      [ -z "$p_scores" ] || printf '%s\n' "$p_scores" | awk "$AWK_TABLE"
+    else
+      printf '%s\n' "$p_result"
+    fi
+  fi
+  exit 0
+fi
 
 # --- a new publishable key -----------------------------------------------------------------
 
@@ -1246,6 +1620,116 @@ fi
 bytes=$(wc -c <"$work/text" | tr -d ' ')
 model_json=""
 [ -z "$model" ] || model_json=$(json_string "$model")
+
+# --- asynchronous calls and their results ---------------------------------------------------
+
+# get_result ID: asks for the result with that id. The id is one segment of the path
+# whatever it holds: every byte but letters, digits and "-._~" is percent-encoded.
+get_result() {
+  endpoint=/v1/results/$(printf '%s' "$1" | od -An -v -tu1 | awk '
+    {
+      for (i = 1; i <= NF; i++) {
+        c = $i + 0
+        if ((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) \
+          || c == 45 || c == 46 || c == 95 || c == 126) printf "%c", c
+        else printf "%%%02X", c
+      }
+    }')
+  method=GET
+  want=async
+  write_config
+  send
+}
+
+# wait_for_result ID: asks until the result is no longer pending: at once, then after half
+# a second, then after twice as long each time up to five seconds. When the next wait
+# would take the waits past the limit, it gives up: the result may still come.
+wait_for_result() {
+  waited=0
+  pause=0.5
+  while :; do
+    get_result "$1"
+    [ "$p_state" = pending ] || return 0
+    if awk -v w="$waited" -v p="$pause" -v most="$wait_limit" 'BEGIN { exit !(w + p > most) }'; then
+      problem wait_timeout "The result was still pending after $waited seconds of waiting."
+    fi
+    wait_for "$pause"
+    waited=$(awk -v w="$waited" -v p="$pause" 'BEGIN { printf "%g", w + p }')
+    pause=$(awk -v p="$pause" 'BEGIN { p *= 2; if (p > 5) p = 5; printf "%g", p }')
+  done
+}
+
+# print_result: prints the result in the p_ variables and ends the run. A result that is
+# pending or failed is still the answer asked for, so the status is 0; --threshold counts
+# only against scores, which a completed result has.
+print_result() {
+  if [ -z "$quiet" ]; then
+    if [ "$format" = table ]; then
+      printf '%s\n' "$p_rows"
+      [ -z "$p_scores" ] || printf '%s\n' "$p_scores" | awk "$AWK_TABLE"
+    else
+      printf '%s\n' "$p_result"
+    fi
+  fi
+  if [ -n "$threshold" ] && [ -n "$p_scores" ]; then
+    printf '%s\n' "$p_scores" | awk -v t="$threshold" \
+      '{ for (i = 1; i <= NF; i++) if ($i != "-" && $i + 0 >= t + 0) hit = 1 } END { exit !hit }' &&
+      exit 1
+  fi
+  exit 0
+}
+
+if [ -n "${o_result+set}" ]; then
+  if [ -n "${o_wait+set}" ]; then wait_for_result "$o_result"; else get_result "$o_result"; fi
+  print_result
+fi
+
+# Hands the text over to be scored later, and prints where its result will be. Nothing is
+# read from the cache or kept in it: a submission is not a result. The text is sent whole
+# unless --split was given, and then each part is a submission of its own.
+if [ -n "${o_environment+set}" ]; then
+  environment_json=$(json_string "$o_environment")
+  if [ -n "$large" ] && [ "$bytes" -gt "$text_limit" ]; then
+    od -An -v -tu1 "$work/text" | awk -v limit="$text_limit" "$AWK_SEGMENTS" >"$work/segments"
+  else
+    printf '0 %s\n' "$bytes" >"$work/segments"
+  fi
+
+  : >"$work/results"
+  : >"$work/rows"
+  want=submission
+  # The parts are sent one after another; the first error ends the run, and the parts
+  # already taken stay taken.
+  while read -r offset length; do
+    if [ "$offset" -eq 0 ] && [ "$length" -eq "$bytes" ]; then
+      cp "$work/text" "$work/segment"
+    else
+      tail -c "+$((offset + 1))" "$work/text" | head -c "$length" >"$work/segment"
+    fi
+    write_request ",\"environment\":$environment_json"
+    send
+    printf '%s\n' "$p_result" >>"$work/results"
+    printf '%s\n\n' "$p_rows" >>"$work/rows"
+  done <"$work/segments"
+
+  if [ -n "${o_wait+set}" ]; then
+    wait_for_result "$p_id"
+    print_result
+  fi
+
+  if [ -z "$quiet" ]; then
+    if [ "$format" = table ]; then
+      # One blank line between submissions, and none after the last.
+      sed '$d' "$work/rows"
+    elif [ -n "$large" ]; then
+      awk 'BEGIN { ORS = ""; print "[" } { print (NR > 1 ? "," : "") $0 } END { print "]\n" }' \
+        "$work/results"
+    else
+      cat "$work/results"
+    fi
+  fi
+  exit 0
+fi
 
 # A character takes at least as many bytes as UTF-16 code units, so a text this short in
 # bytes needs no counting.

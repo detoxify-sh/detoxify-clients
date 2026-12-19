@@ -71,6 +71,9 @@ struct ConformanceCase: Decodable, Sendable, CustomTestStringConvertible {
         var result: JSON?
         var results: [JSON]?
         var publishableKey: JSON?
+        var submission: JSON?
+        var submissions: [JSON]?
+        var asyncResult: JSON?
         var keyFetches: Int?
         var authorizations: [String]?
         var deviceProofs: Int?
@@ -91,6 +94,11 @@ struct ConformanceCase: Decodable, Sendable, CustomTestStringConvertible {
     var method: String?
     var params: Params?
     var text: String?
+    /// For submit and submitLarge.
+    var environment: String?
+    /// For getResult and waitForResult.
+    var id: String?
+    var waitTimeoutMs: Int?
     var `repeat`: [Run]?
     var expect: Expect
 
@@ -168,6 +176,24 @@ private func json(_ key: PublishableKey) -> JSON {
     ])
 }
 
+/// A result as the cases state it: {id, status}, with result when completed and error when
+/// failed.
+private func json(_ result: AsyncResult) throws -> JSON {
+    switch result {
+    case .pending(let id):
+        .object(["id": .string(id), "status": .string("pending")])
+    case .completed(let id, let result):
+        .object([
+            "id": .string(id), "status": .string("completed"), "result": try JSON.from(result),
+        ])
+    case .failed(let id, let code, let message):
+        .object([
+            "id": .string(id), "status": .string("failed"),
+            "error": .object(["code": .string(code), "message": .string(message)]),
+        ])
+    }
+}
+
 @Test func carriesTheAPIsLongestText() {
     #expect(DetoxifyClient.maxTextLength == conformanceFile.maxTextLength)
     #expect(DetoxifyClient.maxTextLengths == conformanceFile.maxTextLengths)
@@ -204,6 +230,8 @@ extension UsesEnvironment {
             let text = entry.wholeText
             let bySegment = entry.method == "analyzeSegments"
             let minting = entry.method == "createPublishableKey"
+            let submitting = entry.method == "submit" || entry.method == "submitLarge"
+            let fetching = entry.method == "getResult" || entry.method == "waitForResult"
             // A case without a mode means server mode, except one that gives a publishable key:
             // there the mode is left unsaid, for the client to work out.
             let givesPublishableKey =
@@ -264,6 +292,32 @@ extension UsesEnvironment {
                                     label: params?.label)))
                     }
                     let model = entry.call?.model
+                    switch entry.method {
+                    case "submit":
+                        return .success(
+                            try JSON.from(
+                                try await client.submit(
+                                    text, environment: entry.environment ?? "", model: model)))
+                    case "submitLarge":
+                        return .success(
+                            try JSON.from(
+                                try await client.submitLarge(
+                                    text, environment: entry.environment ?? "", model: model)))
+                    case "getResult":
+                        return .success(try json(try await client.getResult(entry.id ?? "")))
+                    case "waitForResult":
+                        let id = entry.id ?? ""
+                        // A case without a timeout checks the client's own default.
+                        if let timeout = entry.waitTimeoutMs {
+                            return .success(
+                                try json(
+                                    try await client.waitForResult(
+                                        id, timeout: .milliseconds(timeout))))
+                        }
+                        return .success(try json(try await client.waitForResult(id)))
+                    default:
+                        break
+                    }
                     return .success(
                         bySegment
                             ? try JSON.from(try await client.analyzeSegments(text, model: model))
@@ -278,10 +332,11 @@ extension UsesEnvironment {
 
             switch (outcome, entry.expect.error) {
             case (.success(let result), nil):
-                #expect(
-                    result
-                        == entry.expect.results.map(JSON.array) ?? entry.expect.publishableKey
-                        ?? entry.expect.result)
+                let lists = entry.expect.results ?? entry.expect.submissions
+                let one: JSON? =
+                    entry.expect.publishableKey ?? entry.expect.submission
+                    ?? entry.expect.asyncResult ?? entry.expect.result
+                #expect(result == lists.map(JSON.array) ?? one)
             case (.failure(let thrown), let expected?):
                 let error = try #require(thrown as? DetoxifyError, "threw \(thrown)")
                 #expect(error.kind == kinds[expected.class])
@@ -355,6 +410,22 @@ extension UsesEnvironment {
             // The model in force: the call's, else the client's, else none, and then none is
             // sent.
             let model = entry.call?.model ?? entry.client.model
+            if fetching {
+                // A GET for the id as one segment of the path, with the key, and nothing in a
+                // body.
+                let path: JSON =
+                    entry.expect.request?["path"] ?? .string("/v1/results/\(entry.id ?? "")")
+                for request in requests {
+                    #expect(request.method == "GET")
+                    #expect(JSON.string(request.path) == path)
+                    #expect(request.body == "")
+                    #expect(request.headers["content-type"] == nil)
+                    let agent = request.headers["user-agent"] ?? ""
+                    #expect(agent.wholeMatch(of: userAgent) != nil, "user-agent: \(agent)")
+                }
+                return
+            }
+            var first = true
             for request in requests {
                 #expect(request.method == "POST")
                 #expect(request.path == (minting ? "/v1/publishable-keys" : "/v1/analyze"))
@@ -371,7 +442,17 @@ extension UsesEnvironment {
                     Issue.record("the body is not {text}: \(request.body.prefix(200))")
                     continue
                 }
-                #expect(Set(fields.keys) == (model == nil ? ["text"] : ["text", "model"]))
+                if first, let expected = entry.expect.request?["body"] { #expect(body == expected) }
+                first = false
+                #expect(
+                    Set(fields.keys)
+                        == Set(
+                            ["text"] + (model == nil ? [] : ["model"])
+                                + (submitting ? ["environment"] : [])))
+                // An environment is sent by submit, the one the call named, and by nothing
+                // else.
+                let environment = submitting ? entry.environment.map(JSON.string) : nil
+                #expect(fields["environment"] == environment)
                 sent.append(segment)
                 switch fields["model"] {
                 case nil: models.append(nil)
